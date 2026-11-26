@@ -65,6 +65,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
@@ -995,10 +996,11 @@ internal fun ChargeItem(
                 else -> null
             }
             if (costText != null) {
+                val feeTouchArea = if (onEditCost == null) Modifier else Modifier.minimumInteractiveComponentSize()
                 Surface(
                     color = (if (isFree) palette.acColor else if (pending != null) Color(0xFFF59E0B) else Color(0xFF22C55E)).copy(alpha = 0.12f),
                     shape = RoundedCornerShape(4.dp),
-                    modifier = Modifier.clickable(enabled = onEditCost != null) { onEditCost?.invoke() }
+                    modifier = feeTouchArea.clickable(enabled = onEditCost != null) { onEditCost?.invoke() }
                 ) {
                     Text(
                         text = costText,
