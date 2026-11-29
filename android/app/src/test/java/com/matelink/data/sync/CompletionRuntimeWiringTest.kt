@@ -17,9 +17,9 @@ class CompletionRuntimeWiringTest {
         val store = source("com/matelink/data/local/CompletedChargeEventStore.kt")
         assertTrue(sync.contains("completionScopeKey(scope"));assertTrue(prompt.contains("completionScopeKey(scope"))
         assertTrue(sync.contains("resolvePendingCompletion(event"));assertTrue(prompt.contains("resolvePendingCompletion(event"))
-        assertTrue(sync.contains("deliverPendingCompletions("));assertTrue(prompt.contains("modes.mode"))
+        assertTrue(sync.contains("deliverPendingCompletionBatch("));assertTrue(sync.contains("deliverPendingDriveBatch("));assertTrue(prompt.contains("modes.mode"))
         assertTrue(prompt.contains("event.matchesDrive(it)"));assertTrue(prompt.contains("event.matchesCharge(it)"))
-        assertTrue(store.contains("CompletionJournalCodec.record("));assertTrue(store.contains("CompletionJournalCodec.consume("))
+        assertTrue(store.contains("CompletionJournalCodec.record("));assertTrue(store.contains("CompletionJournalCodec.consumeBatch("))
         assertFalse(store.contains("prefs.clear("));assertFalse(store.contains("prefs.remove("))
     }
     @Test fun newSystemTripUsesGenericInboxIntentWithoutNumericOrRouteExtras() {

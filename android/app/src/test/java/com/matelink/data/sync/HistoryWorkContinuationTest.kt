@@ -13,6 +13,7 @@ import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.Executor
@@ -157,5 +158,96 @@ class HistoryWorkContinuationTest {
             assertTrue(fixture.calls.any { it.endsWith("/drives") })
             assertTrue(fixture.calls.any { it.endsWith("/charges") })
         } finally { fixture.close() }
+    }
+
+    @Test fun actualSummaryAuthFailuresKeepTheirStageAndCodeWithoutLeakingResponse() = runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+        val fixture = HistoryResourceFixture(File(temp.root, "summary-auth-worker.db"))
+        try {
+            fixture.initialize()
+            fixture.seed(1, 1, 1)
+            val manager = initialize(fixture)
+            val localCar = fixture.localId(1)
+            val secret = "synthetic-private-token-and-body"
+            data class Case(val drives: Int, val charges: Int, val stage: String, val code: Int, val category: String)
+            val cases = listOf(
+                Case(401, 200, "drives", 401, "authentication"),
+                Case(200, 403, "charges", 403, "authorization"),
+                Case(503, 401, "charges", 401, "authentication")
+            )
+            for (case in cases) {
+                fixture.status = { path -> when {
+                    path.endsWith("/drives") -> case.drives
+                    path.endsWith("/charges") -> case.charges
+                    else -> 200
+                } }
+                fixture.detailResponse = { path ->
+                    if ((path.endsWith("/drives") && case.drives != 200) ||
+                        (path.endsWith("/charges") && case.charges != 200)) """{"error":"$secret"}""" else null
+                }
+                fixture.log.clear()
+                ShadowLog.clear()
+                val result = worker(fixture, manager, Data.EMPTY).doWork()
+                assertTrue("$case should be terminal", result is ListenableWorker.Result.Failure)
+                val output = (result as ListenableWorker.Result.Failure).outputData
+                assertEquals("failed", output.getString("history_sync_state"))
+                assertEquals("auth_required", output.getString("history_sync_reason"))
+                assertEquals(case.stage, output.getString("history_sync_stage"))
+                assertEquals(case.code, output.getInt("history_sync_http", -1))
+                assertEquals(case.category, output.getString("history_sync_category"))
+                val progress = requireNotNull(fixture.syncManager.getProgressForCar(localCar))
+                assertEquals(com.matelink.domain.model.SyncPhase.ERROR, progress.phase)
+                assertTrue(requireNotNull(progress.message).contains("stage=${case.stage} http=${case.code} category=${case.category}"))
+                val logs = fixture.log.logs.value + ShadowLog.getLogsForTag("HistorySync").map { it.msg }
+                assertTrue(logs.any { it.contains("stage=${case.stage}") && it.contains("http=${case.code}") })
+                if (case.drives == 503) assertTrue(logs.any { it.contains("stage=drives") && it.contains("http=503") })
+                assertFalse(logs.any { it.contains(secret) })
+                assertFalse(output.toString().contains(secret))
+                assertNotNull(fixture.db.driveSummaryDao().get(localCar, 1))
+                assertNotNull(fixture.db.chargeSummaryDao().get(localCar, 1))
+            }
+        } finally { fixture.close() }
+    }
+
+    @Test fun actualSummaryTransientFailuresRetryWithSafeDiagnostic() = runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+        val fixture = HistoryResourceFixture(File(temp.root, "summary-retry-worker.db"))
+        try {
+            fixture.initialize()
+            val manager = initialize(fixture)
+            data class Case(val drives: Int, val charges: Int, val stage: String, val code: Int, val category: String)
+            for (case in listOf(Case(429, 200, "drives", 429, "rate_limited"),
+                    Case(200, 503, "charges", 503, "server"))) {
+                fixture.status = { path -> when {
+                    path.endsWith("/drives") -> case.drives
+                    path.endsWith("/charges") -> case.charges
+                    else -> 200
+                } }
+                fixture.log.clear()
+                val result = worker(fixture, manager, Data.EMPTY).doWork()
+                assertTrue("$case should retry", result is ListenableWorker.Result.Retry)
+                assertTrue(fixture.log.logs.value.any {
+                    it.contains("stage=${case.stage} http=${case.code} category=${case.category}")
+                })
+            }
+
+            val secret = "synthetic-private-host-and-token"
+            fixture.status = { 200 }
+            fixture.onRequest = { path ->
+                if (path.endsWith("/drives")) throw java.net.UnknownHostException(secret)
+            }
+            fixture.log.clear()
+            ShadowLog.clear()
+            assertTrue(worker(fixture, manager, Data.EMPTY).doWork() is ListenableWorker.Result.Retry)
+            val logs = fixture.log.logs.value + ShadowLog.getLogsForTag("HistorySync").map { it.msg }
+            assertTrue(logs.any { it.contains("stage=drives") && it.contains("category=dns") })
+            assertFalse(logs.any { it.contains(secret) })
+        } finally { fixture.close() }
+    }
+
+    @Test fun syncDiagnosticUsesOnlyAllowlistedStageAndTypedFailureFields() {
+        val secret = "synthetic-token-and-server-body"
+        val error = com.matelink.data.repository.ApiResult.Error(secret, 403, details = secret)
+        val summary = safeSyncFailureSummary(secret, error)
+        assertEquals("stage=unknown http=403 category=authorization", summary)
+        assertFalse(summary.contains(secret))
     }
 }

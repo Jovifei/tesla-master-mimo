@@ -23,7 +23,10 @@ import com.matelink.data.api.models.DriveDetail
 import com.matelink.data.api.models.DriveOdometerDetails
 import com.matelink.data.api.models.DrivePosition
 import com.matelink.data.api.models.DriveRange
+import com.matelink.BuildConfig
 import com.matelink.data.api.models.DrivingDetails
+import com.matelink.data.api.models.EnergyContract
+import com.matelink.data.api.models.EnergyMetric
 import com.matelink.data.api.models.GlobalSettingsData
 import com.matelink.data.api.models.TeslamateStats
 import com.matelink.data.api.models.Units
@@ -206,11 +209,29 @@ object MockDataProvider {
         isCharging = false
     )
 
-    fun getDrives(): List<DriveData> = listOf(
+    private fun driveTime(anchor: Instant, minutesAgo: Long): String =
+        anchor.minusSeconds(minutesAgo * 60L).toString()
+
+    private fun DriveData.withFixtureEnergy(): DriveData {
+        val source = BuildConfig.JOURVOLT_MOCK_SOURCE
+        val metric = EnergyMetric(
+            valueKwh = energyConsumedNet,
+            method = "api_reported_net",
+            measurementPoint = "reported_net",
+            source = source,
+            sourceField = "energy_consumed_net",
+            quality = "reported",
+            startDate = startDate,
+            endDate = endDate
+        )
+        return copy(source = source, energyContract = EnergyContract(netEnergy = metric))
+    }
+
+    fun getDrives(anchor: Instant): List<DriveData> = listOf(
         DriveData(
             driveId = 2001,
-            startDate = isoPast(120),
-            endDate = isoPast(90),
+            startDate = driveTime(anchor, 120),
+            endDate = driveTime(anchor, 90),
             startAddress = "Home",
             endAddress = "Office",
             odometerDetails = DriveOdometerDetails(
@@ -234,8 +255,8 @@ object MockDataProvider {
         ),
         DriveData(
             driveId = 2002,
-            startDate = isoPast(1440),
-            endDate = isoPast(1410),
+            startDate = driveTime(anchor, 1560),
+            endDate = driveTime(anchor, 1525),
             startAddress = "Office",
             endAddress = "Home",
             odometerDetails = DriveOdometerDetails(
@@ -257,43 +278,45 @@ object MockDataProvider {
             energyConsumedNet = 7.8,
             consumptionNet = 156.0
         )
-    )
+    ).map { it.withFixtureEnergy() }
 
-    fun getDriveDetail(driveId: Int): DriveDetail = DriveDetail(
-        driveId = driveId,
-        startDate = isoPast(120),
-        endDate = isoPast(90),
-        startAddress = "Home",
-        endAddress = "Office",
-        odometerDetails = DriveOdometerDetails(
-            odometerStart = 42300.0,
-            odometerEnd = 42350.7,
-            distance = 50.7
-        ),
-        durationMin = 30,
-        durationStr = "30m",
-        speedMax = 135,
-        speedAvg = 45.2,
-        powerMax = 210,
-        powerMin = -15,
-        batteryDetails = DriveBatteryDetails(startBatteryLevel = 75, endBatteryLevel = 68),
-        rangeIdeal = DriveRange(startRange = 380.0, endRange = 330.0, rangeDiff = -50.0),
-        rangeRated = DriveRange(startRange = 300.0, endRange = 270.0, rangeDiff = -30.0),
-        outsideTempAvg = 14.5,
-        insideTempAvg = 21.0,
-        energyConsumedNet = 8.2,
-        consumptionNet = 162.0,
-        positions = listOf(
-            DrivePosition(date = isoPast(120), latitude = 52.5200, longitude = 13.4050,
+    fun getDriveDetail(driveId: Int, anchor: Instant): DriveDetail? {
+        val drive = getDrives(anchor).firstOrNull { it.driveId == driveId } ?: return null
+        val positions = if (driveId == 2001) listOf(
+            DrivePosition(date = driveTime(anchor, 120), latitude = 52.5200, longitude = 13.4050,
                 speed = 0.0, power = 0.0, batteryLevel = 75, elevation = 85),
-            DrivePosition(date = isoPast(110), latitude = 52.5100, longitude = 13.3900,
+            DrivePosition(date = driveTime(anchor, 110), latitude = 52.5100, longitude = 13.3900,
                 speed = 80.0, power = 120.0, batteryLevel = 73, elevation = 78),
-            DrivePosition(date = isoPast(100), latitude = 52.5000, longitude = 13.3800,
+            DrivePosition(date = driveTime(anchor, 100), latitude = 52.5000, longitude = 13.3800,
                 speed = 120.0, power = 180.0, batteryLevel = 71, elevation = 72),
-            DrivePosition(date = isoPast(90), latitude = 52.4900, longitude = 13.3700,
+            DrivePosition(date = driveTime(anchor, 90), latitude = 52.4900, longitude = 13.3700,
                 speed = 0.0, power = -15.0, batteryLevel = 68, elevation = 70)
+        ) else emptyList()
+        return DriveDetail(
+            driveId = drive.driveId,
+            startDate = drive.startDate,
+            endDate = drive.endDate,
+            startAddress = drive.startAddress,
+            endAddress = drive.endAddress,
+            odometerDetails = drive.odometerDetails,
+            durationMin = drive.durationMin,
+            durationStr = drive.durationStr,
+            speedMax = drive.speedMax,
+            speedAvg = drive.speedAvg,
+            powerMax = drive.powerMax,
+            powerMin = drive.powerMin,
+            batteryDetails = drive.batteryDetails,
+            rangeIdeal = drive.rangeIdeal,
+            rangeRated = drive.rangeRated,
+            outsideTempAvg = drive.outsideTempAvg,
+            insideTempAvg = drive.insideTempAvg,
+            energyConsumedNet = drive.energyConsumedNet,
+            consumptionNet = drive.consumptionNet,
+            positions = positions,
+            source = drive.source,
+            energyContract = drive.energyContract
         )
-    )
+    }
 
     fun getBatteryHealth(): BatteryHealth = BatteryHealth(
         maxRange = 450.0,

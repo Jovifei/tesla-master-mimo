@@ -69,18 +69,22 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.MutableState
 import com.matelink.ui.components.HistoryForegroundRefreshEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -136,6 +140,18 @@ data class ChargeEnergyPresentation(
 internal fun presentChargeEnergy(energyKwh: Double?): ChargeEnergyPresentation =
     ChargeEnergyPresentation(energyKwh?.takeIf { it.isFinite() && it >= 0.0 })
 
+@Composable
+internal fun rememberChargeCalendarDay(
+    carId: Int, filter: DateFilter, start: LocalDate?, end: LocalDate?
+): MutableState<LocalDate?> = rememberSaveable(
+    carId, filter, start, end,
+    key = "charge_calendar_day:$carId:${filter.name}:$start:$end",
+    stateSaver = Saver<LocalDate?, String>(
+        save = { it?.toString() },
+        restore = { runCatching { LocalDate.parse(it) }.getOrNull() }
+    )
+) { mutableStateOf(null) }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChargesScreen(
@@ -150,6 +166,9 @@ fun ChargesScreen(
     val isDarkTheme = isSystemInDarkTheme()
     val palette = telemetryPalette()
     var priceEditTarget by remember { mutableStateOf<ChargeData?>(null) }
+    var selectedDay by rememberChargeCalendarDay(
+        carId, uiState.selectedFilter, uiState.customStartDate, uiState.customEndDate
+    )
 
     HistoryForegroundRefreshEffect { viewModel.refresh() }
     LaunchedEffect(carId) {
@@ -172,19 +191,6 @@ fun ChargesScreen(
         enabled = !archiveNoticeVisible && uiState.charges.isNotEmpty())
 
     Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = stringResource(R.string.charges_title),
-                        fontWeight = FontWeight.SemiBold
-                    )
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface
-                )
-            )
-        },
         snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { padding ->
         PullToRefreshBox(
@@ -208,8 +214,6 @@ fun ChargesScreen(
                 dcChargeIds = uiState.dcChargeIds,
                 acChargeIds = uiState.acChargeIds,
                 processedChargeIds = uiState.processedChargeIds,
-                chartData = uiState.chartData,
-                chartGranularity = uiState.chartGranularity,
                 summary = uiState.summary,
                 currencySymbol = uiState.currencySymbol,
                 selectedDateFilter = uiState.selectedFilter,
@@ -224,6 +228,10 @@ fun ChargesScreen(
                 referenceEstimates = uiState.referenceEstimates,
                 customStartDate = uiState.customStartDate,
                 customEndDate = uiState.customEndDate,
+                rangeStartDate = uiState.startDate,
+                rangeEndDate = uiState.endDate,
+                selectedDay = selectedDay,
+                onSelectDay = { selectedDay = it },
                 initialScrollPosition = uiState.scrollPosition,
                 initialScrollOffset = uiState.scrollOffset,
                 palette = palette,
@@ -270,7 +278,7 @@ fun ChargesScreen(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ChargesContent(
+internal fun ChargesContent(
     isLoading: Boolean = false,
     isRefreshing: Boolean = false,
     isLoadingMore: Boolean = false,
@@ -283,8 +291,6 @@ private fun ChargesContent(
     dcChargeIds: Set<Int>,
     acChargeIds: Set<Int> = emptySet(),
     processedChargeIds: Set<Int>,
-    chartData: List<ChargeChartData>,
-    chartGranularity: ChartGranularity,
     summary: ChargesSummary,
     currencySymbol: String,
     selectedDateFilter: DateFilter,
@@ -299,6 +305,10 @@ private fun ChargesContent(
     referenceEstimates: Map<Int, Double>,
     customStartDate: LocalDate?,
     customEndDate: LocalDate?,
+    rangeStartDate: LocalDate?,
+    rangeEndDate: LocalDate?,
+    selectedDay: LocalDate?,
+    onSelectDay: (LocalDate?) -> Unit,
     availableLocations: List<String>,
     locationLabels: Map<String, String>,
     selectedLocations: Set<String>,
@@ -321,18 +331,21 @@ private fun ChargesContent(
         initialFirstVisibleItemScrollOffset = initialScrollOffset
     )
 
-    // Summary, secondary filters, optional notices/chart, then history heading.
+    // Summary, calendar, secondary filters and optional notices precede history.
     val showFreeHint = freeSupercharging && selectedCostFilter == CostFilter.NO_COST
-    val headerCount = 2 +
+    val headerCount = 3 +
         (if (historySyncWarning != null || localArchiveLinkPending) 1 else 0) +
         (if (showFreeHint) 1 else 0)
 
-    val groupedCharges = remember(charges) {
+    val displayedCharges = remember(charges, selectedDay) {
+        chargesOnCalendarDay(charges, selectedDay, java.time.ZoneId.systemDefault())
+    }
+    val groupedCharges = remember(displayedCharges) {
         val groups = mutableListOf<HistoryDateGroup<ChargeData>>()
         var currentDate: LocalDate? = null
         var currentGroupItems = mutableListOf<ChargeData>()
 
-        for (charge in charges) {
+        for (charge in displayedCharges) {
             val chargeDate = charge.startDate.parseListItemDate()
             if (currentGroupItems.isEmpty()) {
                 currentDate = chargeDate
@@ -366,7 +379,7 @@ private fun ChargesContent(
     Box(modifier = Modifier.fillMaxSize()) {
     LazyColumn(
         state = listState,
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().testTag("charges_history"),
         contentPadding = PaddingValues(12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -381,6 +394,11 @@ private fun ChargesContent(
                 selectedDateFilter = selectedDateFilter, customStartDate = customStartDate,
                 customEndDate = customEndDate, onDateFilterSelected = onDateFilterSelected,
                 onCustomRangeSelected = onCustomRangeSelected)
+        }
+
+        item(key = "charge_calendar") {
+            ChargeCalendarHeatmap(charges = charges, startDate = rangeStartDate, endDate = rangeEndDate,
+                selectedDay = selectedDay, onSelectDay = onSelectDay, palette = palette)
         }
 
         item {
@@ -421,18 +439,19 @@ private fun ChargesContent(
             }
         }
 
-        if (charges.isEmpty()) {
+        if (displayedCharges.isEmpty()) {
             item {
                 val hasFilters = selectedDateFilter != DateFilter.ALL_TIME ||
                     selectedChargeTypeFilter != ChargeTypeFilter.ALL ||
-                    selectedCostFilter != CostFilter.ALL || selectedLocations.isNotEmpty()
+                    selectedCostFilter != CostFilter.ALL || selectedLocations.isNotEmpty() || selectedDay != null
                 if (readError == null && hasFilters) {
                     MetricStatusPanel(
                         kind = MetricPanelKind.EMPTY,
                         title = stringResource(R.string.metric_state_filter_empty_title),
                         body = stringResource(R.string.metric_state_filter_empty_body),
-                        actionLabel = stringResource(R.string.history_clear_filters),
-                        onAction = onClearFilters
+                        actionLabel = stringResource(if (selectedDay != null) R.string.charge_calendar_clear_day
+                            else R.string.history_clear_filters),
+                        onAction = if (selectedDay != null) ({ onSelectDay(null) }) else onClearFilters
                     )
                 } else {
                     Card(
@@ -542,18 +561,6 @@ private fun ChargesContent(
                 ) {
                     Text(stringResource(R.string.history_show_earlier))
                 }
-            }
-        }
-
-        // The established daily charge heatmap remains the charge-page visual.
-        if (chartData.isNotEmpty()) {
-            item {
-                ChargesChartsPager(
-                    chartData = chartData,
-                    granularity = chartGranularity,
-                    currencySymbol = currencySymbol,
-                    palette = palette
-                )
             }
         }
 
@@ -703,6 +710,7 @@ private fun getChargeTypeFilterLabel(filter: ChargeTypeFilter): String {
     }
 }
 
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 internal fun SummaryCard(
     summary: ChargesSummary, currencySymbol: String, palette: CarColorPalette,
@@ -710,19 +718,19 @@ internal fun SummaryCard(
     onDateFilterSelected: (DateFilter) -> Unit, onCustomRangeSelected: (LocalDate, LocalDate) -> Unit
 ) {
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().testTag("charges_period_summary"),
         colors = CardDefaults.cardColors(
             containerColor = palette.surface
         )
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            androidx.compose.foundation.layout.FlowRow(modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(text = stringResource(R.string.summary), style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold, color = palette.onSurface)
+                Text(text = stringResource(R.string.summary), style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Normal, color = palette.onSurface)
                 DateFilterDropdown(selectedDateFilter, customStartDate, customEndDate,
                     onDateFilterSelected, onCustomRangeSelected)
             }
@@ -732,7 +740,7 @@ internal fun SummaryCard(
                 shape = MaterialTheme.shapes.medium
             ) {
                 Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                    TelemetryMetricStrip(
+                    CompactHistoryMetricStrip(
                         metrics = listOf(
                             TelemetryMetricSpec(
                                 Icons.Default.EvStation,
@@ -787,8 +795,7 @@ internal fun SummaryCard(
                                 valueFontSize = 16.sp
                             )
                         ),
-                        adaptive = false,
-                        maxColumns = 4
+                        numberFontSize = 14.sp
                     )
 
                 }

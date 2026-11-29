@@ -93,6 +93,68 @@ class ReadinessDiagnosticBehaviorTest {
             .single { it.step == DiagnosticStep.RECEIVE }.result)
     }
 
+    @Test fun newerApiObservationWinsOverOlderTpmsAndKeepsItsOwnSource() {
+        val now = java.time.Instant.parse("2026-11-28T12:00:00Z")
+        val local = ReadinessLocalEvidence(
+            latestVerifiedTpms = now.minusSeconds(3600).toEpochMilli(), readAt = now.toEpochMilli())
+        for (source in listOf("fleet_api", "telemetry_mqtt")) {
+            val at = now.minusSeconds(300)
+            val olderSource = if (source == "fleet_api") "telemetry_mqtt" else "fleet_api"
+            val data = ready.copy(items = listOf(
+                DataReadinessItem("battery", "available", olderSource, now.minusSeconds(600).toString()),
+                DataReadinessItem("live_status", "available", source, at.toString())
+            ))
+            val fact = resolveReadinessDiagnostics(data, true, true, local)
+                .single { it.step == DiagnosticStep.RECEIVE }
+            assertEquals(DiagnosticResult.PASS, fact.result)
+            assertEquals(source, fact.source)
+            assertEquals(at.toString(), fact.observedAt)
+            assertEquals("source_observation", fact.detail)
+            assertFalse(fact.olderReceipt)
+        }
+    }
+
+    @Test fun newerTpmsWinsButEqualTimesKeepApiSource() {
+        val now = java.time.Instant.parse("2026-11-28T12:00:00Z")
+        val apiAt = now.minusSeconds(7200)
+        val data = ready.copy(items = listOf(DataReadinessItem("live_status", "available", "fleet_api", apiAt.toString())))
+        val local = ReadinessLocalEvidence(latestVerifiedTpms = now.minusSeconds(3600).toEpochMilli(), readAt = now.toEpochMilli())
+        val newer = resolveReadinessDiagnostics(data, true, true, local).single { it.step == DiagnosticStep.RECEIVE }
+        assertEquals("room_verified", newer.source)
+        assertEquals(now.minusSeconds(3600).toString(), newer.observedAt)
+        assertEquals("collector_receipt", newer.detail)
+        assertTrue(newer.olderReceipt)
+
+        val tie = resolveReadinessDiagnostics(data, true, true, local.copy(latestVerifiedTpms = apiAt.toEpochMilli()))
+            .single { it.step == DiagnosticStep.RECEIVE }
+        assertEquals("fleet_api", tie.source)
+        assertEquals("source_observation", tie.detail)
+        assertEquals(apiAt.toString(), tie.observedAt)
+    }
+
+    @Test fun unqualifiedOrFutureObservationsNeverOverrideVerifiedLocalOrIdentityGate() {
+        val now = java.time.Instant.parse("2026-11-28T12:00:00Z")
+        val localAt = now.minusSeconds(60)
+        val local = ReadinessLocalEvidence(latestVerifiedTpms = localAt.toEpochMilli(),
+            readAt = now.toEpochMilli(), scopeVerified = true)
+        val data = ready.copy(items = listOf(
+            DataReadinessItem("live_status", "available", "fleet_api", now.plusSeconds(60).toString()),
+            DataReadinessItem("tpms", "available", "unverified_source", now.toString()),
+            DataReadinessItem("battery", "waiting_vehicle", "telemetry_mqtt", now.toString())
+        ))
+        val verified = resolveReadinessDiagnostics(data, true, true, local).single { it.step == DiagnosticStep.RECEIVE }
+        assertEquals("room_verified", verified.source)
+        assertEquals(localAt.toString(), verified.observedAt)
+        val mismatch = resolveReadinessDiagnostics(data, true, false, local).single { it.step == DiagnosticStep.RECEIVE }
+        assertEquals(DiagnosticResult.UNKNOWN, mismatch.result)
+        val offline = resolveReadinessDiagnostics(null, true, false, local).single { it.step == DiagnosticStep.RECEIVE }
+        assertEquals("room_verified", offline.source)
+        assertEquals(localAt.toString(), offline.observedAt)
+        val futureLocal = resolveReadinessDiagnostics(null, true, false,
+            local.copy(latestVerifiedTpms = now.plusSeconds(60).toEpochMilli())).single { it.step == DiagnosticStep.RECEIVE }
+        assertEquals(DiagnosticResult.UNKNOWN, futureLocal.result)
+    }
+
     @Test fun viewModelPublishesRealResolverEvidenceAndNoDiagnosticWrite() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {

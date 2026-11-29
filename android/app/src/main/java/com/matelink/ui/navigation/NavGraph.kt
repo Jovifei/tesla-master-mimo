@@ -461,14 +461,15 @@ fun NavGraph(
         context.launchBrowserChooser(url)
     }
 
-    LaunchedEffect(openDashboardAfterLogin, postLoginOnboarding) {
+    LaunchedEffect(openDashboardAfterLogin, postLoginOnboarding, currentRoute) {
         if (openDashboardAfterLogin &&
             (postLoginOnboarding is TeslaLoginOnboardingState.Pending ||
-                postLoginOnboarding is TeslaLoginOnboardingState.Ready)
+                postLoginOnboarding is TeslaLoginOnboardingState.Ready) && currentRoute.isNotBlank()
         ) {
-            suppressLoginRedirect = false
-            navController.navigateToDashboardAfterTeslaAuth()
-            teslaLoginViewModel.consumeDashboardAfterLogin()
+            if (teslaLoginViewModel.consumeDashboardAfterLogin() && currentRoute.contains("TeslaLogin")) {
+                suppressLoginRedirect = false
+                navController.navigateToDashboardAfterTeslaAuth()
+            }
         }
     }
 
@@ -485,9 +486,12 @@ fun NavGraph(
         teslaLoginViewModel.consumeRevealLoginError()
     }
 
-    LaunchedEffect(currentRoute) {
+    LaunchedEffect(currentRoute, connectionMode, sessionAccountId, isTeslaSessionAuthenticated) {
         if (currentRoute.contains("Dashboard")) {
             suppressLoginRedirect = false
+            if (connectionMode == ConnectionMode.TESLA_CLOUD && isTeslaSessionAuthenticated) {
+                teslaLoginViewModel.markDashboardVisible()
+            }
         }
     }
 

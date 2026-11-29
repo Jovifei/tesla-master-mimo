@@ -52,25 +52,58 @@ class StartDestinationViewModel @Inject constructor(
         viewModelScope.launch {
             val settings = settingsDataStore.settings.first()
             val instances = instanceDataStore.instances.first()
-            val session = jourVoltSessionStore.current()
-            val onboarding = teslaOnboardingStateStore.state.first()
-            val mode = connectionModeStore.resolveInitial(
+            val initialSession = jourVoltSessionStore.current()
+            val resolvedMode = connectionModeStore.resolveInitial(
                 settings = settings,
                 instances = instances,
-                hasJourVoltSession = session != null
+                hasJourVoltSession = initialSession != null
             )
+            val (bindingMode, bindingModeGeneration) = connectionModeStore.identitySnapshot()
+            val mode = bindingMode ?: resolvedMode
+            val (bindingSession, bindingLoginEpoch) = jourVoltSessionStore.loginIdentitySnapshot()
+            val bindingModeEpoch = connectionModeStore.persistentIdentityEpoch()
+            fun bindingCurrent(): Boolean {
+                val (current, epoch) = jourVoltSessionStore.loginIdentitySnapshot()
+                return current?.userId == bindingSession?.userId && epoch == bindingLoginEpoch &&
+                    connectionModeStore.currentIdentityGeneration() == bindingModeGeneration
+            }
+            val beforeBinding = teslaOnboardingStateStore.state.first()
+            if (mode == ConnectionMode.TESLA_CLOUD && bindingSession != null &&
+                beforeBinding.phase == TeslaOnboardingPhase.PENDING && beforeBinding.accountId == bindingSession.userId &&
+                beforeBinding.loginEpoch == null && beforeBinding.modeEpoch == null
+            ) {
+                teslaOnboardingStateStore.bindLegacyPending(bindingSession.userId, bindingLoginEpoch,
+                    bindingModeEpoch, ::bindingCurrent)
+            }
+            val onboarding = teslaOnboardingStateStore.state.first()
+            val (session, loginEpoch) = jourVoltSessionStore.loginIdentitySnapshot()
+            val (routingMode, modeGeneration) = connectionModeStore.identitySnapshot()
+            val modeEpoch = connectionModeStore.persistentIdentityEpoch()
+            val (latestSession, latestLoginEpoch) = jourVoltSessionStore.loginIdentitySnapshot()
+            val stableScope = routingMode != null && latestSession?.userId == session?.userId && latestLoginEpoch == loginEpoch &&
+                connectionModeStore.currentIdentityGeneration() == modeGeneration
+            val scoped = onboarding.loginEpoch == loginEpoch && onboarding.modeEpoch == modeEpoch
+            val legacy = onboarding.loginEpoch == null && onboarding.modeEpoch == null
+            val sameAccount = session != null && onboarding.accountId == session.userId
+            val refreshRequired = sameAccount && ((!scoped && !legacy) ||
+                (onboarding.phase == TeslaOnboardingPhase.PENDING && legacy))
             val hasPendingOnboarding = session != null &&
                 onboarding.accountId == session.userId &&
-                onboarding.phase in setOf(
-                    TeslaOnboardingPhase.CHECKING,
+                (scoped || legacy) &&
+                when (onboarding.phase) {
                     TeslaOnboardingPhase.PAIRING_REQUIRED,
-                    TeslaOnboardingPhase.PERMISSION_REQUIRED,
-                    TeslaOnboardingPhase.BLOCKED,
-                    TeslaOnboardingPhase.PENDING
-                )
-            _connectionMode.value = mode
+                    TeslaOnboardingPhase.PERMISSION_REQUIRED -> true
+                    TeslaOnboardingPhase.CHECKING -> !onboarding.dashboardAllowed || !scoped
+                    TeslaOnboardingPhase.BLOCKED -> !onboarding.dashboardAllowed || !scoped ||
+                        onboarding.reason != "telemetry_error"
+                    TeslaOnboardingPhase.PENDING -> !onboarding.dashboardAllowed || !scoped
+                    else -> false
+                }
+            _connectionMode.value = routingMode ?: mode
             _startDestination.value = when {
-                mode == ConnectionMode.SELF_HOSTED -> Screen.Dashboard
+                !stableScope -> Screen.TeslaLogin
+                routingMode == ConnectionMode.SELF_HOSTED -> Screen.Dashboard
+                refreshRequired -> Screen.TeslaLogin
                 hasPendingOnboarding -> Screen.TeslaLogin
                 session != null -> Screen.Dashboard
                 else -> Screen.TeslaLogin

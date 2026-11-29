@@ -509,7 +509,6 @@ fun DashboardScreen(
                         )
                     }
                     val displayState = status.state?.takeIf { it.isNotBlank() }
-                        ?: if (uiState.snapshotFreshness == SnapshotFreshness.HISTORY) "asleep" else null
                     displayState?.let { state ->
                         Surface(
                             color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
@@ -1458,13 +1457,15 @@ private fun DataSourceOfflineBanner(
 ) {
     val stale = freshness == SnapshotFreshness.HISTORY || freshness == SnapshotFreshness.UNAVAILABLE
     if (!stale) return
-    val observed = remember(observedAt) {
+    val context = LocalContext.current
+    val configuration = androidx.compose.ui.platform.LocalConfiguration.current
+    val timeZone = java.util.TimeZone.getDefault().id
+    val is24Hour = android.text.format.DateFormat.is24HourFormat(context)
+    val unknown = stringResource(R.string.unknown)
+    val observed = remember(observedAt, context, configuration.locales, timeZone, is24Hour, unknown) {
         observedAt?.let { raw ->
-            runCatching {
-                val instant = java.time.Instant.parse(raw)
-                android.text.format.DateFormat.getDateFormat(null).format(java.util.Date.from(instant)) + " " +
-                    android.text.format.DateFormat.getTimeFormat(null).format(java.util.Date.from(instant))
-            }.getOrNull() ?: raw
+            formatVehicleObservationTime(raw, android.text.format.DateFormat.getDateFormat(context),
+                android.text.format.DateFormat.getTimeFormat(context)) ?: unknown
         }
     }
     Surface(
@@ -1486,7 +1487,8 @@ private fun DataSourceOfflineBanner(
             )
             Column {
                 Text(
-                    text = stringResource(R.string.datasource_offline_title),
+                    text = stringResource(if (freshness == SnapshotFreshness.HISTORY)
+                        R.string.datasource_offline_title else R.string.datasource_unavailable_title),
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface

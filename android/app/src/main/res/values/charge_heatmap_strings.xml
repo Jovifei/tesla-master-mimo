@@ -1,0 +1,10 @@
+<resources>
+    <string name="charge_calendar_previous_month">Previous month</string>
+    <string name="charge_calendar_next_month">Next month</string>
+    <string name="charge_calendar_clear_day">Show all days</string>
+    <string name="charge_calendar_no_records">No returned charge records</string>
+    <string name="charge_calendar_energy_unknown">Charging energy unavailable</string>
+    <string name="charge_calendar_energy_partial">Partial charging energy: %1$s kWh</string>
+    <string name="charge_calendar_energy_known">Charging energy: %1$s kWh</string>
+    <string name="charge_calendar_legend">— no returned records · ? unavailable · ≈ partial</string>
+</resources>

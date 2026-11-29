@@ -10,8 +10,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -29,6 +31,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,6 +74,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -79,9 +83,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material3.HorizontalDivider
-import com.matelink.ui.components.HorizontalDayStrip
+import androidx.compose.material3.IconButton
+import com.matelink.ui.components.VerticalDayStack
 import com.matelink.ui.components.AppleDateGroupHeader
 import com.matelink.ui.components.HistoryDateGroup
 import com.matelink.ui.components.calendarHistoryGroups
@@ -197,19 +207,6 @@ fun DrivesScreen(
     }
 
     Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = stringResource(R.string.drives_title),
-                        fontWeight = FontWeight.SemiBold
-                    )
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface
-                )
-            )
-        },
         snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { padding ->
         PullToRefreshBox(
@@ -231,6 +228,7 @@ fun DrivesScreen(
                 parkedPairs = uiState.parkedPairs,
                 historySequence = uiState.historySequence,
                 chartData = uiState.chartData,
+                dailyChartData = uiState.dailyChartData,
                 chartGranularity = uiState.chartGranularity,
                 summary = uiState.summary,
                 selectedDateFilter = uiState.dateFilter,
@@ -264,7 +262,7 @@ fun DrivesScreen(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun DrivesContent(
+internal fun DrivesContent(
     historyScopeKey: String,
     isLoading: Boolean = false,
     isRefreshing: Boolean = false,
@@ -276,6 +274,7 @@ private fun DrivesContent(
     parkedPairs: Set<Pair<Int, Int>>,
     historySequence: List<DriveData>,
     chartData: List<DriveChartData>,
+    dailyChartData: List<DriveChartData>,
     chartGranularity: DriveChartGranularity,
     summary: DrivesSummary,
     selectedDateFilter: DriveDateFilter,
@@ -322,6 +321,26 @@ private fun DrivesContent(
         }
         groups
     }
+    var selectedDayKey by rememberSaveable(historyScopeKey) { mutableStateOf<String?>(null) }
+    val calendarGroups = remember(groupedDriveHistory, selectedDateFilter, customStartDate, customEndDate, selectedDayKey, dailyChartData) {
+        val selectedDate = selectedDayKey?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+        val groups = if (selectedDate != null && groupedDriveHistory.none { it.date == selectedDate } &&
+            dailyChartData.any { it.sortKey == selectedDate.toEpochDay() }) {
+            (groupedDriveHistory + HistoryDateGroup(selectedDate, selectedDate.toString(), emptyList()))
+                .sortedWith(compareByDescending<HistoryDateGroup<DriveHistoryItem>> { it.date })
+        } else groupedDriveHistory
+        calendarHistoryGroups(
+            groups,
+            if (selectedDateFilter == DriveDateFilter.CUSTOM) customStartDate
+            else selectedDateFilter.days?.let { LocalDate.now().minusDays((it - 1).coerceAtLeast(0)) },
+            if (selectedDateFilter == DriveDateFilter.CUSTOM) customEndDate
+            else selectedDateFilter.days?.let { LocalDate.now() }
+        )
+    }
+    val activeDayKey = selectedDriveHistoryDay(calendarGroups, selectedDayKey)
+    LaunchedEffect(historyScopeKey, calendarGroups.map { it.dateKey }) {
+        if (selectedDayKey != null && calendarGroups.none { it.dateKey == selectedDayKey }) selectedDayKey = null
+    }
     Box(modifier = Modifier.fillMaxSize()) {
     LazyColumn(
         state = listState,
@@ -342,6 +361,53 @@ private fun DrivesContent(
             )
         }
 
+        // The period chart and summary stay unchanged when selecting one day.
+        if (dailyChartData.isNotEmpty()) {
+            item {
+                DrivesChartsPager(
+                    chartData = chartData,
+                    granularity = chartGranularity,
+                    dailyChartData = dailyChartData,
+                    units = units,
+                    palette = palette,
+                    selectedDayKey = activeDayKey,
+                    onDaySelected = { selectedDayKey = it.toString() }
+                )
+            }
+        }
+
+        if (drives.isNotEmpty()) {
+            item(key = "history_day_stack") {
+                VerticalDayStack(
+                    groups = calendarGroups,
+                    scopeKey = historyScopeKey,
+                    selectedDateKey = activeDayKey,
+                    onSelectedDateKeyChange = { selectedDayKey = it }
+                ) { group ->
+                    Column(Modifier.fillMaxWidth()) {
+                        group.items.forEachIndexed { index, item ->
+                            if (index > 0) HorizontalDivider(Modifier.padding(horizontal = AppleTokens.rowHorizontal),
+                                thickness = AppleTokens.hairline, color = MaterialTheme.colorScheme.outlineVariant)
+                            when (item) {
+                                is DriveHistoryItem.Drive -> DriveRowItem(item.drive, driveMetrics[item.drive.id], units, palette) {
+                                    onDriveClick(item.drive.id)
+                                }
+                                is DriveHistoryItem.Parked -> ParkedRowItem(item, palette) {
+                                    onParkedClick(item.olderDrive.id, item.newerDrive.id, item.location)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (canLoadMore && !isLoadingMore) {
+                item(key = "day_stack_load_older") {
+                    TextButton(onClick = onLoadMore, modifier = Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.ui_load_older_days))
+                    }
+                }
+            }
+        }
 
         if (drives.isEmpty()) {
             item {
@@ -375,51 +441,7 @@ private fun DrivesContent(
                     }
                 }
             }
-        } else {
-            item(key = "history_day_stack") {
-                HorizontalDayStrip(groups = calendarHistoryGroups(groupedDriveHistory,
-                        if (selectedDateFilter == DriveDateFilter.CUSTOM) customStartDate
-                        else selectedDateFilter.days?.let { java.time.LocalDate.now().minusDays((it - 1).coerceAtLeast(0)) },
-                        if (selectedDateFilter == DriveDateFilter.CUSTOM) customEndDate
-                        else selectedDateFilter.days?.let { java.time.LocalDate.now() }), scopeKey = historyScopeKey) { group ->
-                    Column(Modifier.fillMaxWidth()) {
-                        group.items.forEachIndexed { index, item ->
-                            if (index > 0) HorizontalDivider(Modifier.padding(horizontal = AppleTokens.rowHorizontal),
-                                thickness = AppleTokens.hairline, color = MaterialTheme.colorScheme.outlineVariant)
-                            when (item) {
-                                is DriveHistoryItem.Drive -> DriveRowItem(item.drive, driveMetrics[item.drive.id], units, palette) {
-                                    onDriveClick(item.drive.id)
-                                }
-                                is DriveHistoryItem.Parked -> ParkedRowItem(item, palette) {
-                                    onParkedClick(item.olderDrive.id, item.newerDrive.id, item.location)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if (canLoadMore && !isLoadingMore) {
-                item(key = "day_stack_load_older") {
-                    TextButton(onClick = onLoadMore, modifier = Modifier.fillMaxWidth()) {
-                        Text(stringResource(R.string.ui_load_older_days))
-                    }
-                }
-            }
         }
-
-
-        // Drives charts (daily/weekly/monthly based on date range) - swipeable
-        if (chartData.isNotEmpty()) {
-            item {
-                DrivesChartsPager(
-                    chartData = chartData,
-                    granularity = chartGranularity,
-                    units = units,
-                    palette = palette
-                )
-            }
-        }
-
 
         if (isLoadingMore) {
             item(key = "loading_more_indicator") {
@@ -463,6 +485,16 @@ private fun DrivesContent(
     }
     }
 }
+
+/** Preserve an explicit choice, otherwise show the latest day with a drive. */
+internal fun selectedDriveHistoryDay(
+    groups: List<HistoryDateGroup<DriveHistoryItem>>,
+    selectedKey: String?
+): String? = groups.firstOrNull { it.dateKey == selectedKey }?.dateKey
+    ?: groups.filter { group -> group.date != null && group.items.any { it is DriveHistoryItem.Drive } }
+        .maxByOrNull { it.date!! }?.dateKey
+    ?: groups.firstOrNull { group -> group.items.any { it is DriveHistoryItem.Drive } }?.dateKey
+    ?: groups.firstOrNull()?.dateKey
 
 internal sealed interface DriveHistoryItem {
     val key: String
@@ -640,6 +672,7 @@ private fun DistanceFilterDropdown(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SummaryCard(
     summary: DrivesSummary, units: Units?, palette: CarColorPalette,
@@ -651,19 +684,20 @@ internal fun SummaryCard(
     val hasSummary = summary.totalDrives > 0
     val unavailable = stringResource(R.string.not_available)
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().testTag("drives_period_summary"),
         colors = CardDefaults.cardColors(
             containerColor = palette.surface
         )
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            FlowRow(modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(text = stringResource(R.string.summary), style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold, color = palette.onSurface)
+                Text(text = stringResource(R.string.summary), style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Normal, color = palette.onSurface)
+                DistanceFilterDropdown(selectedDistanceFilter, units, palette, onDistanceFilterSelected)
                 DateFilterDropdown(selectedDateFilter, customStartDate, customEndDate,
                     onDateFilterSelected, onCustomRangeSelected)
             }
@@ -672,7 +706,7 @@ internal fun SummaryCard(
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 shape = MaterialTheme.shapes.medium
             ) {
-                TelemetryMetricStrip(
+                CompactHistoryMetricStrip(
                     metrics = listOf(
                         TelemetryMetricSpec(
                             Icons.Default.DirectionsCar,
@@ -713,23 +747,14 @@ internal fun SummaryCard(
                         )
                     ),
                     modifier = Modifier.padding(vertical = 4.dp),
-                    adaptive = false,
-                    maxColumns = 4
+                    numberFontSize = 16.sp
                 )
             }
-            DistanceFilterDropdown(selectedDistanceFilter, units, palette, onDistanceFilterSelected)
         }
     }
 }
 
 /** Keep list rows to a place name, not a full province/city/street sentence. */
-private fun compactPlaceName(value: String): String {
-    if (value.length <= 12) return value
-    return runCatching {
-        com.matelink.util.parseChineseAddress(value).detailOnly.ifBlank { value }
-    }.getOrDefault(value)
-}
-
 @Composable
 private fun DriveRowItem(
     drive: DriveData,
@@ -741,8 +766,8 @@ private fun DriveRowItem(
     val receiptUnits = drivePresentationUnits(drive.lengthUnit, units)
     val unknown = stringResource(R.string.unknown)
     val (rawStart, rawEnd) = formatRouteAddresses(drive.startAddress, drive.endAddress, unknown)
-    val startCity = compactPlaceName(rawStart.takeUnless { it == unknown } ?: stringResource(R.string.drive_point_a))
-    val endCity = compactPlaceName(rawEnd.takeUnless { it == unknown } ?: stringResource(R.string.drive_point_b))
+    val startCity = rawStart.takeUnless { it == unknown } ?: stringResource(R.string.drive_point_a)
+    val endCity = rawEnd.takeUnless { it == unknown } ?: stringResource(R.string.drive_point_b)
 
     val energyPres = drive.historyEnergy(metrics)
     val unavailable = stringResource(R.string.not_available)
@@ -792,26 +817,14 @@ private fun DriveRowItem(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                if (startCity == endCity) {
-                    Text(
-                        startCity,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                } else {
-                    RouteIndicator(
-                        start = startCity,
-                        end = endCity,
-                        accent = palette.accent
-                    )
-                }
+                RouteIndicator(
+                    start = startCity,
+                    end = endCity,
+                    accent = palette.accent
+                )
                 Text(
-                    text = parseIsoInstant(drive.startDate)?.let {
-                        java.time.format.DateTimeFormatter.ofPattern("HH:mm")
-                            .format(it.atZone(java.time.ZoneId.systemDefault()))
-                    } ?: drive.startDate?.take(16).orEmpty(),
+                    text = formatEditorialDate(drive.startDate,
+                        android.text.format.DateFormat.is24HourFormat(LocalContext.current)),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -847,22 +860,39 @@ private fun DriveRowItem(
             )
         }
 
-        // One compact metrics line; unavailable energy takes no space.
-        val metricParts = buildList {
-            if (effText != unavailable) add("$effText kWh/100km")
-            if (distText != unavailable) add("$distText ${UnitFormatter.getDistanceUnit(receiptUnits)}")
-            if (durText != unavailable) add("$durText min")
-            if (speedText != unavailable) add("$speedText ${UnitFormatter.getSpeedUnit(receiptUnits)}")
-        }
-        if (metricParts.isNotEmpty()) {
-            Text(
-                text = metricParts.joinToString(" · "),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
+        CompactHistoryMetricStrip(
+            metrics = listOf(
+                TelemetryMetricSpec(
+                    icon = Icons.Default.Eco,
+                    label = stringResource(R.string.efficiency),
+                    value = effText,
+                    tint = Color(0xFF10B981),
+                    unit = "kWh/100km".takeIf { effText != unavailable }
+                ),
+                TelemetryMetricSpec(
+                    icon = CustomIcons.SteeringWheel,
+                    label = stringResource(R.string.distance),
+                    value = distText,
+                    tint = Color(0xFF0284C7),
+                    unit = UnitFormatter.getDistanceUnit(receiptUnits).takeIf { distText != unavailable }
+                ),
+                TelemetryMetricSpec(
+                    icon = Icons.Default.Timer,
+                    label = stringResource(R.string.duration),
+                    value = durText,
+                    tint = Color(0xFFD97706),
+                    unit = stringResource(R.string.visual_trip_duration_unit).takeIf { durText != unavailable }
+                ),
+                TelemetryMetricSpec(
+                    icon = Icons.Default.Speed,
+                    label = stringResource(R.string.max_speed),
+                    value = speedText,
+                    tint = Color(0xFF6366F1),
+                    unit = UnitFormatter.getSpeedUnit(receiptUnits).takeIf { speedText != unavailable }
+                )
+            ),
+            numberFontSize = 16.sp
+        )
     }
 }
 
@@ -997,10 +1027,31 @@ internal enum class DrivesChartType {
 private fun DrivesChartsPager(
     chartData: List<DriveChartData>,
     granularity: DriveChartGranularity,
+    dailyChartData: List<DriveChartData>,
     units: Units?,
-    palette: CarColorPalette
+    palette: CarColorPalette,
+    selectedDayKey: String?,
+    onDaySelected: (LocalDate) -> Unit
 ) {
-    val pagerState = rememberPagerState(pageCount = { DrivesChartType.entries.size })
+    val typeCount = DrivesChartType.entries.size
+    val pageCount = if (granularity == DriveChartGranularity.DAILY) typeCount else typeCount * 2
+    val pagerState = rememberPagerState(pageCount = { pageCount })
+    val pagerScope = rememberCoroutineScope()
+    val dailyTitles = listOf(
+        stringResource(R.string.chart_drives_per_day), stringResource(R.string.chart_time_per_day),
+        stringResource(R.string.chart_distance_per_day), stringResource(R.string.chart_speed_per_day)
+    )
+    val periodTitles = when (granularity) {
+        DriveChartGranularity.DAILY -> dailyTitles
+        DriveChartGranularity.WEEKLY -> listOf(
+            stringResource(R.string.chart_drives_per_week), stringResource(R.string.chart_time_per_week),
+            stringResource(R.string.chart_distance_per_week), stringResource(R.string.chart_speed_per_week)
+        )
+        DriveChartGranularity.MONTHLY -> listOf(
+            stringResource(R.string.chart_drives_per_month), stringResource(R.string.chart_time_per_month),
+            stringResource(R.string.chart_distance_per_month), stringResource(R.string.chart_speed_per_month)
+        )
+    }
 
     Column {
         Card(
@@ -1010,44 +1061,79 @@ private fun DrivesChartsPager(
             )
         ) {
             Column(
-                modifier = Modifier.padding(16.dp)
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
             ) {
                 HorizontalPager(
                     state = pagerState,
                     modifier = Modifier.fillMaxWidth()
                 ) { page ->
-                    val chartType = DrivesChartType.entries[page]
+                    val daily = page < typeCount
+                    val chartType = DrivesChartType.entries[page % typeCount]
                     DrivesChartPage(
-                        chartData = chartData,
-                        granularity = granularity,
+                        chartData = if (daily) dailyChartData else chartData,
+                        granularity = if (daily) DriveChartGranularity.DAILY else granularity,
                         chartType = chartType,
                         units = units,
-                        palette = palette
+                        palette = palette,
+                        selectedDayKey = if (daily) selectedDayKey else null,
+                        onDaySelected = if (daily) onDaySelected else null
                     )
                 }
             }
         }
 
         // Page indicator dots
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(2.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.Center
         ) {
-            repeat(DrivesChartType.entries.size) { index ->
+            repeat(pageCount) { index ->
                 val isSelected = pagerState.currentPage == index
+                val title = if (index < typeCount) dailyTitles[index] else periodTitles[index - typeCount]
+                val pageDescription = "$title ${index + 1}/$pageCount"
                 Box(
                     modifier = Modifier
-                        .padding(horizontal = 4.dp)
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (isSelected) palette.accent
-                            else palette.onSurfaceVariant.copy(alpha = 0.3f)
-                        )
-                )
+                        .size(36.dp)
+                        .clickable(role = Role.Tab) { pagerScope.launch { pagerState.animateScrollToPage(index) } }
+                        .semantics { contentDescription = pageDescription; selected = isSelected },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(Modifier.size(8.dp).clip(CircleShape).background(
+                        if (isSelected) palette.accent else palette.onSurfaceVariant.copy(alpha = 0.3f)
+                    ))
+                }
             }
         }
+    }
+}
+
+internal fun drivesChartRows(
+    chartData: List<DriveChartData>,
+    chartType: DrivesChartType,
+    units: Units?,
+    countUnit: String,
+    durationUnit: String,
+    unavailable: String,
+    includeMissing: Boolean
+): List<Pair<DriveChartData, BarChartData>> {
+    val distanceUnit = if (units?.isImperial == true) "mi" else "km"
+    val speedUnit = if (units?.isImperial == true) "mph" else "km/h"
+    return chartData.mapNotNull { data ->
+        val value = when (chartType) {
+            DrivesChartType.COUNT -> data.count.toDouble()
+            DrivesChartType.TIME -> data.totalDurationMin?.toDouble()
+            DrivesChartType.DISTANCE -> data.totalDistance?.let { UnitFormatter.distanceKmDisplayValue(it, units) }
+            DrivesChartType.TOP_SPEED -> data.maxSpeed?.let { UnitFormatter.speedKmhDisplayValue(it.toDouble(), units) }
+        }
+        if (value == null && !includeMissing) return@mapNotNull null
+        val label = if (value == null) unavailable else when (chartType) {
+            DrivesChartType.COUNT -> "${data.count} $countUnit"
+            DrivesChartType.TIME -> "${value.toInt()} $durationUnit"
+            DrivesChartType.DISTANCE -> "${visualTripNumber(value)} $distanceUnit"
+            DrivesChartType.TOP_SPEED -> "${visualTripNumber(value, 0)} $speedUnit"
+        }
+        data to BarChartData(data.label, value ?: 0.0, label, hasValue = value != null)
     }
 }
 
@@ -1060,7 +1146,9 @@ internal fun DrivesChartPage(
     granularity: DriveChartGranularity,
     chartType: DrivesChartType,
     units: Units?,
-    palette: CarColorPalette
+    palette: CarColorPalette,
+    selectedDayKey: String? = null,
+    onDaySelected: ((LocalDate) -> Unit)? = null
 ) {
     val isImperial = units?.isImperial == true
     val distanceUnit = if (isImperial) "mi" else "km"
@@ -1103,46 +1191,32 @@ internal fun DrivesChartPage(
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.Normal,
                 color = palette.onSurface
             )
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(2.dp))
 
-        val barData = when (chartType) {
-            DrivesChartType.COUNT -> chartData.map { data ->
-                BarChartData(
-                    label = data.label,
-                    value = data.count.toDouble(),
-                    displayValue = "${data.count} $countUnit"
-                )
-            }
-            DrivesChartType.TIME -> chartData.mapNotNull { data ->
-                val duration = data.totalDurationMin ?: return@mapNotNull null
-                BarChartData(
-                    label = data.label,
-                    value = duration.toDouble(),
-                    displayValue = "$duration $durationUnit"
-                )
-            }
-            DrivesChartType.DISTANCE -> chartData.mapNotNull { data ->
-                val distance = data.totalDistance?.let { UnitFormatter.distanceKmDisplayValue(it, units) } ?: return@mapNotNull null
-                BarChartData(
-                    label = data.label,
-                    value = distance,
-                    displayValue = "${visualTripNumber(distance)} $distanceUnit"
-                )
-            }
-            DrivesChartType.TOP_SPEED -> chartData.mapNotNull { data ->
-                val speed = data.maxSpeed?.let { UnitFormatter.speedKmhDisplayValue(it.toDouble(), units) } ?: return@mapNotNull null
-                BarChartData(
-                    label = data.label,
-                    value = speed.toDouble(),
-                    displayValue = "${visualTripNumber(speed, 0)} $speedUnit"
-                )
-            }
+        val chartRows = drivesChartRows(chartData, chartType, units, countUnit, durationUnit,
+            stringResource(R.string.not_available), includeMissing = onDaySelected != null)
+        val selectedDay = selectedDayKey?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+        val selectedGlobalIndex = selectedDay?.let { day ->
+            chartRows.indexOfFirst { it.first.sortKey == day.toEpochDay() }.takeIf { it >= 0 }
         }
+        val pageSize = 31
+        var dailyPage by remember(chartData, chartType) {
+            mutableStateOf((selectedGlobalIndex ?: 0) / pageSize)
+        }
+        LaunchedEffect(selectedGlobalIndex, chartData) {
+            if (selectedGlobalIndex != null) dailyPage = selectedGlobalIndex / pageSize
+        }
+        val lastDailyPage = ((chartRows.size - 1).coerceAtLeast(0)) / pageSize
+        val pageStart = if (onDaySelected == null) 0 else dailyPage.coerceIn(0, lastDailyPage) * pageSize
+        val visibleRows = if (onDaySelected == null) chartRows else
+            chartRows.subList(pageStart, minOf(pageStart + pageSize, chartRows.size))
+        val barData = visibleRows.map { it.second }
+        val selectedIndex = selectedGlobalIndex?.minus(pageStart)?.takeIf { it in barData.indices }
 
         val valueFormatter: (Double) -> String = when (chartType) {
             DrivesChartType.COUNT -> { v -> "${v.toInt()} $countUnit" }
@@ -1189,7 +1263,7 @@ internal fun DrivesChartPage(
                 overflow = TextOverflow.Ellipsis
             )
         }
-        if (barData.isEmpty()) {
+        if (barData.none { it.hasValue }) {
             Text(
                 text = stringResource(R.string.not_available),
                 style = MaterialTheme.typography.bodyMedium,
@@ -1197,15 +1271,44 @@ internal fun DrivesChartPage(
             )
         }
 
-        InteractiveBarChart(
-            data = barData,
-            modifier = Modifier.fillMaxWidth(),
-            barColor = palette.accent,
-            labelColor = palette.onSurfaceVariant,
-            showEveryNthLabel = labelInterval,
-            valueFormatter = valueFormatter,
-            yAxisFormatter = yAxisFormatter
-        )
+        if (onDaySelected == null) {
+            InteractiveBarChart(
+                data = barData, modifier = Modifier.fillMaxWidth(), barColor = palette.accent,
+                labelColor = palette.onSurfaceVariant, showEveryNthLabel = labelInterval,
+                valueFormatter = valueFormatter, yAxisFormatter = yAxisFormatter, chartHeight = 90.dp
+            )
+        } else {
+            if (lastDailyPage > 0) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { dailyPage-- }, enabled = dailyPage > 0) {
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, stringResource(R.string.ui_day_older))
+                    }
+                    Text("${barData.first().label} – ${barData.last().label}", style = MaterialTheme.typography.labelSmall)
+                    IconButton(onClick = { dailyPage++ }, enabled = dailyPage < lastDailyPage) {
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, stringResource(R.string.ui_day_newer))
+                    }
+                }
+            }
+            val chartScroll = rememberScrollState()
+            LaunchedEffect(selectedIndex, chartScroll.maxValue) {
+                if (selectedIndex != null && barData.size > 1 && chartScroll.maxValue > 0) {
+                    chartScroll.scrollTo((chartScroll.maxValue.toLong() * selectedIndex / barData.lastIndex).toInt())
+                }
+            }
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val chartWidth = maxOf(maxWidth, 32.dp * barData.size)
+                Box(Modifier.fillMaxWidth().horizontalScroll(chartScroll)) {
+                    InteractiveBarChart(
+                        data = barData, modifier = Modifier.width(chartWidth).testTag("drives_daily_chart"),
+                        barColor = palette.accent, labelColor = palette.onSurfaceVariant,
+                        showEveryNthLabel = labelInterval, valueFormatter = valueFormatter,
+                        yAxisFormatter = yAxisFormatter, selectedIndex = selectedIndex, chartHeight = 90.dp,
+                        onBarSelected = { index -> onDaySelected(LocalDate.ofEpochDay(visibleRows[index].first.sortKey)) }
+                    )
+                }
+            }
+        }
     }
 }
 

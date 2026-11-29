@@ -1,5 +1,7 @@
 package com.matelink.data.repository
 
+import com.matelink.domain.analytics.safeEnergyInputDiagnostic
+
 import com.matelink.data.api.models.HistoryContextData
 import com.matelink.data.api.models.isValidFor
 import com.matelink.data.api.UrlSecurity
@@ -546,7 +548,13 @@ class TeslamateRepository @Inject constructor(
     }
 
     override suspend fun getCarStatus(carId: Int): ApiResult<CarStatusWithUnits> {
-        if (isMockMode()) return ApiResult.Success(CarStatusWithUnits(MockDataProvider.getCarStatus(), MockDataProvider.getUnits()))
+        if (isMockMode()) {
+            val status = MockDataProvider.getCarStatus()
+            return ApiResult.Success(
+                CarStatusWithUnits(status, MockDataProvider.getUnits()),
+                ApiResponseMetadata(source = BuildConfig.JOURVOLT_MOCK_SOURCE)
+            )
+        }
         return executeWithFallback { api ->
             try {
                 val response = api.getCarStatus(carId)
@@ -681,7 +689,7 @@ class TeslamateRepository @Inject constructor(
     ): ApiResult<List<DriveData>> {
         if (isMockMode()) {
             return ApiResult.Success(
-                com.matelink.data.api.models.DrivesData(MockDataProvider.getDrives(), units = MockDataProvider.getUnits()).receivedDrives(),
+                com.matelink.data.api.models.DrivesData(MockDataProvider.getDrives(settingsRepository.mockHistoryAnchor), units = MockDataProvider.getUnits()).receivedDrives(),
                 ApiResponseMetadata(availability = "available", source = BuildConfig.JOURVOLT_MOCK_SOURCE, coveragePercent = 100.0)
             )
         }
@@ -703,8 +711,14 @@ class TeslamateRepository @Inject constructor(
     }
 
     suspend fun getDriveDetail(carId: Int, driveId: Int): ApiResult<DriveDetail> {
-        if (isMockMode()) return ApiResult.Success(requireNotNull(com.matelink.data.api.models.DriveDetailData(
-            drive = MockDataProvider.getDriveDetail(driveId), units = MockDataProvider.getUnits()).receivedDrive()))
+        if (isMockMode()) {
+            val mock = MockDataProvider.getDriveDetail(driveId, settingsRepository.mockHistoryAnchor)
+                ?: return ApiResult.Error("No mock drive detail returned", 404)
+            val detail = com.matelink.data.api.models.DriveDetailData(
+                drive = mock, units = MockDataProvider.getUnits()
+            ).receivedDrive()
+            return ApiResult.Success(requireNotNull(detail))
+        }
         val requestedAt = java.time.Instant.now()
         return executeWithFallback { api ->
             try {
@@ -725,7 +739,7 @@ class TeslamateRepository @Inject constructor(
         }.also { result ->
             val diagnostic = when (result) {
                 is ApiResult.Error -> historyFailureDiagnostic("drive_detail", requestedAt, result)
-                is ApiResult.Success -> "stage=drive_detail requested_at=$requestedAt http=2xx category=success sample_count=${result.data.positions?.size ?: "none"}"
+                is ApiResult.Success -> "stage=drive_detail requested_at=$requestedAt http=2xx category=success sample_count=${result.data.positions?.size ?: "none"} " + result.data.safeEnergyInputDiagnostic()
             }
             android.util.Log.i("HistorySync", diagnostic)
         }
@@ -798,6 +812,7 @@ class TeslamateRepository @Inject constructor(
 
     override suspend fun getDataReadiness(carId: Int): ApiResult<DataReadiness> {
         if (isMockMode()) return ApiResult.Success(compatibilityDataReadiness(carId))
+        val requestedAt = java.time.Instant.now()
         val allowLegacyCompatibility = connectionModeStore.mode.first() == ConnectionMode.SELF_HOSTED
         return executeWithFallback { api ->
             dataReadinessResultForResponse(
@@ -805,6 +820,12 @@ class TeslamateRepository @Inject constructor(
                 carId,
                 allowLegacyCompatibility
             )
+        }.also { result ->
+            val outcome = when (result) {
+                is ApiResult.Error -> "http=${result.code ?: "none"} category=${historyFailureCategory(result)}"
+                is ApiResult.Success -> "http=2xx category=success"
+            }
+            android.util.Log.i("HistorySync", "stage=readiness requested_at=$requestedAt $outcome")
         }
     }
 
@@ -818,8 +839,15 @@ class TeslamateRepository @Inject constructor(
     override suspend fun getCloudTelemetryDiagnostics(carId: Int, fence: com.matelink.data.api.ArchiveEnrollmentRequestFence?): ApiResult<FleetTelemetryDiagnostics> {
         if (isMockMode()) return ApiResult.Error("Fleet diagnostics unavailable")
         if (fence == null) return ApiResult.Error("Diagnostic identity unavailable")
+        val requestedAt = java.time.Instant.now()
         return executeWithFallback(requiredCloudMode = true, noRetry = true) { api ->
             fleetTelemetryDiagnosticsResultForResponse(api.getTelemetryDiagnostics(carId, fence))
+        }.also { result ->
+            val outcome = when (result) {
+                is ApiResult.Error -> "http=${result.code ?: "none"} category=${historyFailureCategory(result)}"
+                is ApiResult.Success -> "http=2xx category=success"
+            }
+            android.util.Log.i("HistorySync", "stage=telemetry_diagnostics requested_at=$requestedAt $outcome")
         }
     }
 

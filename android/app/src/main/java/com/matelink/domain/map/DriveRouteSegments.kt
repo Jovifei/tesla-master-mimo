@@ -8,7 +8,20 @@ import com.matelink.util.parseIsoInstant
 fun observedDriveRouteSegments(
     positions: List<DrivePosition>, startDate: String? = null, endDate: String? = null,
     maxGapMs: Long = 60_000L
-): List<List<Pair<Double, Double>>> {
+): List<List<Pair<Double, Double>>> =
+    observedDrivePositionSegments(positions, startDate, endDate, maxGapMs).map { segment ->
+        buildList {
+            segment.forEach { sample ->
+                val coordinate = requireNotNull(sample.latitude) to requireNotNull(sample.longitude)
+                if (lastOrNull() != coordinate) add(coordinate)
+            }
+        }
+    }
+
+internal fun observedDrivePositionSegments(
+    positions: List<DrivePosition>, startDate: String? = null, endDate: String? = null,
+    maxGapMs: Long = 60_000L
+): List<List<DrivePosition>> {
     require(maxGapMs > 0)
     val start = parseIsoInstant(startDate)?.toEpochMilli()
     val end = parseIsoInstant(endDate)?.toEpochMilli()
@@ -18,8 +31,8 @@ fun observedDriveRouteSegments(
         val at = parseIsoInstant(point.date)?.toEpochMilli() ?: return@mapIndexedNotNull null
         if ((start != null && at < start) || (end != null && at > end)) null else Triple(at, index, point)
     }.groupBy { it.first }.toSortedMap()
-    val segments = mutableListOf<List<Pair<Double, Double>>>()
-    var segment = mutableListOf<Pair<Double, Double>>()
+    val segments = mutableListOf<List<DrivePosition>>()
+    var segment = mutableListOf<DrivePosition>()
     var previousAt: Long? = null
     var previousIndex: Int? = null
     fun flush() { if (segment.isNotEmpty()) segments += segment.toList(); segment = mutableListOf() }
@@ -40,7 +53,10 @@ fun observedDriveRouteSegments(
             }
         } == true
         if (point == null || missingTimeBetween || previousAt?.let { at.toDouble() - it > maxGapMs } == true) flush()
-        if (point != null && segment.lastOrNull() != point) segment += point
+        if (point != null) {
+            val speed = group.map { it.third.speed }.distinct().singleOrNull()
+            segment += group.first().third.copy(latitude = point.first, longitude = point.second, speed = speed)
+        }
         previousAt = if (point == null) null else at
         previousIndex = index
     }

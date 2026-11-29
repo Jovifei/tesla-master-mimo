@@ -61,12 +61,19 @@ class TripNotificationManager @Inject constructor(@ApplicationContext private va
     companion object { const val CHANNEL_ID = "trip_updates_channel" }
 
     /** Returns false when permission/channel settings prevent delivery. */
-    override fun showCompletedDrive(carId: Int, summary: DriveSummary): Boolean {
+    override fun showCompletedDrive(carId: Int, summary: DriveSummary): Boolean =
+        showCompletedDrives(carId, listOf(summary))
+
+    internal fun showCompletedDrives(carId: Int, summaries: List<DriveSummary>): Boolean {
+        require(summaries.isNotEmpty())
+        val summary = summaries.first()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && ContextCompat.checkSelfPermission(
                 context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return false
         if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
-        val spec = buildTripNotificationSpec(carId, summary.driveId,
-            context.getString(R.string.trip_notification_title), context.getString(R.string.completed_drive_body))
+        val spec = buildTripNotificationSpec(carId, if (summaries.size == 1) summary.driveId else 0,
+            context.getString(R.string.trip_notification_title),
+            if (summaries.size == 1) context.getString(R.string.completed_drive_body)
+            else context.getString(R.string.completed_drives_batch_body, summaries.size))
         return runCatching {
             val manager = context.getSystemService(NotificationManager::class.java)
             createChannel(manager)

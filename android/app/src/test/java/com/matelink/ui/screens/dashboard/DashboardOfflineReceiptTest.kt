@@ -15,7 +15,15 @@ import com.matelink.data.sync.HistoryResourceFixture
 import com.squareup.moshi.Moshi
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Rule
@@ -140,5 +148,86 @@ class DashboardOfflineReceiptTest {
         assertEquals(5.0, historical.chargeEnergyAdded!!, 0.0)
         assertEquals(42.0, original.speed!!, 0.0)
         assertTrue(original.isCharging)
+    }
+
+    @Test fun displayPreservesRealZeroAndNeverInventsMissingValues() {
+        val live = CarStatus(odometer = 0.0,
+            batteryDetails = BatteryDetails(batteryLevel = 0, ratedBatteryRange = 0.0))
+        val cached = dashboardHistoricalStatus(CarStatus(state = "driving", odometer = 123.0,
+            batteryDetails = BatteryDetails(batteryLevel = 73)))
+        assertSame(live, dashboardDisplayStatus(live, cached, true, "car"))
+        assertEquals(0, dashboardDisplayStatus(live, cached, true, "car")?.batteryLevel)
+        assertEquals(0.0, dashboardDisplayStatus(live, cached, true, "car")?.ratedBatteryRangeKm!!, 0.0)
+        assertEquals(0.0, dashboardDisplayStatus(live, cached, true, "car")?.odometer!!, 0.0)
+        val partial = CarStatus(batteryDetails = BatteryDetails(batteryLevel = 0))
+        val shown = dashboardDisplayStatus(partial, cached, true, "car")!!
+        assertEquals(0, shown.batteryLevel)
+        assertNull(shown.ratedBatteryRangeKm)
+        assertNull(shown.odometer)
+        assertSame(cached, dashboardDisplayStatus(null, cached, true, "car"))
+        assertNull(cached.state)
+        val missing = dashboardDisplayStatus(null, null, true, "car")!!
+        assertNull(missing.state)
+        assertNull(missing.batteryLevel)
+        assertNull(missing.ratedBatteryRangeKm)
+        assertNull(missing.idealBatteryRangeKm)
+        assertNull(missing.estBatteryRangeKm)
+        assertNull(missing.odometer)
+        assertNull(dashboardDisplayStatus(null, null, false, "car"))
+    }
+
+    @Test fun socSampleUsesObservationTimeAndRejectsMissingOrFutureTime() = runBlocking(Dispatchers.IO) {
+        val now = java.time.Instant.parse("2026-11-28T12:00:00Z")
+        val old = now.minusSeconds(7200)
+        assertNull(dashboardSocObservationMillis(null, now))
+        assertNull(dashboardSocObservationMillis("invalid", now))
+        assertNull(dashboardSocObservationMillis(now.plusSeconds(1).toString(), now))
+        assertNull(dashboardSocObservationMillis("-999999999-01-01T00:00:00Z", now))
+        assertEquals(old.toEpochMilli(), dashboardSocObservationMillis(old.toString(), now)!!)
+
+        val fixture = HistoryResourceFixture(File(temp.root, "dashboard-soc-time.db"))
+        try {
+            fixture.initialize(cloud = true)
+            val store = com.matelink.data.local.SocHistoryStore(fixture.db.socSampleDao())
+            val localId = fixture.localId(1)
+            assertTrue(store.record(localId, 0, dashboardSocObservationMillis(old.toString(), now)!!, "status"))
+            val sample = store.observeSince(localId, old.minusSeconds(3600).toEpochMilli()).first().single()
+            assertEquals(old.toEpochMilli(), sample.observedAtEpochMs)
+            assertEquals(0, sample.socPercent)
+        } finally { fixture.close() }
+    }
+
+    @Test fun recentHistoryConsumerClearsOldVehicleAndNeverReadsAnyCarFallback() = runBlocking(Dispatchers.IO) {
+        val fixture = HistoryResourceFixture(File(temp.root, "dashboard-history-switch.db"))
+        try {
+            fixture.initialize(cloud = true)
+            fixture.seed(1, 1, 0)
+            fixture.seed(2, 1, 0)
+            val scope = fixture.vehicleContexts.captureReadScope()
+            val first = DashboardHistoryBinding(scope, fixture.vehicleContexts.cachedContextForRemote(1, scope)!!)
+            val second = DashboardHistoryBinding(scope, fixture.vehicleContexts.cachedContextForRemote(2, scope)!!)
+            val selected = MutableStateFlow<DashboardHistoryBinding?>(first)
+            val events = Channel<List<com.matelink.data.local.entity.DriveSummary>>(Channel.UNLIMITED)
+            fixture.calls.clear()
+            val collector = launch {
+                observeDashboardHistory(selected, fixture.db.driveSummaryDao()) { binding ->
+                    selected.value == binding && fixture.vehicleContexts.captureReadScope() == binding.scope &&
+                        fixture.vehicleContexts.isHistoryContextCurrentNow(binding.scope, binding.vehicle)
+                }.collect { (_, rows) -> events.send(rows) }
+            }
+            try {
+                suspend fun nextRows() = withTimeout(10_000) { events.receiveAsFlow().first { it.isNotEmpty() } }
+                assertTrue(nextRows().all { it.carId == first.vehicle.localHistoryCarId })
+                selected.value = second
+                val transition = withTimeout(10_000) { events.receiveAsFlow().first { rows ->
+                    rows.isEmpty() || rows.any { it.carId == second.vehicle.localHistoryCarId }
+                } }
+                assertTrue(transition.isEmpty())
+                assertTrue(nextRows().all { it.carId == second.vehicle.localHistoryCarId })
+                selected.value = null
+                withTimeout(10_000) { events.receiveAsFlow().first { it.isEmpty() } }
+                assertTrue(fixture.calls.isEmpty())
+            } finally { collector.cancelAndJoin() }
+        } finally { fixture.close() }
     }
 }

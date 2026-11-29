@@ -37,6 +37,7 @@ private data class AmapMapContent(
     val polylinePoints: List<Pair<Double, Double>>,
     val polylineSegments: List<List<Pair<Double, Double>>>,
     val polylineColor: Int,
+    val segmentColors: List<Int>,
     val zoom: Float,
     val polylineDotted: Boolean = false
 )
@@ -87,7 +88,8 @@ fun AmapNativeMapView(
     onLoaded: () -> Unit = {},
     onFailure: () -> Unit = {},
     polylineSegments: List<List<Pair<Double, Double>>>? = null,
-    polylineDotted: Boolean = false
+    polylineDotted: Boolean = false,
+    segmentColors: List<Color> = emptyList()
 ) {
     val context = LocalContext.current
     val savedState = rememberSaveable { Bundle() }
@@ -114,6 +116,7 @@ fun AmapNativeMapView(
         polylinePoints = validPolyline,
         polylineSegments = validSegments,
         polylineColor = polylineColor.toArgb(),
+        segmentColors = segmentColors.map { it.toArgb() },
         zoom = zoom,
         polylineDotted = polylineDotted
     )
@@ -185,11 +188,12 @@ private fun renderMapContent(handle: AmapMapHandle): Boolean {
                     .title(marker.title)
             )
         }
-        content.polylineSegments.filter { it.size >= 2 }.forEach { segment ->
+        content.polylineSegments.forEachIndexed { index, segment ->
+            if (segment.size < 2) return@forEachIndexed
             map.addPolyline(
                 PolylineOptions()
                     .addAll(segment.map { LatLng(it.first, it.second) })
-                    .color(content.polylineColor)
+                    .color(content.segmentColors.getOrElse(index) { content.polylineColor })
                     .width(18f)
                     .setDottedLine(content.polylineDotted)
                     .lineJoinType(PolylineOptions.LineJoinType.LineJoinRound)

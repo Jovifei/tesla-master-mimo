@@ -251,9 +251,10 @@
     <string name="snapshot_source_mixed">混合来源</string>
     <string name="snapshot_source_unavailable">数据不可用</string>
     <string name="snapshot_source_asleep">车辆休眠</string>
-    <string name="datasource_offline_title">数据源离线 · 当前显示最后已知状态</string>
-    <string name="datasource_offline_last_sync">最后同步：%1$s</string>
-    <string name="datasource_offline_no_sync">尚无成功同步；接通数据源后自动刷新</string>
+    <string name="datasource_offline_title">车辆数据较旧 · 显示最后已知状态</string>
+    <string name="datasource_unavailable_title">车辆数据暂不可用 · 等待更新</string>
+    <string name="datasource_offline_last_sync">车辆数据时间：%1$s</string>
+    <string name="datasource_offline_no_sync">尚无有效的车辆观测时间</string>
     <string name="status_unknown">未知</string>
     <string name="battery_history_navigation_note">查看已记录的电池历史与容量详情</string>
     <string name="battery_history_expand_note">点开查看本机小时级电量记录</string>
@@ -1793,10 +1794,17 @@
     <string name="history_archive_link_pending">此列表使用已验证的云端来源。原手机记录、费用修改和本地分析仍保留，暂未关联到此列表。</string>
     <string name="completed_charge_title">充电已完成</string>
     <string name="completed_charge_body">发现新的充电记录，可查看详情。</string>
+    <string name="completed_charges_batch_body">已同步 %1$d 条充电记录，打开应用查看详情。</string>
+    <string name="completed_events_batch_title">新记录已同步</string>
+    <string name="completed_events_batch_body">已同步 %1$d 条充电记录和 %2$d 条行程。可查看最新%3$s详情。</string>
+    <string name="completed_events_latest_charge">充电</string>
+    <string name="completed_events_latest_drive">行程</string>
+    <string name="completed_events_open_latest">查看最新详情</string>
     <string name="completed_charge_open">查看详情</string>
     <string name="tpms_change_title">胎压明显变化提醒</string>
     <string name="tpms_change_body">%1$s 胎压由 %2$.2f 变为 %3$.2f bar</string>
     <string name="completed_drive_body">新行程已同步，打开应用查看详情。</string>
+    <string name="completed_drives_batch_body">已同步 %1$d 条行程，打开应用查看详情。</string>
     <string name="tpms_change_help">比较连续真实观测。这是变化提示，不诊断故障，也不替代车辆警告。旧未验证记录仍保留，但不参与趋势与提醒；系统通知权限与通道设置仍生效。</string>
     <string name="tpms_change_delta">变化幅度（bar，0.1–2.0）</string>
     <string name="tpms_change_hours">最大间隔（小时，1–720）</string>
@@ -1813,6 +1821,8 @@
     <string name="diagnostic_handled">已记录处理 · 用户实际收到仍未知</string>
     <string name="diagnostic_empty">尚未发现合格本地历史</string>
     <string name="diagnostic_source_response">当前作用域接口响应</string>
+    <string name="diagnostic_source_telemetry_mqtt">接口观测：telemetry_mqtt</string>
+    <string name="diagnostic_source_fleet_api">接口观测：fleet_api</string>
     <string name="diagnostic_source_identity">已验证的缓存车辆绑定</string>
     <string name="diagnostic_source_room">本地 Room 记录</string>
     <string name="diagnostic_source_journal">持久化完成事件日志</string>
@@ -1821,6 +1831,7 @@
     <string name="diagnostic_authorization_detail">当前接口响应匹配已认证账号、来源与车辆绑定，不代表遥测配置成功或已接收数据。可查看下方独立授权入口。</string>
     <string name="diagnostic_vehicle_detail">响应车辆 UID 与已验证的本地命名空间匹配。未知来源旧档案不会自动关联。可核对当前选中车辆。</string>
     <string name="diagnostic_receive_detail">记录到所示时间的来源证据，不代表数据新鲜、持续遥测或完整行程。可等待车辆自然活动，本诊断不会唤醒车辆。</string>
+    <string name="diagnostic_receive_tpms_detail">所示时间是本地已验证的胎压采集回执，不代表所有车辆数据新鲜、持续遥测或完整行程。可等待车辆自然活动，本诊断不会唤醒车辆。</string>
     <string name="diagnostic_history_detail">已验证胎压记录存在：%1$d；已存行程：%2$d；已存充电：%3$d。包含能耗未知记录，排除隔离记录。落库不代表能量合格、实时接收或新鲜度。可查看现有历史，本诊断不导入或迁移。</string>
     <string name="diagnostic_delivery_detail">Android 支持本地通知；应用通知开关：%1$s。待系统处理：%2$d；日志记录系统处理：%3$d；应用内处理：%4$d。双端确认后事件可能已移除。权限、处理和自然收到分别判断，用户自然收到仍未知。可手动查看系统通知设置。</string>
     <string name="diagnostic_enabled">已启用</string>
@@ -1871,4 +1882,5 @@
     <string name="charge_avg_energy">单次平均</string>
     <string name="charge_unit_cost_label">单价</string>
     <string name="charge_avg_power_label">均功</string>
+    <string name="drive_route_speed_legend">路线速度 · 相邻采样均值（km/h）</string>
 </resources>

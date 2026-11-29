@@ -115,7 +115,12 @@ android {
                 "Debug build must use an isolated applicationId suffix"
             }
             applicationIdSuffix = customAppIdSuffix
-            resValue("string", "app_name", "MateLink Test")
+            if (customAppIdSuffix == ".test.mock.charge261126") {
+                manifestPlaceholders["appLabel"] = "MateLink 离线测试"
+                resValue("string", "app_name", "MateLink 离线测试")
+            } else {
+                resValue("string", "app_name", "MateLink Test")
+            }
             buildConfigField("boolean", "JOURVOLT_MOCK_LOGIN", "true")
             buildConfigField("String", "JOURVOLT_MOCK_SOURCE", "\"mock_fixture\"")
             buildConfigField("boolean", "JOURVOLT_CLOUD_LOGIN", "false")

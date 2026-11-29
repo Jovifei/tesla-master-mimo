@@ -37,6 +37,34 @@ internal suspend fun <T> deliverPendingCompletions(
     }
 }
 
+/** Coalesce only the qualified snapshot. Failed posts retain every acknowledgement. */
+internal suspend fun <T> deliverPendingCompletionBatch(
+    events: List<CompletedChargeEvent>, scopeStillCurrent: suspend () -> Boolean,
+    resolve: suspend (CompletedChargeEvent) -> T?,
+    post: (List<Pair<CompletedChargeEvent, T>>) -> Boolean,
+    acknowledge: suspend (List<CompletedChargeEvent>) -> Unit
+) {
+    val qualified = mutableListOf<Pair<CompletedChargeEvent, T>>()
+    for (event in events.filterNot { it.systemConsumed }) {
+        currentCoroutineContext().ensureActive()
+        if (!scopeStillCurrent()) return
+        val row = resolve(event) ?: continue
+        qualified.add(event to row)
+    }
+    if (qualified.isEmpty() || !scopeStillCurrent()) return
+    if (!post(qualified)) return
+    currentCoroutineContext().ensureActive()
+    if (!scopeStillCurrent()) return
+    acknowledge(qualified.map { it.first })
+}
+
+internal suspend fun <T> deliverPendingDriveBatch(
+    events: List<CompletedChargeEvent>, scopeStillCurrent: suspend () -> Boolean,
+    resolve: suspend (CompletedChargeEvent) -> T?,
+    post: (List<Pair<CompletedChargeEvent, T>>) -> Boolean,
+    acknowledge: suspend (List<CompletedChargeEvent>) -> Unit
+) = deliverPendingCompletionBatch(events, scopeStillCurrent, resolve, post, acknowledge)
+
 internal enum class CompletionPageDecision { CONTINUE, COMPLETE, INCOMPLETE }
 
 /** A repeated page is a failed traversal, never evidence of an empty/completed baseline. */

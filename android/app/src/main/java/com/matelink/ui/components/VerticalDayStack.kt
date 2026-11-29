@@ -7,8 +7,8 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -20,15 +20,19 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.zIndex
+import androidx.compose.ui.unit.sp
 import com.matelink.R
 import com.matelink.ui.theme.LocalAppearance
 
@@ -40,15 +44,18 @@ import com.matelink.ui.theme.LocalAppearance
 @Composable
 fun <T> VerticalDayStack(
     groups: List<HistoryDateGroup<T>>, scopeKey: String, modifier: Modifier = Modifier,
+    selectedDateKey: String? = null,
+    onSelectedDateKeyChange: ((String) -> Unit)? = null,
     content: @Composable (HistoryDateGroup<T>) -> Unit
 ) {
     if (groups.isEmpty()) return
     var selectedKey by rememberSaveable(scopeKey) { mutableStateOf<String?>(null) }
-    val index = groups.indexOfFirst { it.dateKey == selectedKey }.takeIf { it >= 0 }
+    val activeKey = if (onSelectedDateKeyChange == null) selectedKey else selectedDateKey
+    val index = groups.indexOfFirst { it.dateKey == activeKey }.takeIf { it >= 0 }
         ?: groups.indexOfFirst { it.items.isNotEmpty() }.takeIf { it >= 0 } ?: 0
     val current = groups[index]
     LaunchedEffect(scopeKey, groups.map { it.dateKey }) {
-        if (selectedKey != null && groups.none { it.dateKey == selectedKey }) selectedKey = null
+        if (onSelectedDateKeyChange == null && selectedKey != null && groups.none { it.dateKey == selectedKey }) selectedKey = null
     }
     val reduce = LocalAppearance.current.reducedMotion || !ValueAnimator.areAnimatorsEnabled()
     val reveal = remember { Animatable(0f) }
@@ -61,10 +68,11 @@ fun <T> VerticalDayStack(
         val bounded = target.coerceIn(0, groups.lastIndex)
         if (bounded != index) {
             direction = if (bounded > index) -1 else 1
-            selectedKey = groups[bounded].dateKey
+            if (onSelectedDateKeyChange == null) selectedKey = groups[bounded].dateKey
+            else onSelectedDateKeyChange(groups[bounded].dateKey)
         }
     }
-    fun toggle(target: Int) { select(if (target == index) 0 else target) }
+    fun toggle(target: Int) { select(if (onSelectedDateKeyChange == null && target == index) 0 else target) }
     LaunchedEffect(current.dateKey, reduce) {
         reveal.snapTo(if (reduce) 0f else direction * travel)
         if (!reduce) reveal.animateTo(0f, tween(260))
@@ -75,16 +83,22 @@ fun <T> VerticalDayStack(
     val pageStart = (index / 7) * 7
     val pageEnd = minOf(pageStart + 7, groups.size)
     val page = (pageStart until pageEnd).map { groups[it] }
+    val slotCount = 7
     val shape = RoundedCornerShape(16.dp)
     val weekdayFormatter = java.time.format.DateTimeFormatter.ofPattern("EEE", java.util.Locale.getDefault())
-    val monthFormatter = java.time.format.DateTimeFormatter.ofPattern("MMM", java.util.Locale.getDefault())
 
     Column(modifier.fillMaxWidth().testTag("vertical_day_stack")) {
-        Box(
+        BoxWithConstraints(
             Modifier
                 .fillMaxWidth()
-                .height(132.dp)
+                .heightIn(min = 72.dp)
                 .testTag("day_stack_gesture")
+                .pointerInput(scopeKey, current.dateKey, pageStart, page.size) {
+                    detectTapGestures { position ->
+                        val pageIndex = (position.x / (size.width.toFloat() / slotCount)).toInt()
+                        if (pageIndex in page.indices) toggle(pageStart + pageIndex)
+                    }
+                }
                 .pointerInput(scopeKey, current.dateKey, groups.map { it.dateKey }) {
                     detectHorizontalDragGestures(
                         onDragStart = { drag = 0f },
@@ -104,104 +118,86 @@ fun <T> VerticalDayStack(
                     )
                 }
         ) {
-            page.forEachIndexed { pageIndex, group ->
-                val target = pageStart + pageIndex
-                val selected = target == index
-                // A horizontal fan of seven day cards: every exposed left edge
-                // carries the date/count, and the selected card is lifted to the front.
-                val date = group.date
-                // Two lines are enough: relative day/weekday + count on the first,
-                // the day number (with its month) large on the second.
-                val title = when {
-                    date == null -> stringResource(R.string.ui_day_unknown)
-                    date == java.time.LocalDate.now() -> stringResource(R.string.ui_day_today)
-                    date == java.time.LocalDate.now().minusDays(1) -> stringResource(R.string.ui_day_yesterday)
-                    date == java.time.LocalDate.now().minusDays(2) -> stringResource(R.string.ui_day_before_yesterday)
-                    else -> date.format(weekdayFormatter)
+            val measurer = rememberTextMeasurer()
+            val density = LocalDensity.current
+            val textWidth = maxWidth / slotCount - 6.dp
+            val titleStyle = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 12.sp)
+            val numberStyle = MaterialTheme.typography.labelMedium.copy(
+                fontSize = 14.sp, lineHeight = 16.sp, fontWeight = FontWeight.Bold)
+            val countStyle = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, lineHeight = 11.sp)
+            fun fits(value: String, style: TextStyle): Boolean = with(density) {
+                measurer.measure(value, style, maxLines = 1, softWrap = false).size.width.toDp() <= textWidth
+            }
+            fun fittedStyle(value: String, style: TextStyle): TextStyle {
+                val measured = with(density) {
+                    measurer.measure(value, style, maxLines = 1, softWrap = false).size.width.toDp()
                 }
-                val countText = if (group.items.isEmpty()) stringResource(R.string.ui_day_no_activity_short)
-                else stringResource(R.string.ui_day_items_count, group.items.size)
-                val baseX = pageIndex * 30 + if (pageIndex > index) 78 else 0
-                val x by androidx.compose.animation.core.animateDpAsState(
-                    targetValue = baseX.dp,
-                    animationSpec = androidx.compose.animation.core.tween(220),
-                    label = "dayCardX"
-                )
-                Surface(
-                    modifier = Modifier
-                        .width(100.dp)
-                        .height(96.dp)
-                        .offset(x = x, y = (pageIndex * 4).dp)
-                        .zIndex(if (selected) 20f else pageIndex.toFloat())
-                        .graphicsLayer {
-                            rotationZ = (pageIndex - 3) * 2.6f
-                            if (selected) {
-                                scaleX = 1.03f
-                                scaleY = 1.03f
-                            }
-                        }
-                        .clickable { toggle(target) }
-                        .testTag("day_stack_rear_$target")
-                        .semantics { this.selected = selected },
-                    shape = RoundedCornerShape(14.dp),
-                    color = if (selected) MaterialTheme.colorScheme.primaryContainer
-                    else MaterialTheme.colorScheme.surfaceContainer,
-                    border = BorderStroke(
-                        if (selected) 1.5.dp else .5.dp,
-                        if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
-                    ),
-                    shadowElevation = if (selected) 6.dp else 1.dp
-                ) {
-                    Column(
-                        Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                title,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false)
-                            )
-                            Spacer(Modifier.width(3.dp))
-                            Text(
-                                countText,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Row(verticalAlignment = Alignment.Bottom) {
-                            Text(
-                                date?.dayOfMonth?.toString() ?: "—",
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
-                                else MaterialTheme.colorScheme.onSurface
-                            )
-                            if (date != null) {
-                                Spacer(Modifier.width(3.dp))
-                                Text(
-                                    date.format(monthFormatter),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
-                                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    modifier = Modifier.padding(bottom = 3.dp)
-                                )
-                            }
+                if (measured <= textWidth || measured <= 0.dp) return style
+                val scale = (textWidth / measured).coerceIn(.1f, 1f)
+                return style.copy(fontSize = style.fontSize * scale, lineHeight = style.lineHeight * scale)
+            }
+            Row(Modifier.fillMaxWidth().heightIn(min = 72.dp)) {
+                page.forEachIndexed { pageIndex, group ->
+                    val target = pageStart + pageIndex
+                    val isSelected = target == index
+                    val date = group.date
+                    val title = when {
+                        date == null -> stringResource(R.string.ui_day_unknown)
+                        date == java.time.LocalDate.now() -> stringResource(R.string.ui_day_today)
+                        date == java.time.LocalDate.now().minusDays(1) -> stringResource(R.string.ui_day_yesterday)
+                        date == java.time.LocalDate.now().minusDays(2) -> stringResource(R.string.ui_day_before_yesterday)
+                        else -> date.format(weekdayFormatter)
+                    }
+                    val countText = if (group.items.isEmpty()) stringResource(R.string.ui_day_no_activity_short)
+                        else stringResource(R.string.ui_day_items_count, group.items.size)
+                    val spokenCount = if (group.items.isEmpty()) stringResource(R.string.ui_day_no_returned_records)
+                        else countText
+                    val description = "${date?.toString() ?: title} · $spokenCount"
+                    val weekday = date?.format(weekdayFormatter)
+                    val narrowWeekday = date?.dayOfWeek?.getDisplayName(
+                        java.time.format.TextStyle.NARROW, java.util.Locale.getDefault())
+                    val shownTitle = listOfNotNull(title, weekday, narrowWeekday, "—")
+                        .firstOrNull { fits(it, titleStyle) } ?: "—"
+                    val shownCount = if (fits(countText, countStyle)) countText
+                        else if (group.items.isEmpty()) "—" else group.items.size.toString()
+                    val shownNumber = date?.dayOfMonth?.toString() ?: "—"
+                    Box(Modifier.weight(1f).heightIn(min = 72.dp).clipToBounds().testTag("day_stack_rear_$target")
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = description
+                            this.selected = isSelected
+                            role = Role.Button
+                            onClick { toggle(target); true }
+                        }, contentAlignment = Alignment.Center) {
+                        val color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
+                            else MaterialTheme.colorScheme.onSurface
+                        val stagger = (pageIndex % 3).dp
+                        Surface(
+                            modifier = Modifier.matchParentSize().padding(
+                                start = .5.dp, end = .5.dp, top = stagger, bottom = 2.dp - stagger)
+                                .testTag("day_stack_background_$target"),
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(if (isSelected) 1.5.dp else .5.dp,
+                                if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
+                            shadowElevation = if (isSelected) 3.dp else 1.dp
+                        ) {}
+                        Column(Modifier.fillMaxWidth().clipToBounds().padding(horizontal = 2.dp, vertical = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(shownTitle, Modifier.fillMaxWidth().testTag("day_stack_title_$target"),
+                                style = titleStyle, textAlign = TextAlign.Center,
+                                color = color, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                            Text(shownNumber, fontWeight = FontWeight.Bold,
+                                modifier = Modifier.fillMaxWidth().testTag("day_stack_number_$target"),
+                                style = fittedStyle(shownNumber, numberStyle), textAlign = TextAlign.Center,
+                                color = color, maxLines = 1)
+                            Text(shownCount, Modifier.fillMaxWidth().testTag("day_stack_count_$target"),
+                                style = fittedStyle(shownCount, countStyle), textAlign = TextAlign.Center,
+                                color = color, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
+                repeat(slotCount - page.size) { Spacer(Modifier.weight(1f)) }
             }
         }
 

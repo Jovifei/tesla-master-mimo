@@ -21,7 +21,7 @@ internal data class DriveDetailBatchResult(val processed: Int, val pending: Int,
 internal sealed interface CarSyncResult {
     object Complete : CarSyncResult
     data class Deferred(val pendingDrives: Int) : CarSyncResult
-    data class Failed(val error: ApiResult.Error) : CarSyncResult
+    data class Failed(val error: ApiResult.Error, val stage: String = "unknown") : CarSyncResult
 }
 
 internal class DriveDetailSyncException(val failure: ApiResult.Error) : Exception("drive_detail_${failure.kind.name.lowercase()}")

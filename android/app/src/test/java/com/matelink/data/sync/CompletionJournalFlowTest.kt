@@ -23,6 +23,48 @@ class CompletionJournalFlowTest {
     private fun receipt() = charge().toSyncSummary(-7)!!.completionReceipt(scope.source, Instant.ofEpochMilli(now))!!
     private fun recorded() = CompletionJournalCodec.record(initial(), -7, 1, "charge", key, listOf(receipt()), now)
 
+    @Test fun oneDriveBatchPostConsumesOnlyTheQualifiedSystemSnapshot() = runBlocking {
+        val baseline = CompletionJournalCodec.record(null, -7, 1, "drive", key, emptyList(), cutoff)
+        val receipts = (1..23).map { CompletionReceipt(it, start, end, "telemetry_mqtt") }
+        var raw = CompletionJournalCodec.record(baseline, -7, 1, "drive", key, receipts, now)
+        val first = CompletionJournalCodec.decode(raw, now).events.first()
+        raw = CompletionJournalCodec.consume(raw, first, false, now)
+        var successfulPosts = 0
+        suspend fun attempt(allowed: Boolean) {
+            val outstanding = CompletionJournalCodec.decode(raw, now).events
+            deliverPendingDriveBatch(
+                events = outstanding,
+                scopeStillCurrent = { true },
+                resolve = { it.chargeId },
+                post = { batch ->
+                    if (allowed) {
+                        successfulPosts++
+                        assertEquals(23, batch.size)
+                        raw = CompletionJournalCodec.record(raw, -7, 1, "drive", key,
+                            listOf(CompletionReceipt(24, start, end, "telemetry_mqtt")), now)
+                    }
+                    allowed
+                },
+                acknowledge = { delivered -> raw = CompletionJournalCodec.consumeBatch(raw, delivered, true, now) }
+            )
+        }
+        attempt(allowed = false)
+        assertEquals(23, CompletionJournalCodec.decode(raw, now).events.count { !it.systemConsumed })
+        attempt(allowed = true)
+        assertEquals(1, successfulPosts)
+        val remaining = CompletionJournalCodec.decode(raw, now).events
+        assertEquals(listOf(24), remaining.filter { !it.systemConsumed }.map { it.chargeId })
+        assertTrue(remaining.all { !it.appConsumed })
+        assertEquals((2..24).toList(), remaining.map { it.chargeId }.sorted())
+        var singlePosts = 0
+        deliverPendingDriveBatch(remaining, { true }, { it.chargeId },
+            { batch -> assertEquals(24, batch.single().second); singlePosts++; true },
+            { delivered -> raw = CompletionJournalCodec.consumeBatch(raw, delivered, true, now) })
+        assertEquals(1, singlePosts)
+        assertTrue(CompletionJournalCodec.decode(raw, now).events.all { it.systemConsumed })
+    }
+
+
     @Test fun permissionDenialForegroundConsumeRestartThenSystemDeliveryAreIndependent() = runBlocking {
         var raw = recorded()
         val summary = charge().toSyncSummary(-7)!!
