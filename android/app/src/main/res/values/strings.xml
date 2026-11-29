@@ -251,9 +251,10 @@
     <string name="snapshot_source_mixed">Mixed</string>
     <string name="snapshot_source_unavailable">Unavailable</string>
     <string name="snapshot_source_asleep">Vehicle Asleep</string>
-    <string name="datasource_offline_title">Data source offline · showing last known state</string>
-    <string name="datasource_offline_last_sync">Last sync: %1$s</string>
-    <string name="datasource_offline_no_sync">No successful sync yet; connect the data source to refresh</string>
+    <string name="datasource_offline_title">Vehicle data is older · showing last known state</string>
+    <string name="datasource_unavailable_title">Vehicle data unavailable · awaiting update</string>
+    <string name="datasource_offline_last_sync">Vehicle data time: %1$s</string>
+    <string name="datasource_offline_no_sync">No valid vehicle observation time available</string>
     <string name="status_unknown">Unknown</string>
     <string name="battery_history_navigation_note">View recorded battery history and capacity details</string>
     <string name="battery_history_expand_note">Tap to show the local hourly battery record</string>
@@ -1802,10 +1803,17 @@
     <string name="history_archive_link_pending">This list uses the verified server. Previous phone records, manual costs and local analysis are preserved but are not yet linked to this list.</string>
     <string name="completed_charge_title">Charge completed</string>
     <string name="completed_charge_body">A new completed charge is available.</string>
+    <string name="completed_charges_batch_body">%1$d charges synced. Open the app for details.</string>
+    <string name="completed_events_batch_title">New records synced</string>
+    <string name="completed_events_batch_body">%1$d charges and %2$d drives synced. View the latest %3$s details.</string>
+    <string name="completed_events_latest_charge">charge</string>
+    <string name="completed_events_latest_drive">drive</string>
+    <string name="completed_events_open_latest">View latest details</string>
     <string name="completed_charge_open">View details</string>
     <string name="tpms_change_title">Significant tire pressure change</string>
     <string name="tpms_change_body">%1$s pressure changed from %2$.2f to %3$.2f bar</string>
     <string name="completed_drive_body">A new drive is synced. Open the app for details.</string>
+    <string name="completed_drives_batch_body">%1$d drives synced. Open the app for details.</string>
     <string name="tpms_change_help">Compares consecutive real readings. This is a change reminder, not a diagnosis or a replacement for vehicle warnings. Older unverified records are retained but excluded from trends and alerts. Android notification settings still apply.</string>
     <string name="tpms_change_delta">Pressure change (bar, 0.1–2.0)</string>
     <string name="tpms_change_hours">Maximum interval (hours, 1–720)</string>
@@ -1822,6 +1830,8 @@
     <string name="diagnostic_handled">Handling recorded · human receipt unknown</string>
     <string name="diagnostic_empty">No qualified local history found</string>
     <string name="diagnostic_source_response">Current scoped API response</string>
+    <string name="diagnostic_source_telemetry_mqtt">API observation: telemetry_mqtt</string>
+    <string name="diagnostic_source_fleet_api">API observation: fleet_api</string>
     <string name="diagnostic_source_identity">Verified cached vehicle binding</string>
     <string name="diagnostic_source_room">Local Room records</string>
     <string name="diagnostic_source_journal">Durable completion journal</string>
@@ -1830,6 +1840,7 @@
     <string name="diagnostic_authorization_detail">The current API response matches the authenticated account, origin and vehicle binding. It does not prove telemetry configuration or receipt.</string>
     <string name="diagnostic_vehicle_detail">The response vehicle UID matches the verified cached local namespace. Unknown legacy archives are not linked automatically.</string>
     <string name="diagnostic_receive_detail">A source-qualified receipt is recorded at the time shown. This is not proof of freshness, continuous telemetry or a completed trip. Wait for natural vehicle activity; this view does not wake the vehicle.</string>
+    <string name="diagnostic_receive_tpms_detail">The time shown is a locally verified tire pressure collection receipt. It does not prove that all vehicle data is fresh, telemetry is continuous, or a trip is complete. Wait for natural vehicle activity; this view does not wake the vehicle.</string>
     <string name="diagnostic_history_detail">Verified TPMS receipt present: %1$d; stored drives: %2$d; stored charges: %3$d. Counts include unknown-energy rows and exclude quarantined rows. Persistence does not prove energy qualification, live receipt or freshness. View existing history without importing or migrating.</string>
     <string name="diagnostic_delivery_detail">Android local notifications supported. App notification switch: %1$s. Pending system events: %2$d; recorded system handling: %3$d; recorded in-app handling: %4$d. Completed events may already be removed after both acknowledgements. Permission, handling and natural human receipt are distinct; natural receipt remains unknown. Check notification settings manually.</string>
     <string name="diagnostic_enabled">Enabled</string>
@@ -1880,4 +1891,5 @@
     <string name="charge_avg_energy">Avg per Session</string>
     <string name="charge_unit_cost_label">Unit Price</string>
     <string name="charge_avg_power_label">Avg Power</string>
+    <string name="drive_route_speed_legend">Route speed · mean of adjacent samples (km/h)</string>
 </resources>

@@ -10,5 +10,10 @@
             android:name=".debug.StateScenarioReviewActivity"
             android:exported="true"
             android:label="MateLink state verification" />
+        <activity
+            android:name=".debug.TripNotificationProbeActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
     </application>
 </manifest>

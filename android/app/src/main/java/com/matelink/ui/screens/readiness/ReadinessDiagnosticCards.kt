@@ -73,7 +73,8 @@ private fun DiagnosticCard(fact: DiagnosticFact) {
             Text(stringResource(R.string.data_readiness_source, stringResource(when (fact.source) {
                 "scoped_response" -> R.string.diagnostic_source_response
                 "verified_identity" -> R.string.diagnostic_source_identity
-                "telemetry_mqtt" -> R.string.telemetry_setup_title
+                "telemetry_mqtt" -> R.string.diagnostic_source_telemetry_mqtt
+                "fleet_api" -> R.string.diagnostic_source_fleet_api
                 "room_verified", "room_qualified" -> R.string.diagnostic_source_room
                 "room_projection" -> R.string.diagnostic_source_projection
                 "notification_journal" -> R.string.diagnostic_source_journal
@@ -93,7 +94,8 @@ private fun diagnosticDetail(fact: DiagnosticFact): String {
         "scoped_authorization" -> stringResource(R.string.diagnostic_authorization_detail)
         "scoped_identity" -> stringResource(R.string.diagnostic_vehicle_detail)
         "cached_identity" -> stringResource(R.string.diagnostic_cached_vehicle_detail)
-        "collector_receipt", "source_observation", "waiting_vehicle" -> stringResource(R.string.diagnostic_receive_detail)
+        "collector_receipt" -> stringResource(R.string.diagnostic_receive_tpms_detail)
+        "source_observation", "waiting_vehicle" -> stringResource(R.string.diagnostic_receive_detail)
         "qualified" -> stringResource(R.string.diagnostic_projection_detail,
             parts.getOrNull(1)?.toIntOrNull() ?: 0, parts.getOrNull(2)?.toIntOrNull() ?: 0, parts.getOrNull(3)?.toIntOrNull() ?: 0)
         "history" -> stringResource(R.string.diagnostic_history_detail,

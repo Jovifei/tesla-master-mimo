@@ -23,7 +23,8 @@ fun AmapRouteView(
     startPoint: Pair<Double, Double>? = null,
     endPoint: Pair<Double, Double>? = null,
     drawRoutePath: Boolean = true,
-    polylineDotted: Boolean = false
+    polylineDotted: Boolean = false,
+    segmentColors: List<Color> = emptyList()
 ) {
     val segments = (routeSegments ?: listOf(routePoints.ifEmpty { points })).map { segment ->
         segment.filter { AmapConfiguration.isUsableCoordinate(it.first, it.second) }
@@ -51,6 +52,7 @@ fun AmapRouteView(
             polylinePoints = if (drawRoutePath) route else emptyList(),
             polylineSegments = if (drawRoutePath) segments else emptyList(),
             polylineColor = routeColor,
+            segmentColors = segmentColors,
             zoom = zoom,
             polylineDotted = polylineDotted,
             onLoading = onLoading,

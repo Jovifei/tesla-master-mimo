@@ -21,7 +21,10 @@ import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import com.matelink.R
 import com.matelink.data.repository.ApiResult
+import com.matelink.data.repository.SafeApiFailure
 import com.matelink.data.repository.TeslamateRepository
+import com.matelink.data.repository.historyFailureCategory
+import com.matelink.data.repository.safeApiException
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 import kotlinx.coroutines.CancellationException
@@ -53,7 +56,6 @@ class DataSyncWorker @AssistedInject constructor(
     }
 
     private fun log(message: String) = logCollector.log(TAG, message)
-    private fun logError(message: String, error: Throwable? = null) = logCollector.logError(TAG, message, error)
 
     /**
      * Required for expedited work - provides foreground info for older API levels.
@@ -72,10 +74,13 @@ class DataSyncWorker @AssistedInject constructor(
             syncManager.failRun(run, reason)
             return Result.failure(terminalData("failed", reason))
         }
-        fun apiFailure(error: ApiResult.Error): Result {
-            syncManager.failRun(run, "history_sync_failed")
+        fun apiFailure(error: ApiResult.Error, stage: String): Result {
+            val safeStage = safeSyncFailureStage(stage)
+            val summary = safeSyncFailureSummary(safeStage, error)
+            syncManager.failRun(run, summary)
+            log(summary)
             return if (isTerminalDriveDetailFailure(error)) {
-                Result.failure(terminalData("failed", error.kind.name.lowercase(java.util.Locale.ROOT)))
+                Result.failure(apiFailureData(error, safeStage))
             } else {
                 Result.retry()
             }
@@ -96,7 +101,7 @@ class DataSyncWorker @AssistedInject constructor(
             if (syncRepository.captureContinuationFence() != fence) return failure("scope_changed")
             val carIds = if (continuation) inputData.getIntArray("history_car_ids")?.toList() ?: return failure("missing_cars")
                 else when (val cars = teslamateRepository.getCars()) {
-                    is ApiResult.Error -> return apiFailure(cars)
+                    is ApiResult.Error -> return apiFailure(cars, "cars")
                     is ApiResult.Success -> cars.data.map { it.carId }
                 }
             if (carIds.isEmpty()) return if (continuation) failure("empty_cars") else Result.success(terminalData("complete", "no_cars"))
@@ -106,7 +111,7 @@ class DataSyncWorker @AssistedInject constructor(
                     for (id in carIds) {
                         if (syncRepository.captureContinuationFence() != fence) return failure("scope_changed")
                         when (val prepared = syncRepository.syncCar(id, summariesOnly = true, run = run)) {
-                            is CarSyncResult.Failed -> return apiFailure(prepared.error)
+                            is CarSyncResult.Failed -> return apiFailure(prepared.error, prepared.stage)
                             else -> Unit
                         }
                     }
@@ -124,7 +129,7 @@ class DataSyncWorker @AssistedInject constructor(
             }
             if (!current()) return failure("identity_changed")
             return when (outcome) {
-                is CarSyncResult.Failed -> apiFailure(outcome.error)
+                is CarSyncResult.Failed -> apiFailure(outcome.error, outcome.stage)
                 is CarSyncResult.Deferred -> finishDataSyncBatch(outcome.pendingDrives) {
                     scheduleDetailContinuation(fence, carIds, proof, (offset + 10) % carIds.size)
                 }.also { continuationQueued = true }
@@ -133,8 +138,9 @@ class DataSyncWorker @AssistedInject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            syncManager.failRun(run, "history_sync_failed")
-            logError("Unexpected error in sync worker", e)
+            val summary = safeSyncFailureSummary("unknown", safeApiException(e))
+            syncManager.failRun(run, summary)
+            log("Unexpected error in sync worker $summary")
             return if (isNetworkException(e)) {
                 log("Network error, will retry...")
                 Result.retry()
@@ -152,6 +158,17 @@ class DataSyncWorker @AssistedInject constructor(
     private fun terminalData(state: String, reason: String) = androidx.work.workDataOf(
         "history_sync_state" to state, "history_sync_reason" to reason,
         "history_sync_finished_at" to System.currentTimeMillis())
+
+    private fun apiFailureData(error: ApiResult.Error, stage: String) = androidx.work.workDataOf(
+        "history_sync_state" to "failed",
+        "history_sync_reason" to error.kind.name.lowercase(java.util.Locale.ROOT),
+        "history_sync_finished_at" to System.currentTimeMillis(),
+        "history_sync_stage" to safeSyncFailureStage(stage),
+        "history_sync_http" to (error.code ?: -1),
+        "history_sync_category" to historyFailureCategory(error),
+        "history_sync_tls_cause" to
+            (if (error.safeFailure == SafeApiFailure.TLS) error.safeTlsCause?.label ?: "none" else "none")
+    )
 
     /** A normal batch is continued without using network-error exponential retry attempts. */
     internal suspend fun scheduleDetailContinuation(fence: String, carIds: List<Int>, proof: String, cursor: Int) {
@@ -223,8 +240,8 @@ class DataSyncWorker @AssistedInject constructor(
             true
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
-            log("Could not set foreground service: ${e.message}")
+        } catch (_: Exception) {
+            log("Could not set foreground service")
             foregroundAvailable = false
             false
         }

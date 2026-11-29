@@ -610,7 +610,11 @@ class Oct28LiveRoomDriveConsumerTest {
             assertNull(pending.endAddress)
             gate.complete(Unit)
             awaitAddressEnrichment(page)
-            val filled = page.uiState.value.drives.single()
+            val filled = withTimeout(10_000) {
+                page.uiState.first { state -> state.drives.singleOrNull()?.let {
+                    it.startAddress == "Older geocoded origin A" && it.endAddress == "Older geocoded destination A"
+                } == true }
+            }.drives.single()
             assertEquals(remote.source, filled.source)
             assertEquals(remote.sourceInstanceId, filled.sourceInstanceId)
             assertEquals(remote.startDate, filled.startDate)

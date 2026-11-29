@@ -37,6 +37,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
 import java.util.Locale
@@ -71,6 +73,19 @@ private data class OnboardingSelectionIdentity(
     val requestId: Long,
     val scope: com.matelink.data.local.HistoryReadScope,
     val loginEpoch: Long
+)
+
+private data class DashboardNavigationIdentity(
+    val accountId: String,
+    val loginEpoch: Long,
+    val modeGeneration: Long,
+    val requestId: Long
+)
+
+private data class OnboardingSessionIdentity(
+    val accountId: String,
+    val loginEpoch: Long,
+    val modeGeneration: Long
 )
 
 @HiltViewModel
@@ -134,6 +149,14 @@ class TeslaLoginViewModel @Inject constructor(
     private var handledCallbackTicket: String? = null
     private var pairingRetryUsed = false
     private var onboardingPersistenceJob: Job? = null
+    private val onboardingPersistenceMutex = Mutex()
+    private val onboardingPersistenceVersion = AtomicLong(0)
+    private val onboardingStateLock = Any()
+    private var dashboardAllowedIdentity: OnboardingSessionIdentity? = null
+    private var dashboardHandoffIdentity: OnboardingSessionIdentity? = null
+    private var dashboardNavigationIdentity: DashboardNavigationIdentity? = null
+    private var deferredOnboardingResult: (() -> Unit)? = null
+    private var deferredOwnerAction: (() -> Unit)? = null
     private var onboardingRestoreJob: Job? = null
     private var externalPairingReturnPending = false
     private var automaticVehicleCheckJob: Job? = null
@@ -174,7 +197,7 @@ class TeslaLoginViewModel @Inject constructor(
                     initial = teslamateRepository.getTelemetryPairingStatus(carId),
                     isCurrent = ::current,
                     readNext = { teslamateRepository.getTelemetryPairingStatus(carId) },
-                    publish = { publishPairingResult(requestId, carId, it, navigateWhenReady = false) }
+                    publish = { publishPairingResult(requestId, carId, it, navigateWhenReady = false, isCurrent = ::current) }
                 )
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { /* Backend recovery remains active; keep the current screen. */ }
@@ -186,8 +209,21 @@ class TeslaLoginViewModel @Inject constructor(
         if (!shouldPublishTeslaRequest(requestId, requestGeneration)) return false
         val proof = onboardingIdentity?.takeIf { it.requestId == requestId } ?: return true
         val (session, epoch) = sessionStore.loginIdentitySnapshot()
-        return session?.userId?.trim() == proof.scope.accountNamespace && epoch == proof.loginEpoch &&
-            connectionModeStore.currentIdentityGeneration() == proof.scope.modeGeneration
+        val account = session?.userId ?: return false
+        return onboardingSelectionMatches(proof, OnboardingSessionIdentity(account, epoch,
+            connectionModeStore.currentIdentityGeneration()))
+    }
+
+    private fun onboardingSelectionMatches(proof: OnboardingSelectionIdentity, identity: OnboardingSessionIdentity): Boolean =
+        identity.accountId.trim() == proof.scope.accountNamespace && identity.loginEpoch == proof.loginEpoch &&
+            identity.modeGeneration == proof.scope.modeGeneration
+
+    private fun dashboardNavigationCurrent(identity: DashboardNavigationIdentity): Boolean {
+        val (session, epoch) = sessionStore.loginIdentitySnapshot()
+        return session?.userId == identity.accountId && epoch == identity.loginEpoch &&
+            connectionModeStore.current() == ConnectionMode.TESLA_CLOUD &&
+            connectionModeStore.currentIdentityGeneration() == identity.modeGeneration &&
+            onboardingRequestCurrent(identity.requestId)
     }
 
     private suspend fun captureOnboardingSelectionScope(requestId: Long): com.matelink.data.local.HistoryReadScope? {
@@ -305,7 +341,13 @@ class TeslaLoginViewModel @Inject constructor(
                 requestJob?.cancel()
                 _reauthorizing.value = false
                 _uiState.value = TeslaLoginUiState.Idle
-                _openDashboardAfterLogin.value = false
+                synchronized(onboardingStateLock) {
+                    _openDashboardAfterLogin.value = false
+                    dashboardHandoffIdentity = null
+                    dashboardNavigationIdentity = null
+                    deferredOnboardingResult = null
+                    deferredOwnerAction = null
+                }
                 publishOnboardingChecking()
                 requestJob = viewModelScope.launch(Dispatchers.IO) {
                     runPostLoginOnboardingSafely(requestId)
@@ -376,8 +418,37 @@ class TeslaLoginViewModel @Inject constructor(
         _pendingAuthorizationUrl.value = null
     }
 
-    fun consumeDashboardAfterLogin() {
-        _openDashboardAfterLogin.value = false
+    fun consumeDashboardAfterLogin(): Boolean {
+        val (identity, deferred) = synchronized(onboardingStateLock) {
+            if (!_openDashboardAfterLogin.value) return false
+            val identity = dashboardNavigationIdentity?.takeIf(::dashboardNavigationCurrent)
+            _openDashboardAfterLogin.value = false
+            dashboardNavigationIdentity = null
+            val deferred = if (identity != null) listOfNotNull(deferredOnboardingResult, deferredOwnerAction) else emptyList()
+            deferredOnboardingResult = null
+            deferredOwnerAction = null
+            identity to deferred
+        }
+        if (identity == null) return false
+        deferred.forEach { it() }
+        return synchronized(onboardingStateLock) {
+            val state = _postLoginOnboarding.value
+            val ownerAction = state is TeslaLoginOnboardingState.PairingRequired ||
+                state is TeslaLoginOnboardingState.PermissionRequired ||
+                (state is TeslaLoginOnboardingState.Blocked && state.reason != "telemetry_error")
+            if (!dashboardNavigationCurrent(identity) || ownerAction) {
+                dashboardHandoffIdentity = null
+                false
+            } else true
+        }
+    }
+
+    fun markDashboardVisible() = synchronized(onboardingStateLock) {
+        if (_reauthorizing.value || connectionModeStore.current() == ConnectionMode.SELF_HOSTED) return@synchronized
+        val (session, loginEpoch) = sessionStore.loginIdentitySnapshot()
+        val account = session?.userId ?: return@synchronized
+        dashboardHandoffIdentity = OnboardingSessionIdentity(account, loginEpoch,
+            connectionModeStore.currentIdentityGeneration())
     }
 
     fun consumeRevealLoginError() {
@@ -476,7 +547,7 @@ class TeslaLoginViewModel @Inject constructor(
         }
     }
 
-    fun continueAfterTeslaPairing() {
+    fun continueAfterTeslaPairing() = synchronized(onboardingStateLock) {
         if (_postLoginOnboarding.value is TeslaLoginOnboardingState.PairingRequired) {
             externalPairingReturnPending = false
             _teslaPairingFlowPending.value = false
@@ -484,7 +555,7 @@ class TeslaLoginViewModel @Inject constructor(
         }
     }
 
-    fun continueAfterTeslaOnboarding() {
+    fun continueAfterTeslaOnboarding() = synchronized(onboardingStateLock) {
         when (_postLoginOnboarding.value) {
             is TeslaLoginOnboardingState.PermissionRequired,
             is TeslaLoginOnboardingState.Blocked,
@@ -496,6 +567,13 @@ class TeslaLoginViewModel @Inject constructor(
     /** Recheck with the existing session; backend owns bounded configuration recovery. */
     fun retryTeslaOnboarding() {
         if (sessionStore.current() == null) return
+        synchronized(onboardingStateLock) {
+            dashboardHandoffIdentity = null
+            dashboardNavigationIdentity = null
+            deferredOnboardingResult = null
+            deferredOwnerAction = null
+            _openDashboardAfterLogin.value = false
+        }
         val requestId = invalidateCurrentRequest()
         requestJob?.cancel()
         requestJob = viewModelScope.launch(Dispatchers.IO) {
@@ -575,7 +653,14 @@ class TeslaLoginViewModel @Inject constructor(
     private fun invalidateCurrentRequest(): Long {
         sessionCommitLock.lock()
         return try {
-            requestGeneration.incrementAndGet()
+            val next = requestGeneration.incrementAndGet()
+            synchronized(onboardingStateLock) {
+                _openDashboardAfterLogin.value = false
+                dashboardNavigationIdentity = null
+                deferredOnboardingResult = null
+                deferredOwnerAction = null
+            }
+            next
         } finally {
             sessionCommitLock.unlock()
         }
@@ -585,12 +670,51 @@ class TeslaLoginViewModel @Inject constructor(
         requestId == currentRequest.get()
 
     private suspend fun restorePersistedOnboarding() {
-        val snapshot = onboardingStateStore.state.first()
-        val session = sessionStore.current()
+        val restoreVersion = onboardingPersistenceVersion.get()
+        var snapshot = onboardingStateStore.state.first()
+        val (session, loginEpoch) = sessionStore.loginIdentitySnapshot()
         if (snapshot.phase == TeslaOnboardingPhase.IDLE) return
-        if (session?.userId != snapshot.accountId) {
-            onboardingStateStore.save(TeslaOnboardingSnapshot())
+        var modeIdentity = connectionModeStore.identitySnapshot()
+        if (session != null && session.userId == snapshot.accountId && modeIdentity.first == null) {
+            connectionModeStore.mode.first { it != null }
+            modeIdentity = connectionModeStore.identitySnapshot()
+        }
+        val modeGeneration = modeIdentity.second
+        fun restoreCurrent(): Boolean {
+            val (current, epoch) = sessionStore.loginIdentitySnapshot()
+            return onboardingPersistenceVersion.get() == restoreVersion &&
+                current?.userId == session?.userId && epoch == loginEpoch &&
+                connectionModeStore.currentIdentityGeneration() == modeGeneration
+        }
+        if (session == null || session.userId != snapshot.accountId) {
+            onboardingPersistenceMutex.withLock {
+                if (restoreCurrent()) onboardingStateStore.save(TeslaOnboardingSnapshot(), ::restoreCurrent)
+            }
             return
+        }
+        if (modeIdentity.first != ConnectionMode.TESLA_CLOUD) return
+        val modeEpoch = connectionModeStore.persistentIdentityEpoch()
+        if (snapshot.phase == TeslaOnboardingPhase.PENDING && snapshot.loginEpoch == null && snapshot.modeEpoch == null) {
+            onboardingPersistenceMutex.withLock {
+                onboardingStateStore.bindLegacyPending(session.userId, loginEpoch, modeEpoch, ::restoreCurrent)
+            }
+            snapshot = onboardingStateStore.state.first()
+        }
+        val scoped = snapshot.loginEpoch == loginEpoch && snapshot.modeEpoch == modeEpoch
+        val legacy = snapshot.loginEpoch == null && snapshot.modeEpoch == null
+        if (!scoped && !legacy) {
+            if (onboardingPersistenceVersion.get() == restoreVersion) restartCurrentOnboarding()
+            return
+        }
+        if (!restoreCurrent()) {
+            if (onboardingPersistenceVersion.get() == restoreVersion) restartCurrentOnboarding()
+            return
+        }
+        synchronized(onboardingStateLock) {
+            val identity = OnboardingSessionIdentity(session.userId, loginEpoch, modeGeneration)
+            val allowed = snapshot.dashboardAllowed && scoped
+            dashboardAllowedIdentity = identity.takeIf { allowed }
+            dashboardHandoffIdentity = dashboardHandoffIdentity?.takeIf { it == identity }
         }
         pairingRetryUsed = snapshot.retryUsed
         externalPairingReturnPending = snapshot.launchPending
@@ -640,6 +764,13 @@ class TeslaLoginViewModel @Inject constructor(
             TeslaOnboardingPhase.READY -> _postLoginOnboarding.value = TeslaLoginOnboardingState.Ready
             TeslaOnboardingPhase.IDLE -> Unit
         }
+    }
+
+    private fun restartCurrentOnboarding() {
+        if (sessionStore.current() == null || connectionModeStore.current() != ConnectionMode.TESLA_CLOUD) return
+        _postLoginOnboarding.value = TeslaLoginOnboardingState.Checking
+        val requestId = beginRequest()
+        requestJob = viewModelScope.launch(Dispatchers.IO) { runPostLoginOnboardingSafely(requestId) }
     }
 
     private suspend fun runPostLoginOnboardingSafely(requestId: Long) {
@@ -745,15 +876,15 @@ class TeslaLoginViewModel @Inject constructor(
     }
 
     private suspend fun observePairingSetup(requestId: Long, carId: Int) {
-        val result = observeAutomaticSetup(
+        observeAutomaticSetup(
             initial = teslamateRepository.getTelemetryPairingStatus(carId),
             isCurrent = { onboardingRequestCurrent(requestId) },
             readNext = { teslamateRepository.getTelemetryPairingStatus(carId) },
             publish = { publishPairingResult(requestId, carId, it) }
         )
         // The backend continues recovery; users can use their existing history.
-        if (onboardingRequestCurrent(requestId) && shouldObserveAutomaticSetup(result)) {
-            continueToDashboard()
+        if (onboardingRequestCurrent(requestId) && _postLoginOnboarding.value == TeslaLoginOnboardingState.Pending) {
+            proceedToDashboardIfCurrent(requestId)
         }
     }
 
@@ -761,9 +892,28 @@ class TeslaLoginViewModel @Inject constructor(
         requestId: Long,
         carId: Int,
         result: ApiResult<com.matelink.data.api.models.TelemetryPairingStatus>,
-        navigateWhenReady: Boolean = true
-    ) {
-        if (!onboardingRequestCurrent(requestId)) return
+        navigateWhenReady: Boolean = true,
+        isCurrent: (() -> Boolean)? = null
+    ): Unit = synchronized(onboardingStateLock) {
+        if (!onboardingRequestCurrent(requestId) || isCurrent?.invoke() == false) return@synchronized
+        val ownerAction = when (result) {
+            is ApiResult.Success -> shouldSurfaceTeslaVirtualKey(result.data) ||
+                isPermissionRequired(result.data) || result.data.status.equals("billing_blocked", ignoreCase = true)
+            is ApiResult.Error -> isPermissionRequired(result) ||
+                result.details.equals("pairing_required", ignoreCase = true) ||
+                result.details.equals("billing_blocked", ignoreCase = true)
+        }
+        if (_openDashboardAfterLogin.value) {
+            val update = { publishPairingResult(requestId, carId, result, navigateWhenReady = false, isCurrent = isCurrent) }
+            if (ownerAction) deferredOwnerAction = update else deferredOnboardingResult = update
+            return@synchronized
+        }
+        val currentBlocked = _postLoginOnboarding.value as? TeslaLoginOnboardingState.Blocked
+        if (!ownerAction &&
+            (_postLoginOnboarding.value is TeslaLoginOnboardingState.PermissionRequired ||
+                _postLoginOnboarding.value is TeslaLoginOnboardingState.PairingRequired ||
+                (currentBlocked != null && currentBlocked.reason != "telemetry_error"))
+        ) return@synchronized
         when (result) {
             is ApiResult.Success -> {
                 val pairing = result.data
@@ -809,7 +959,7 @@ class TeslaLoginViewModel @Inject constructor(
                 }
                 result.details.equals("billing_blocked", ignoreCase = true) -> publishBlocked(result.details, requestId)
                 result.details.equals("pairing_required", ignoreCase = true) -> {
-                    if (!onboardingRequestCurrent(requestId)) return
+                    if (!onboardingRequestCurrent(requestId)) return@synchronized
                     _postLoginOnboarding.value = TeslaLoginOnboardingState.PairingRequired(carId, null)
                     persistOnboarding(TeslaOnboardingPhase.PAIRING_REQUIRED, carId, null)
                 }
@@ -828,22 +978,33 @@ class TeslaLoginViewModel @Inject constructor(
             result.details.equals("permission_required", ignoreCase = true) ||
             result.details.equals("reauthorization", ignoreCase = true)
 
-    private fun publishOnboardingChecking(carId: Int? = null, virtualKeyUrl: String? = null) {
+    private fun publishOnboardingChecking(carId: Int? = null, virtualKeyUrl: String? = null) = synchronized(onboardingStateLock) {
+        if (_openDashboardAfterLogin.value) return@synchronized
         _postLoginOnboarding.value = TeslaLoginOnboardingState.Checking
         _teslaPairingFlowPending.value = false
         persistOnboarding(TeslaOnboardingPhase.CHECKING, carId, virtualKeyUrl)
     }
 
-    private fun publishPermissionRequired(carId: Int?, reason: String?, requestId: Long? = null) {
-        if (requestId != null && !onboardingRequestCurrent(requestId)) return
+    private fun publishPermissionRequired(carId: Int?, reason: String?, requestId: Long? = null): Unit = synchronized(onboardingStateLock) {
+        if (requestId != null && !onboardingRequestCurrent(requestId)) return@synchronized
+        if (_openDashboardAfterLogin.value) {
+            deferredOwnerAction = { publishPermissionRequired(carId, reason, requestId) }
+            return@synchronized
+        }
         externalPairingReturnPending = false
         _teslaPairingFlowPending.value = false
         _postLoginOnboarding.value = TeslaLoginOnboardingState.PermissionRequired(carId, reason)
         persistOnboarding(TeslaOnboardingPhase.PERMISSION_REQUIRED, carId, null)
     }
 
-    private fun publishBlocked(reason: String?, requestId: Long? = null) {
-        if (requestId != null && !onboardingRequestCurrent(requestId)) return
+    private fun publishBlocked(reason: String?, requestId: Long? = null): Unit = synchronized(onboardingStateLock) {
+        if (requestId != null && !onboardingRequestCurrent(requestId)) return@synchronized
+        if (_openDashboardAfterLogin.value) {
+            val update = { publishBlocked(reason, requestId) }
+            if (reason.equals("billing_blocked", ignoreCase = true)) deferredOwnerAction = update
+            else deferredOnboardingResult = update
+            return@synchronized
+        }
         externalPairingReturnPending = false
         _teslaPairingFlowPending.value = false
         _postLoginOnboarding.value = TeslaLoginOnboardingState.Blocked(reason)
@@ -860,19 +1021,35 @@ class TeslaLoginViewModel @Inject constructor(
         proceedToDashboard(pending = false)
     }
 
-    private fun proceedToDashboard(pending: Boolean) {
-        onboardingIdentity?.let { if (!onboardingRequestCurrent(it.requestId)) return }
+    private fun proceedToDashboard(pending: Boolean, explicit: Boolean = false) = synchronized(onboardingStateLock) {
+        val (session, loginEpoch) = sessionStore.loginIdentitySnapshot()
+        val account = session?.userId ?: return@synchronized
+        if (connectionModeStore.current() != ConnectionMode.TESLA_CLOUD) return@synchronized
+        val navigationIdentity = DashboardNavigationIdentity(account, loginEpoch,
+            connectionModeStore.currentIdentityGeneration(), requestGeneration.get())
+        val sessionIdentity = OnboardingSessionIdentity(account, loginEpoch, navigationIdentity.modeGeneration)
+        onboardingIdentity?.let { proof ->
+            if (!onboardingSelectionMatches(proof, sessionIdentity) ||
+                (!explicit && !onboardingRequestCurrent(proof.requestId))
+            ) return@synchronized
+        }
+        if (!dashboardNavigationCurrent(navigationIdentity)) return@synchronized
+        if (pending) dashboardAllowedIdentity = sessionIdentity
         _postLoginOnboarding.value = if (pending) {
             TeslaLoginOnboardingState.Pending
         } else {
             TeslaLoginOnboardingState.Ready
         }
-        _openDashboardAfterLogin.value = true
+        if (explicit || dashboardHandoffIdentity != sessionIdentity) {
+            dashboardNavigationIdentity = navigationIdentity
+            dashboardHandoffIdentity = sessionIdentity
+            _openDashboardAfterLogin.value = true
+        }
         persistOnboarding(if (pending) TeslaOnboardingPhase.PENDING else TeslaOnboardingPhase.READY)
     }
 
     private fun continueToDashboard() {
-        proceedToDashboard(pending = true)
+        proceedToDashboard(pending = true, explicit = true)
     }
 
     private fun persistCurrentOnboarding() {
@@ -899,34 +1076,47 @@ class TeslaLoginViewModel @Inject constructor(
         phase: TeslaOnboardingPhase,
         carId: Int? = null,
         virtualKeyUrl: String? = null
-    ) {
-        if (phase == TeslaOnboardingPhase.IDLE) {
-            onboardingPersistenceJob?.cancel()
-            onboardingPersistenceJob = viewModelScope.launch(Dispatchers.IO) {
-                onboardingStateStore.save(TeslaOnboardingSnapshot())
-            }
-            return
-        }
-        val snapshot = TeslaOnboardingSnapshot(
+    ) = synchronized(onboardingStateLock) {
+        val (session, loginEpoch) = sessionStore.loginIdentitySnapshot()
+        val modeGeneration = connectionModeStore.currentIdentityGeneration()
+        val snapshot = if (phase == TeslaOnboardingPhase.IDLE) TeslaOnboardingSnapshot() else TeslaOnboardingSnapshot(
             phase = phase,
-            accountId = sessionStore.current()?.userId,
+            accountId = session?.userId,
             vehicleId = carId,
             virtualKeyUrl = virtualKeyUrl,
             launchPending = _teslaPairingFlowPending.value,
             retryUsed = pairingRetryUsed,
-            reason = (_postLoginOnboarding.value as? TeslaLoginOnboardingState.Blocked)?.reason
+            reason = (_postLoginOnboarding.value as? TeslaLoginOnboardingState.Blocked)?.reason,
+            dashboardAllowed = session != null && dashboardAllowedIdentity ==
+                OnboardingSessionIdentity(session.userId, loginEpoch, modeGeneration),
+            loginEpoch = loginEpoch
         )
+        val version = onboardingPersistenceVersion.incrementAndGet()
         onboardingPersistenceJob?.cancel()
         onboardingPersistenceJob = viewModelScope.launch(Dispatchers.IO) {
-            onboardingStateStore.save(snapshot)
+            onboardingPersistenceMutex.withLock {
+                val modeEpoch = connectionModeStore.persistentIdentityEpoch()
+                fun saveCurrent(): Boolean {
+                    val (current, epoch) = sessionStore.loginIdentitySnapshot()
+                    return onboardingPersistenceVersion.get() == version && current?.userId == session?.userId &&
+                        epoch == loginEpoch && connectionModeStore.currentIdentityGeneration() == modeGeneration
+                }
+                if (saveCurrent()) onboardingStateStore.save(
+                    if (phase == TeslaOnboardingPhase.IDLE) snapshot else snapshot.copy(modeEpoch = modeEpoch), ::saveCurrent)
+            }
         }
     }
 
-    private fun resetPostLoginOnboarding() {
+    private fun resetPostLoginOnboarding() = synchronized(onboardingStateLock) {
         onboardingIdentity = null
         onboardingRestoreJob?.cancel()
         _postLoginOnboarding.value = TeslaLoginOnboardingState.Idle
         _openDashboardAfterLogin.value = false
+        dashboardAllowedIdentity = null
+        dashboardHandoffIdentity = null
+        dashboardNavigationIdentity = null
+        deferredOnboardingResult = null
+        deferredOwnerAction = null
         externalPairingReturnPending = false
         _teslaPairingFlowPending.value = false
         pairingRetryUsed = false

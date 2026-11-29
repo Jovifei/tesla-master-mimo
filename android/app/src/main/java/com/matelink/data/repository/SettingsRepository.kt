@@ -10,6 +10,7 @@ import com.matelink.data.api.models.validHistoryVehicleUid
 import com.matelink.data.local.HistoryConnectionSource
 import com.matelink.data.local.HistoryReadScope
 import java.security.MessageDigest
+import java.time.Instant
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -39,6 +40,13 @@ class SettingsRepository @Inject constructor(
     val units: Flow<String> = context.dataStore.data.map { it[Keys.UNITS] ?: "km" }
     val mockMode: Flow<Boolean> = context.dataStore.data.map {
         BuildConfig.JOURVOLT_MOCK_LOGIN && (it[Keys.MOCK_MODE] ?: false)
+    }
+
+    // A fixture record keeps the same time window across app restarts and updates.
+    // This is read exclusively by the test-build mock branch.
+    @Suppress("DEPRECATION")
+    internal val mockHistoryAnchor: Instant by lazy {
+        Instant.ofEpochMilli(context.packageManager.getPackageInfo(context.packageName, 0).firstInstallTime)
     }
 
     suspend fun setServer(url: String, token: String) {

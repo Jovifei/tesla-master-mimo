@@ -17,11 +17,14 @@ import java.io.File
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -171,10 +174,15 @@ class ChargeAddressLookupConsumerTest {
     }
 
     @Test fun sameChineseLabelDoesNotMergeDifferentOriginalLocationKeys() = runBlocking {
-        Dispatchers.setMain(UnconfinedTestDispatcher())
         val f = HistoryResourceFixture(File(temp.root, "address-duplicate-label.db"))
+        // UnconfinedTestDispatcher can resume Room continuations on worker threads; Android Main is serial.
+        val mainExecutor = Executors.newSingleThreadExecutor()
+        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        var mainInstalled = false
         var vm: ChargesViewModel? = null
         try {
+            Dispatchers.setMain(mainDispatcher)
+            mainInstalled = true
             f.initialize(cloud = true); f.status = { 503 }
             val local = f.localId(1)
             val a = charge(66, "English place A", 30.6, 120.6)
@@ -182,18 +190,38 @@ class ChargeAddressLookupConsumerTest {
                 startDate = "2026-10-21T10:00:00Z", endDate = "2026-10-21T11:00:00Z")
             f.db.chargeSummaryDao().upsert(a.toSyncSummary(local)!!)
             f.db.chargeSummaryDao().upsert(b.toSyncSummary(local)!!)
-            val page = list(f).also { vm = it }
-            page.addressLookup = { _, _ -> "杭州市同名充电站" }
-            page.setCarId(1)
+            val page = withContext(mainDispatcher) {
+                list(f).also {
+                    vm = it
+                    it.addressLookup = { _, _ -> "杭州市同名充电站" }
+                    it.setCarId(1)
+                }
+            }
             val loaded = withTimeout(10_000) { page.uiState.first {
                 it.locationLabels["English place A"] == "杭州市同名充电站" &&
                     it.locationLabels["English place B"] == "杭州市同名充电站"
             } }
             assertEquals(setOf("English place A", "English place B"), loaded.availableLocations.toSet())
-            page.setLocationFilter("English place A")
-            assertEquals(listOf(66), page.uiState.value.charges.map { it.chargeId })
-            assertEquals(1, page.uiState.value.summary.totalCharges)
-        } finally { vm?.viewModelScope?.cancel(); f.close(); Dispatchers.resetMain() }
+            val selected = withContext(mainDispatcher) {
+                page.setLocationFilter("English place A")
+                page.uiState.value
+            }
+            assertEquals(setOf("English place A"), selected.selectedLocations)
+            assertEquals(listOf(66), selected.charges.map { it.chargeId })
+            assertEquals(1, selected.summary.totalCharges)
+        } finally {
+            try {
+                withContext(NonCancellable + mainDispatcher) { vm?.viewModelScope?.cancel() }
+                f.close()
+            } finally {
+                if (mainInstalled) Dispatchers.resetMain()
+                mainDispatcher.close()
+                if (!mainExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
+                    mainExecutor.shutdownNow()
+                    assertTrue("Test Main dispatcher did not stop", mainExecutor.awaitTermination(5, TimeUnit.SECONDS))
+                }
+            }
+        }
     }
 
     @Test fun legacyChineseSavedSelectionMigratesOnlyWhenItMapsToOneStableKey() = runBlocking {

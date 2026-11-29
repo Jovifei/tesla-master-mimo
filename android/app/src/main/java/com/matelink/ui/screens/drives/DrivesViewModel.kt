@@ -150,6 +150,7 @@ data class DrivesUiState(
     val parkedPairs: Set<Pair<Int, Int>> = emptySet(),
     val historySequence: List<DriveData> = emptyList(),
     val chartData: List<DriveChartData> = emptyList(),
+    val dailyChartData: List<DriveChartData> = emptyList(),
     val chartGranularity: DriveChartGranularity = DriveChartGranularity.MONTHLY,
     val error: String? = null,
     val historySyncWarning: String? = null,
@@ -421,7 +422,7 @@ class DrivesViewModel @Inject constructor(
                 allDrives = emptyList()
                 _uiState.update { state -> state.copy(
                     drives = emptyList(), parkedPairs = emptySet(), historySequence = emptyList(), units = null, driveMetrics = emptyMap(),
-                    chartData = emptyList(), summary = DrivesSummary(),
+                    chartData = emptyList(), dailyChartData = emptyList(), summary = DrivesSummary(),
                     error = "history_identity_unavailable", isLoading = true,
                     historySyncWarning = null, localArchiveLinkPending = false, historyNoticeLocalCarId = null) }
                 val state = _uiState.value
@@ -453,7 +454,7 @@ class DrivesViewModel @Inject constructor(
 
         // A reused VM must not keep the previous vehicle's history.
         allDrives = emptyList()
-        _uiState.update { it.copy(drives = emptyList(), parkedPairs = emptySet(), historySequence = emptyList(), units = null, driveMetrics = emptyMap(), chartData = emptyList(), summary = DrivesSummary(), error = null, historySyncWarning = null, localArchiveLinkPending = false, historyNoticeLocalCarId = null) }
+        _uiState.update { it.copy(drives = emptyList(), parkedPairs = emptySet(), historySequence = emptyList(), units = null, driveMetrics = emptyMap(), chartData = emptyList(), dailyChartData = emptyList(), summary = DrivesSummary(), error = null, historySyncWarning = null, localArchiveLinkPending = false, historyNoticeLocalCarId = null) }
         isInitialized = true
         val state = _uiState.value
         val customStart = state.customStartDate
@@ -713,7 +714,7 @@ class DrivesViewModel @Inject constructor(
                     baselineRows.clear()
                     hasUnverifiedHistoryRows = false
                     _uiState.update { it.copy(drives = emptyList(), parkedPairs = emptySet(), historySequence = emptyList(),
-                        units = null, driveMetrics = emptyMap(), chartData = emptyList(), summary = DrivesSummary(),
+                        units = null, driveMetrics = emptyMap(), chartData = emptyList(), dailyChartData = emptyList(), summary = DrivesSummary(),
                         isLoading = false, isRefreshing = false, isFilterLoading = false, isLoadingMore = false,
                         localArchiveLinkPending = false, historyNoticeLocalCarId = null, historySyncWarning = null,
                         error = com.matelink.data.repository.HISTORY_IDENTITY_UNAVAILABLE) }
@@ -801,7 +802,7 @@ class DrivesViewModel @Inject constructor(
                         metricsObservation?.cancel()
                         activeHistoryProof = null
                         allDrives = emptyList()
-                        _uiState.update { it.copy(drives = emptyList(), parkedPairs = emptySet(), historySequence = emptyList(), units = null, driveMetrics = emptyMap(), chartData = emptyList(), summary = DrivesSummary(), localArchiveLinkPending = false, historyNoticeLocalCarId = null, historySyncWarning = null) }
+                        _uiState.update { it.copy(drives = emptyList(), parkedPairs = emptySet(), historySequence = emptyList(), units = null, driveMetrics = emptyMap(), chartData = emptyList(), dailyChartData = emptyList(), summary = DrivesSummary(), localArchiveLinkPending = false, historyNoticeLocalCarId = null, historySyncWarning = null) }
                     }
                     _uiState.update {
                         it.copy(
@@ -1029,7 +1030,7 @@ class DrivesViewModel @Inject constructor(
         activeHistoryProof = proof
         _uiState.update { state ->
             val current = if (changed) state.copy(drives = emptyList(), parkedPairs = emptySet(), historySequence = emptyList(),
-                driveMetrics = emptyMap(), summary = DrivesSummary(), chartData = emptyList(),
+                driveMetrics = emptyMap(), summary = DrivesSummary(), chartData = emptyList(), dailyChartData = emptyList(),
                 error = null, historySyncWarning = null) else state
             current.copy(localArchiveLinkPending = proof.localArchiveLinkPending,
                 historyNoticeLocalCarId = proof.context.localHistoryCarId)
@@ -1063,7 +1064,7 @@ class DrivesViewModel @Inject constructor(
                         if (generation == observationGeneration) {
                             allDrives = emptyList()
                             _uiState.update { it.copy(drives = emptyList(), parkedPairs = emptySet(), historySequence = emptyList(), driveMetrics = emptyMap(),
-                                summary = DrivesSummary(), chartData = emptyList(), error = "history_identity_unavailable",
+                                summary = DrivesSummary(), chartData = emptyList(), dailyChartData = emptyList(), error = "history_identity_unavailable",
                                 localArchiveLinkPending = false, historyNoticeLocalCarId = null) }
                         }
                     }) { rows ->
@@ -1148,6 +1149,8 @@ class DrivesViewModel @Inject constructor(
         // Calculate summary and chart data from filtered drives
         val summary = calculateDrivesSummary(drivesForStats)
         val chartData = calculateChartData(drivesForStats, granularity, state.startDate, state.endDate)
+        val dailyChartData = if (granularity == DriveChartGranularity.DAILY) chartData
+            else calculateChartData(drivesForStats, DriveChartGranularity.DAILY, state.startDate, state.endDate)
 
         _uiState.update {
             it.copy(
@@ -1155,7 +1158,8 @@ class DrivesViewModel @Inject constructor(
                 parkedPairs = if (hasUnverifiedHistoryRows) emptySet() else verifiedParkedPairs(allDrives),
                 historySequence = historySequence,
                 summary = summary,
-                chartData = chartData
+                chartData = chartData,
+                dailyChartData = dailyChartData
             )
         }
     }

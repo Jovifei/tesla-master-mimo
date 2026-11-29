@@ -72,14 +72,17 @@ fun resolveReadinessDiagnostics(
     }
     // Legacy capability availability and server aggregate counts are not a receipt.
     val received = real?.items?.filter { it.source in setOf("telemetry_mqtt", "fleet_api") && it.status == "available" }
-        ?.mapNotNull { it.lastObservedAt?.let { at -> runCatching { java.time.Instant.parse(at) }.getOrNull() } }
-        ?.filter { !it.isAfter(java.time.Instant.ofEpochMilli(local?.readAt ?: System.currentTimeMillis())) }
-        ?.maxOrNull()
+        ?.mapNotNull { item ->
+            item.lastObservedAt?.let { runCatching { java.time.Instant.parse(it) }.getOrNull() }
+                ?.let { item.source to it }
+        }
+        ?.filter { (_, at) -> !at.isAfter(java.time.Instant.ofEpochMilli(local?.readAt ?: System.currentTimeMillis())) }
+        ?.maxByOrNull { it.second }
     if (identityVerified && real?.items?.any { it.status == "waiting_vehicle" } == true) {
         put(DiagnosticStep.RECEIVE, DiagnosticResult.WAITING, "scoped_response", null, "waiting_vehicle")
     }
     if (identityVerified && received != null) {
-        put(DiagnosticStep.RECEIVE, DiagnosticResult.PASS, "scoped_response", received.toString(), "source_observation")
+        put(DiagnosticStep.RECEIVE, DiagnosticResult.PASS, received.first, received.second.toString(), "source_observation")
     }
     // Offline local evidence keeps its own verified account/origin namespace.
     // A mismatching live response cannot silently inherit an old cached namespace.
@@ -90,7 +93,12 @@ fun resolveReadinessDiagnostics(
         }
         val tpmsAt = local.latestVerifiedTpms?.takeIf { it > 0 && it <= local.readAt }
         val qualified = tpmsAt != null || local.qualifiedDrives > 0 || local.qualifiedCharges > 0
-        if (tpmsAt != null) put(DiagnosticStep.RECEIVE, DiagnosticResult.PASS, "room_verified", java.time.Instant.ofEpochMilli(tpmsAt).toString(), "collector_receipt")
+        if (tpmsAt != null) {
+            val tpmsInstant = java.time.Instant.ofEpochMilli(tpmsAt)
+            if (received == null || tpmsInstant.isAfter(received.second)) {
+                put(DiagnosticStep.RECEIVE, DiagnosticResult.PASS, "room_verified", tpmsInstant.toString(), "collector_receipt")
+            }
+        }
         put(DiagnosticStep.QUALIFICATION, if (qualified) DiagnosticResult.PASS else DiagnosticResult.UNKNOWN,
             "room_projection", tpmsAt?.let { java.time.Instant.ofEpochMilli(it).toString() },
             "qualified:${if (tpmsAt != null) 1 else 0}:${local.qualifiedDrives}:${local.qualifiedCharges}")
@@ -155,8 +163,12 @@ class ReadOnlyReadinessDiagnostics @Inject constructor(
                     (vehicle == null || contexts.isHistoryContextCurrent(scope, vehicle))
             } catch (_: HistoryIdentityUnavailableException) { false }
 
-            override fun verifies(readiness: DataReadiness?, car: CarData?): Boolean =
-                vehicle != null && verifiedFleetReadiness(contexts, scope, vehicle, readiness, car)
+            override fun verifies(readiness: DataReadiness?, car: CarData?): Boolean {
+                val gate = if (vehicle == null) "missing_car"
+                    else fleetReadinessIdentityGate(contexts, scope, vehicle, readiness, car)
+                android.util.Log.i("HistorySync", "stage=readiness_identity gate=$gate")
+                return gate == "verified"
+            }
 
 
             override suspend fun localEvidence(): ReadinessLocalEvidence? {
@@ -186,17 +198,29 @@ class ReadOnlyReadinessDiagnostics @Inject constructor(
 internal fun verifiedFleetReadiness(
     contexts: VehicleContextRepository, scope: HistoryReadScope, vehicle: VehicleContext,
     readiness: DataReadiness?, car: CarData?
-): Boolean {
-    if (scope.source != HistoryConnectionSource.CLOUD || readiness == null || car == null ||
-        car.carId != vehicle.remoteApiCarId || readiness.capabilityVersion != 1 ||
-        readiness.items.any { it.source == "mock_fixture" || it.source == "legacy_compatibility" }) return false
-    val owner = scope.accountNamespace?.takeIf { it.isNotBlank() } ?: return false
-    val provider = car.vehicleUid?.takeIf { com.matelink.data.api.models.validHistoryVehicleUid(it) } ?: return false
+): Boolean = fleetReadinessIdentityGate(contexts, scope, vehicle, readiness, car) == "verified"
+
+/** Pure verification; Android logging stays in the platform caller above. */
+internal fun fleetReadinessIdentityGate(
+    contexts: VehicleContextRepository, scope: HistoryReadScope, vehicle: VehicleContext,
+    readiness: DataReadiness?, car: CarData?
+): String {
+    if (scope.source != HistoryConnectionSource.CLOUD) return "connection_source"
+    if (readiness == null) return "missing_readiness"
+    if (car == null) return "missing_car"
+    if (car.carId != vehicle.remoteApiCarId) return "car_mapping"
+    if (readiness.capabilityVersion != 1) return "capability_version"
+    if (readiness.items.any { it.source == "mock_fixture" || it.source == "legacy_compatibility" })
+        return "synthetic_evidence"
+    val owner = scope.accountNamespace?.takeIf { it.isNotBlank() } ?: return "account_scope"
+    val provider = car.vehicleUid?.takeIf { com.matelink.data.api.models.validHistoryVehicleUid(it) }
+        ?: return "provider_identity"
     val bytes = "jourvolt.vehicle.uid.v1\u0000$owner\u0000$provider".toByteArray(Charsets.UTF_8)
     val expected = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
         .joinToString("") { "%02x".format(it) }
-    if (readiness.vehicleUid != expected) return false
-    return runCatching {
+    if (readiness.vehicleUid != expected) return "digest_mismatch"
+    val verified = runCatching {
         contexts.cachedProofForCar(car, scope)?.localHistoryCarId == vehicle.localHistoryCarId
     }.getOrDefault(false)
+    return if (verified) "verified" else "cached_mapping"
 }

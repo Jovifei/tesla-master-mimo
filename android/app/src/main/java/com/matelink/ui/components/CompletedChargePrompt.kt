@@ -16,11 +16,25 @@ import com.matelink.data.sync.matchesCharge
 import com.matelink.data.sync.resolvePendingCompletion
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.update
+import java.time.Instant
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
+
+internal data class CompletionPromptSnapshot(
+    val scope: HistoryReadScope,
+    val scopeKey: String,
+    val events: List<CompletedChargeEvent>,
+    val epoch: Long
+) {
+    val latest: CompletedChargeEvent get() = events.maxBy { Instant.parse(it.endDate) }
+}
 
 @HiltViewModel
 class CompletedChargePromptViewModel @Inject constructor(
@@ -32,6 +46,9 @@ class CompletedChargePromptViewModel @Inject constructor(
     private val drives: DriveSummaryDao,
     private val charges: ChargeSummaryDao
 ) : ViewModel() {
+    private val epoch = MutableStateFlow(0L)
+    private val dismissing = AtomicBoolean(false)
+
     private suspend fun currentScope(): HistoryReadScope? = try {
         vehicles.captureReadScope()
     } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
@@ -52,31 +69,44 @@ class CompletedChargePromptViewModel @Inject constructor(
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    fun pending(remoteId: Int) = combine(store.changes, settings.settings, sessions.session, modes.mode) {
-        _, _, _, _ -> Unit
-    }.mapLatest {
+    internal fun pending(remoteId: Int) = combine(store.changes, settings.settings, sessions.session, modes.mode, epoch) {
+        _, _, _, _, generation -> generation
+    }.mapLatest { generation ->
         try {
+            if (dismissing.get()) return@mapLatest null
             val scope = currentScope() ?: return@mapLatest null
-            val localId = vehicles.cachedContextForRemote(remoteId, scope)?.localHistoryCarId ?: return@mapLatest null
-            val key = completionScopeKey(scope, localId, remoteId)
-            val events = store.events(localId, key).first() + store.events(localId, key, "drive").first()
-            events.firstOrNull { !it.appConsumed && qualified(it, remoteId, scope) }
+            val context = vehicles.cachedContextForRemote(remoteId, scope) ?: return@mapLatest null
+            val key = completionScopeKey(scope, context.localHistoryCarId, remoteId)
+            val events = store.appEvents(context.localHistoryCarId, key).first()
+                .filter { !it.appConsumed && qualified(it, remoteId, scope) }
+            if (events.isEmpty() || dismissing.get() || epoch.value != generation ||
+                !vehicles.isHistoryContextCurrent(scope, context)) null
+            else CompletionPromptSnapshot(scope, key, events, generation)
         } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
     }
 
-    fun dismiss(event: CompletedChargeEvent, remoteId: Int, onOpen: (() -> Unit)? = null) {
-        viewModelScope.launch {
+    internal fun isCurrent(snapshot: CompletionPromptSnapshot) = !dismissing.get() && snapshot.epoch == epoch.value
+
+    internal fun dismiss(snapshot: CompletionPromptSnapshot, remoteId: Int, onOpen: (() -> Unit)? = null): Job? {
+        if (!isCurrent(snapshot) || !dismissing.compareAndSet(false, true)) return null
+        epoch.update { it + 1 }
+        return viewModelScope.launch {
             try {
                 val scope = currentScope() ?: return@launch
+                if (scope != snapshot.scope) return@launch
                 val context = vehicles.cachedContextForRemote(remoteId, scope) ?: return@launch
-                val localId = context.localHistoryCarId
-                val key = completionScopeKey(scope, localId, remoteId)
-                val safeEvent = if (event.scopeKey.isNullOrEmpty()) event.copy(scopeKey = key) else event
-                store.consume(safeEvent, false)
-                val allEvents = store.events(localId, key).first() + store.events(localId, key, "drive").first()
-                allEvents.filter { !it.appConsumed }.forEach { e -> store.consume(e, false) }
-                onOpen?.invoke()
-            } catch (e: CancellationException) { throw e } catch (_: Exception) { /* Retain the journal on failure. */ }
+                val key = completionScopeKey(scope, context.localHistoryCarId, remoteId)
+                if (key != snapshot.scopeKey) return@launch
+                val eligible = snapshot.events.filter { qualified(it, remoteId, scope) }
+                if (eligible.isEmpty() || !vehicles.isHistoryContextCurrent(scope, context)) return@launch
+                store.consumeAppBatch(eligible) { vehicles.isHistoryContextCurrentNow(scope, context) }
+                if (snapshot.latest in eligible && vehicles.isHistoryContextCurrent(scope, context) &&
+                    qualified(snapshot.latest, remoteId, scope)) onOpen?.invoke()
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { /* Retain uncommitted events. */ }
+            finally {
+                dismissing.set(false)
+                epoch.update { it + 1 }
+            }
         }
     }
 }
@@ -84,15 +114,35 @@ class CompletedChargePromptViewModel @Inject constructor(
 @Composable
 fun CompletedChargePrompt(remoteCarId: Int, identityKey: String, onDetail: (String, Int) -> Unit,
     model: CompletedChargePromptViewModel = hiltViewModel()) {
-    var event by remember(remoteCarId, identityKey) { mutableStateOf<CompletedChargeEvent?>(null) }
+    var snapshot by remember(remoteCarId, identityKey) { mutableStateOf<CompletionPromptSnapshot?>(null) }
     LaunchedEffect(remoteCarId, identityKey) {
-        model.pending(remoteCarId).collect { event = it }
+        model.pending(remoteCarId).collect { next ->
+            val current = snapshot
+            snapshot = when {
+                next == null -> null
+                !model.isCurrent(next) -> current?.takeIf { model.isCurrent(it) }
+                current == null || !model.isCurrent(current) || current.scope != next.scope -> next
+                current.events.none { old -> next.events.any { sameCompletionReceipt(old, it) } } -> next
+                else -> current
+            }
+        }
     }
-    event?.let { e -> AlertDialog(
-        onDismissRequest = { event = null; model.dismiss(e, remoteCarId) },
-        title = { Text(stringResource(if (e.kind == "drive") R.string.trip_notification_title else R.string.completed_charge_title)) },
-        text = { Text(stringResource(if (e.kind == "drive") R.string.completed_drive_body else R.string.completed_charge_body)) },
-        confirmButton = { TextButton(onClick = { event = null; model.dismiss(e, remoteCarId) { onDetail(e.kind, e.chargeId) } }) { Text(stringResource(R.string.completed_charge_open)) } },
-        dismissButton = { TextButton(onClick = { event = null; model.dismiss(e, remoteCarId) }) { Text(stringResource(android.R.string.cancel)) } }
-    ) }
+    snapshot?.let { shown ->
+        val latest = shown.latest
+        val multiple = shown.events.size > 1
+        val latestKind = stringResource(if (latest.kind == "drive") R.string.completed_events_latest_drive else R.string.completed_events_latest_charge)
+        fun dismiss(open: Boolean) {
+            model.dismiss(shown, remoteCarId, if (open) ({ onDetail(latest.kind, latest.chargeId) }) else null)
+            snapshot = null
+        }
+        AlertDialog(
+            onDismissRequest = { dismiss(false) },
+            title = { Text(stringResource(if (multiple) R.string.completed_events_batch_title else if (latest.kind == "drive") R.string.trip_notification_title else R.string.completed_charge_title)) },
+            text = { Text(if (multiple) stringResource(R.string.completed_events_batch_body,
+                shown.events.count { it.kind == "charge" }, shown.events.count { it.kind == "drive" }, latestKind)
+                else stringResource(if (latest.kind == "drive") R.string.completed_drive_body else R.string.completed_charge_body)) },
+            confirmButton = { TextButton(onClick = { dismiss(true) }) { Text(stringResource(if (multiple) R.string.completed_events_open_latest else R.string.completed_charge_open)) } },
+            dismissButton = { TextButton(onClick = { dismiss(false) }) { Text(stringResource(android.R.string.cancel)) } }
+        )
+    }
 }

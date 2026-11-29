@@ -88,6 +88,10 @@ import com.matelink.data.repository.WeatherPoint
 import com.matelink.domain.model.UnitFormatter
 import com.matelink.data.api.models.drivePresentationUnits
 import com.matelink.domain.map.AmapConfiguration
+import com.matelink.domain.map.driveSpeedRouteSegments
+import com.matelink.domain.map.observedDriveRouteSegments
+import com.matelink.domain.map.RouteSpeedBand
+
 import com.matelink.ui.components.AmapRouteView
 import com.matelink.ui.components.FullscreenLineChart
 import com.matelink.ui.components.MateLinkLoadingPlaceholder
@@ -237,6 +241,7 @@ private fun DriveDetailContent(
         // Map showing the route
         DriveMapCard(
             positions = detail.positions.orEmpty(),
+            lengthUnit = detail.lengthUnit,
             routeColor = routeColor,
             startDate = detail.startDate,
             endDate = detail.endDate,
@@ -590,6 +595,7 @@ private fun DetailTimeValue(
 @Composable
 private fun DriveMapCard(
     positions: List<DrivePosition>,
+    lengthUnit: String?,
     routeColor: Color,
     startDate: String? = null,
     endDate: String? = null,
@@ -598,12 +604,16 @@ private fun DriveMapCard(
 ) {
     val startLabel = stringResource(R.string.start)
     val endLabel = stringResource(R.string.end)
-    val usable = remember(positions) { usableDriveRoutePoints(positions) }
-    val observedWholeRoute = usable.takeIf { it.size >= 2 }?.let { listOf(it) }.orEmpty()
-    val endpointLine = if (startPoint != null && endPoint != null) listOf(listOf(startPoint, endPoint)) else emptyList()
-    val segments = if (observedWholeRoute.isNotEmpty()) observedWholeRoute else endpointLine
+    val geometry = remember(positions, startDate, endDate, startPoint, endPoint) {
+        driveMapGeometry(positions, startDate, endDate, startPoint, endPoint)
+    }
+    val coloredRoute = remember(positions, lengthUnit, startDate, endDate) {
+        driveSpeedRouteSegments(positions, lengthUnit, startDate, endDate)
+    }
+    val segments = geometry.segments
+    val renderedSegments = segments + coloredRoute.map { it.points }
     val routePoints = segments.flatten()
-    val dotted = observedWholeRoute.isEmpty() && endpointLine.isNotEmpty()
+    val dotted = geometry.dotted
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -637,16 +647,35 @@ private fun DriveMapCard(
                     AmapRouteView(
                         modifier = Modifier.fillMaxSize(),
                         routePoints = routePoints,
-                        routeSegments = segments,
+                        routeSegments = renderedSegments,
+                        segmentColors = List(segments.size) { if (dotted) routeColor else Color(RouteSpeedBand.UNKNOWN.argb) } +
+                            coloredRoute.map { Color(it.band.argb) },
                         startTitle = startLabel,
                         endTitle = endLabel,
-                        routeColor = routeColor,
+                        routeColor = if (dotted) routeColor else Color(RouteSpeedBand.UNKNOWN.argb),
                         drawRoutePath = true,
                         polylineDotted = dotted,
-                        explicitEndpoints = dotted,
-                        startPoint = startPoint,
-                        endPoint = endPoint
+                        explicitEndpoints = true,
+                        startPoint = routePoints.firstOrNull(),
+                        endPoint = routePoints.lastOrNull()
                     )
+                }
+                if (!dotted) {
+                    Text(stringResource(R.string.drive_route_speed_legend),
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(top = 8.dp))
+                    @OptIn(ExperimentalLayoutApi::class)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        listOf(RouteSpeedBand.LOW to "<60", RouteSpeedBand.MEDIUM to "60–<120",
+                            RouteSpeedBand.HIGH to "≥120", RouteSpeedBand.UNKNOWN to stringResource(R.string.not_available))
+                            .forEach { (band, label) ->
+                                Row(verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Box(Modifier.size(12.dp).background(Color(band.argb), RoundedCornerShape(3.dp)))
+                                    Text(label, style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                    }
                 }
                 if (dotted) {
                     Text(
@@ -658,6 +687,26 @@ private fun DriveMapCard(
             }
         }
     }
+}
+
+internal data class DriveMapGeometry(
+    val segments: List<List<Pair<Double, Double>>>, val dotted: Boolean
+)
+
+internal fun driveMapGeometry(
+    positions: List<DrivePosition>, startDate: String?, endDate: String?,
+    startPoint: Pair<Double, Double>?, endPoint: Pair<Double, Double>?
+): DriveMapGeometry {
+    val observed = observedDriveRouteSegments(positions, startDate, endDate)
+    if (observed.any { it.size >= 2 }) return DriveMapGeometry(observed, false)
+    if (positions.isNotEmpty() && positions.all { it.date == null }) {
+        val legacy = usableDriveRoutePoints(positions)
+        if (legacy.size >= 2) return DriveMapGeometry(listOf(legacy), true)
+    }
+    val endpoints = listOfNotNull(startPoint, endPoint).filter {
+        AmapConfiguration.isUsableCoordinate(it.first, it.second)
+    }
+    return DriveMapGeometry(if (endpoints.distinct().size == 2) listOf(endpoints) else emptyList(), true)
 }
 
 /** A single or repeated GPS point is not a travelled A-to-B route. */

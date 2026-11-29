@@ -27,6 +27,13 @@ class CompletedChargeEventStore @Inject constructor(@ApplicationContext private 
             .filter { e -> e.carId == carId && e.kind == kind && e.scopeKey == scopeKey }
     }
 
+    internal fun appEvents(carId: Int, scopeKey: String) = changes.map { prefs ->
+        listOf("charge", "drive").flatMap { kind ->
+            CompletionJournalCodec.decode(prefs[key(carId, kind, scopeKey)], System.currentTimeMillis()).events
+                .filter { it.carId == carId && it.kind == kind && it.scopeKey == scopeKey }
+        }
+    }
+
     internal suspend fun record(
         carId: Int, remoteCarId: Int, completed: List<CompletionReceipt>, scopeKey: String,
         kind: String = "charge"
@@ -39,11 +46,38 @@ class CompletedChargeEventStore @Inject constructor(@ApplicationContext private 
     }
 
     internal suspend fun consume(event: CompletedChargeEvent, system: Boolean) {
-        val scopeKey = event.scopeKey ?: return
+        consumeBatch(listOf(event), system)
+    }
+
+    internal suspend fun consumeBatch(events: List<CompletedChargeEvent>, system: Boolean) {
+        val first = events.firstOrNull() ?: return
+        val scopeKey = first.scopeKey ?: return
+        require(events.all {
+            it.carId == first.carId && it.remoteCarId == first.remoteCarId &&
+                it.kind == first.kind && it.scopeKey == scopeKey
+        })
         context.chargeEvents.edit { prefs ->
-            val key = key(event.carId, event.kind, scopeKey)
+            val key = key(first.carId, first.kind, scopeKey)
             val raw = prefs[key] ?: return@edit
-            prefs[key] = CompletionJournalCodec.consume(raw, event, system, System.currentTimeMillis())
+            prefs[key] = CompletionJournalCodec.consumeBatch(raw, events, system, System.currentTimeMillis())
+        }
+    }
+
+    internal suspend fun consumeAppBatch(events: List<CompletedChargeEvent>, scopeStillCurrent: () -> Boolean) {
+        val first = events.firstOrNull() ?: return
+        val scopeKey = first.scopeKey ?: return
+        require(events.all {
+            it.carId == first.carId && it.remoteCarId == first.remoteCarId &&
+                it.scopeKey == scopeKey && it.kind in setOf("charge", "drive")
+        })
+        context.chargeEvents.edit { prefs ->
+            if (!scopeStillCurrent()) throw HistoryIdentityUnavailableException()
+            events.groupBy { it.kind }.forEach { (kind, batch) ->
+                val key = key(first.carId, kind, scopeKey)
+                val raw = prefs[key] ?: return@forEach
+                prefs[key] = CompletionJournalCodec.consumeBatch(raw, batch, false, System.currentTimeMillis())
+            }
+            if (!scopeStillCurrent()) throw HistoryIdentityUnavailableException()
         }
     }
 }

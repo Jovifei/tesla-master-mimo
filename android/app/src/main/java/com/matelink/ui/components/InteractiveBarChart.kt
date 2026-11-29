@@ -25,6 +25,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,6 +38,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
@@ -52,7 +57,8 @@ data class BarChartData(
     val value: Double,
     val displayValue: String = value.toString(),
     val color: Color? = null, // for C bar color
-    val segments: List<BarSegment> = emptyList() // Segment list
+    val segments: List<BarSegment> = emptyList(), // Segment list
+    val hasValue: Boolean = true
 )
 
 data class BarSegment(
@@ -69,12 +75,15 @@ fun InteractiveBarChart(
     labelColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     showEveryNthLabel: Int = 1,
     valueFormatter: (Double) -> String = { "%.0f".format(it) },
-    yAxisFormatter: (Double) -> String = { if (it >= 1000) "%.0fk".format(it / 1000) else "%.0f".format(it) }
+    yAxisFormatter: (Double) -> String = { if (it >= 1000) "%.0fk".format(it / 1000) else "%.0f".format(it) },
+    selectedIndex: Int? = null,
+    onBarSelected: ((Int) -> Unit)? = null,
+    chartHeight: androidx.compose.ui.unit.Dp = 150.dp
 ) {
     if (data.isEmpty()) return
 
     val textMeasurer = rememberTextMeasurer()
-    val maxValue = data.maxOfOrNull { it.value } ?: 1.0
+    val maxValue = data.filter { it.hasValue }.maxOfOrNull { it.value } ?: 1.0
     val revealProgress = remember(data) { Animatable(0f) }
     LaunchedEffect(data) {
         revealProgress.animateTo(1f, animationSpec = tween(durationMillis = 420))
@@ -85,17 +94,38 @@ fun InteractiveBarChart(
     }
 
     // Reset selection when data changes to avoid IndexOutOfBoundsException
-    var selectedBarIndex by remember(data) { mutableStateOf<Int?>(null) }
+    var localSelectedBarIndex by remember(data) { mutableStateOf<Int?>(null) }
+    val selectedBarIndex = if (onBarSelected == null) localSelectedBarIndex else selectedIndex
+    val currentOnBarSelected by rememberUpdatedState(onBarSelected)
     var tooltipPosition by remember(data) { mutableStateOf(Offset.Zero) }
     var containerWidth by remember { mutableStateOf(0f) }
+    val axisWidthPx = with(LocalDensity.current) { axisWidth.toPx() }
+    LaunchedEffect(selectedBarIndex, containerWidth, axisWidthPx) {
+        if (onBarSelected != null && selectedBarIndex != null && selectedBarIndex in data.indices && containerWidth > axisWidthPx) {
+            val width = (containerWidth - axisWidthPx) / data.size
+            tooltipPosition = Offset(axisWidthPx + (selectedBarIndex + .5f) * width, 0f)
+        }
+    }
+    val accessibility = if (onBarSelected == null) Modifier else Modifier.semantics(mergeDescendants = true) {
+        val index = selectedBarIndex?.takeIf { it in data.indices } ?: data.lastIndex
+        contentDescription = "${data[index].label} · ${data[index].displayValue}"
+        customActions = listOfNotNull(
+            (index - 1).takeIf { it in data.indices }?.let { target ->
+                CustomAccessibilityAction(data[target].label) { currentOnBarSelected?.invoke(target); true }
+            },
+            (index + 1).takeIf { it in data.indices }?.let { target ->
+                CustomAccessibilityAction(data[target].label) { currentOnBarSelected?.invoke(target); true }
+            }
+        )
+    }
 
-    Box(modifier = modifier) {
+    Box(modifier = modifier.then(accessibility)) {
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
                 .onGloballyPositioned {
                     containerWidth = it.size.width.toFloat()}
-                .height(150.dp)
+                .height(chartHeight.coerceAtLeast(80.dp))
                 .pointerInput(data, axisWidth) {
                     val yAxisWidth = axisWidth.toPx()
                     detectTapGestures { offset ->
@@ -104,15 +134,17 @@ fun InteractiveBarChart(
                             val barWidth = chartWidth / data.size
                             val barIndex = ((offset.x - yAxisWidth) / barWidth).toInt()
                                 .coerceIn(0, data.lastIndex)
-                            if (selectedBarIndex == barIndex) {
-                                selectedBarIndex = null
+                            if (currentOnBarSelected != null) {
+                                currentOnBarSelected?.invoke(barIndex)
+                            } else if (localSelectedBarIndex == barIndex) {
+                                localSelectedBarIndex = null
                             } else {
-                                selectedBarIndex = barIndex
-                                tooltipPosition = Offset(
-                                    yAxisWidth + barIndex * barWidth + barWidth / 2,
-                                    offset.y
-                                )
+                                localSelectedBarIndex = barIndex
                             }
+                            tooltipPosition = Offset(
+                                yAxisWidth + barIndex * barWidth + barWidth / 2,
+                                offset.y
+                            )
                         }
                     }
                 }
@@ -151,7 +183,11 @@ fun InteractiveBarChart(
                 val xPosition = yAxisWidth + index * barWidth + barWidth * 0.15f
                 val barWidthRect = barWidth * 0.7f
 
-                if (barData.segments.isNotEmpty()) {
+                if (!barData.hasValue) {
+                    val centerX = yAxisWidth + index * barWidth + barWidth / 2
+                    drawLine(labelColor, Offset(centerX - 3.dp.toPx(), maxBarHeight - 6.dp.toPx()),
+                        Offset(centerX + 3.dp.toPx(), maxBarHeight - 6.dp.toPx()), strokeWidth = 2.dp.toPx())
+                } else if (barData.segments.isNotEmpty()) {
                     // Stacked bars
                     var currentY = maxBarHeight // Start at the top of the chart
                     barData.segments.forEach { segment ->
@@ -304,7 +340,7 @@ fun InteractiveBarChart(
                     } else {
                         // If there are no segments, show the single value
                         Text(
-                            text = valueFormatter(barData.value),
+                            text = if (barData.hasValue) valueFormatter(barData.value) else barData.displayValue,
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.inverseOnSurface,

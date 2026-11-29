@@ -188,6 +188,35 @@ internal fun dashboardHistoricalStatus(status: CarStatus): CarStatus = status.co
     chargingDetails = status.chargingDetails?.copy(chargingState = null)
 )
 
+internal fun dashboardDisplayStatus(
+    live: CarStatus?, cached: CarStatus?, hasSelectedHistory: Boolean, displayName: String?
+): CarStatus? = live ?: cached ?: if (hasSelectedHistory) CarStatus(displayName = displayName) else null
+
+internal fun dashboardSocObservationMillis(observedAt: String?, now: java.time.Instant): Long? =
+    com.matelink.util.parseIsoInstant(observedAt)?.takeIf { !it.isAfter(now) }
+        ?.let { runCatching { it.toEpochMilli() }.getOrNull() }
+
+internal data class DashboardHistoryBinding(
+    val scope: com.matelink.data.local.HistoryReadScope,
+    val vehicle: com.matelink.data.local.VehicleContext,
+    val generation: Long = 0L
+)
+
+internal fun observeDashboardHistory(
+    bindings: Flow<DashboardHistoryBinding?>,
+    dao: com.matelink.data.local.dao.DriveSummaryDao,
+    isCurrent: suspend (DashboardHistoryBinding) -> Boolean
+): Flow<Pair<DashboardHistoryBinding?, List<com.matelink.data.local.entity.DriveSummary>>> = bindings.distinctUntilChanged().flatMapLatest { binding ->
+    flow {
+        emit(binding to emptyList())
+        if (binding != null && isCurrent(binding)) {
+            emitAll(dao.observeAll(binding.vehicle.localHistoryCarId).map { rows ->
+                binding to if (isCurrent(binding)) rows else emptyList()
+            })
+        }
+    }
+}
+
 @HiltViewModel
 class DashboardViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -201,7 +230,6 @@ class DashboardViewModel @Inject constructor(
     private val vehicleContextRepository: com.matelink.data.local.VehicleContextRepository,
     private val vehicleStatusStore: com.matelink.data.local.VehicleStatusStore,
     private val driveSummaryDao: com.matelink.data.local.dao.DriveSummaryDao,
-    private val chargeSummaryDao: com.matelink.data.local.dao.ChargeSummaryDao,
     private val clock: Clock,
     private val tpmsReceiptCollector: DashboardTpmsReceiptCollector,
     private val socHistoryStore: com.matelink.data.local.SocHistoryStore
@@ -212,13 +240,12 @@ class DashboardViewModel @Inject constructor(
 
     private var requestGeneration = 0L
     private var activePhotoProof: Pair<com.matelink.data.local.HistoryReadScope, com.matelink.data.local.VehicleContext>? = null
+    private val historyBinding = MutableStateFlow<DashboardHistoryBinding?>(null)
 
-    private suspend fun resolveLocalHistoryCarId(remoteId: Int): Int {
-        return runCatching {
-            val scope = vehicleContextRepository.captureReadScope()
-            vehicleContextRepository.cachedContextForRemote(remoteId, scope)?.localHistoryCarId
-                ?: vehicleContextRepository.resolveRemote(remoteId).localHistoryCarId
-        }.getOrNull() ?: remoteId
+    private fun logVehicleSnapshot(audit: VehicleSnapshotAudit, state: DashboardUiState,
+                                   identityVerified: Boolean = false, cachedIdentityVerified: Boolean = false) {
+        try { android.util.Log.i("HistorySync", audit.line(state, identityVerified, cachedIdentityVerified)) }
+        catch (_: Exception) { /* Diagnostics never change dashboard behavior. */ }
     }
 
     init {
@@ -243,14 +270,25 @@ class DashboardViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
-            settingsRepository.currentCarId.flatMapLatest { id ->
-                val historyId = resolveLocalHistoryCarId(id)
-                driveSummaryDao.observeAll(historyId).map { drives ->
-                    drives to (if (drives.isEmpty()) driveSummaryDao.getLatestAnyCar() else null)
+            val bindings = combine(historyBinding, settingsRepository.currentCarId.distinctUntilChanged(),
+                vehicleContextRepository.historyScopeChanges, vehicleContextRepository.verifiedMappingChanges
+            ) { binding, id, scope, _ ->
+                binding?.takeIf {
+                    it.vehicle.remoteApiCarId == id && it.scope == scope &&
+                        vehicleContextRepository.isHistoryContextCurrentNow(it.scope, it.vehicle)
                 }
-            }.collect { (drives, fallback) ->
-                val latestDrive = drives.firstOrNull() ?: fallback
-                _uiState.update { it.copy(recentDrive = latestDrive ?: it.recentDrive, recentDrives = drives) }
+            }
+            suspend fun current(binding: DashboardHistoryBinding): Boolean =
+                try {
+                    binding.generation == requestGeneration &&
+                        vehicleContextRepository.captureReadScope() == binding.scope &&
+                        settingsRepository.currentCarId.first() == binding.vehicle.remoteApiCarId &&
+                        vehicleContextRepository.isHistoryContextCurrentNow(binding.scope, binding.vehicle)
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { false }
+            observeDashboardHistory(bindings, driveSummaryDao, ::current).collect { (binding, drives) ->
+                val currentDrives = if (binding != null && current(binding)) drives else emptyList()
+                _uiState.update { it.copy(recentDrive = currentDrives.firstOrNull(), recentDrives = currentDrives) }
             }
         }
         viewModelScope.launch {
@@ -334,7 +372,10 @@ class DashboardViewModel @Inject constructor(
 
     private fun loadDashboard() {
         val generation = ++requestGeneration
+        historyBinding.value = null
+        _uiState.update { it.copy(recentDrive = null, recentDrives = emptyList(), cachedAddress = null) }
         viewModelScope.launch {
+            val audit = VehicleSnapshotAudit("load")
             var capturedScope: com.matelink.data.local.HistoryReadScope? = null
             var requestedCarId: Int? = null
             try {
@@ -367,11 +408,17 @@ class DashboardViewModel @Inject constructor(
                         isAmapConfigured = amapSettingsStore.currentKey().isNotBlank() || _uiState.value.isAmapConfigured,
                         isHudDismissed = _uiState.value.isHudDismissed
                     )
+                    logVehicleSnapshot(audit, _uiState.value)
                     return@launch
                 }
+                audit.adapterAttempted = true
                 val adapterResult = repository.getAdapterSnapshot(effectiveCarId)
+                try { audit.adapterResult(adapterResult, clock.instant()) } catch (_: Exception) { }
                 val statusResult = if (adapterResult is ApiResult.Error) {
-                    repository.getCarStatus(effectiveCarId)
+                    audit.statusAttempted = true
+                    repository.getCarStatus(effectiveCarId).also {
+                        try { audit.statusResult(it, clock.instant()) } catch (_: Exception) { }
+                    }
                 } else null
                 val liveStatus = when {
                     adapterResult is ApiResult.Success -> {
@@ -428,17 +475,17 @@ class DashboardViewModel @Inject constructor(
                     else -> snapshotEvidence(null, null, emptyMap())
                 }
                 // Persist the whole raw receipt; later preferences or responses cannot label it.
-                var status = if (liveStatus != null && cacheVerified)
+                val receivedStatus = if (liveStatus != null && cacheVerified)
                     vehicleStatusStore.reconcileAndSave(tpmsScope!!, cacheContext!!, liveStatus,
                         evidence.observedAt, units, evidence.source, evidence.fieldSources)
-                else liveStatus ?: cachedStatus
+                else liveStatus
 
-                val historyCarId = cacheContext?.localHistoryCarId
-                    ?: resolveLocalHistoryCarId(effectiveCarId)
-                // Record only an actually observed status, never the synthetic fallback below.
-                liveStatus?.batteryLevel?.let { soc ->
+                val historyCarId = if (cacheVerified) cacheContext?.localHistoryCarId else offlineCache?.first?.localHistoryCarId
+                // Only a current verified vehicle can own this observed status.
+                val socObservedAt = dashboardSocObservationMillis(evidence.observedAt, clock.instant())
+                liveStatus?.batteryLevel?.takeIf { cacheVerified && historyCarId != null && socObservedAt != null }?.let { soc ->
                     try {
-                        socHistoryStore.record(historyCarId, soc, clock.millis(), "status")
+                        socHistoryStore.record(historyCarId!!, soc, socObservedAt!!, "status")
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
@@ -446,77 +493,15 @@ class DashboardViewModel @Inject constructor(
                     }
                 }
 
-                val latestDrive = runCatching {
-                    driveSummaryDao.getLatestWithEndAddress(historyCarId)
-                        ?: driveSummaryDao.observeAll(historyCarId).first().firstOrNull()
-                }.getOrNull() ?: runCatching {
-                    driveSummaryDao.getLatestWithEndAddressAnyCar()
-                        ?: driveSummaryDao.getLatestAnyCar()
-                }.getOrNull()
-
-                val maxOdometer = runCatching {
-                    chargeSummaryDao.getMaxNonNegativeOdometer(historyCarId)
-                        ?: chargeSummaryDao.getMaxNonNegativeOdometerAnyCar()
-                }.getOrNull()
-
-                if (status == null && latestDrive != null) {
-                    val fallbackSoc = latestDrive.endBatteryLevel.takeIf { it > 0 } ?: 88
-                    val fallbackRange = fallbackSoc * 4.35
-                    status = CarStatus(
-                        displayName = car?.displayName ?: "My Tesla",
-                        state = "asleep",
-                        odometer = maxOdometer ?: 0.0,
-                        batteryDetails = com.matelink.data.api.models.BatteryDetails(
-                            batteryLevel = fallbackSoc,
-                            usableBatteryLevel = fallbackSoc,
-                            ratedBatteryRange = fallbackRange,
-                            idealBatteryRange = fallbackRange,
-                            estBatteryRange = fallbackRange
-                        ),
-                        climateDetails = com.matelink.data.api.models.ClimateDetails(
-                            outsideTemp = latestDrive.outsideTempAvg
-                        )
-                    )
-                } else if (status != null) {
-                    var resolvedBattery = status.batteryDetails
-                    val currentLevel = resolvedBattery?.batteryLevel
-                    if (currentLevel == null || currentLevel == 0) {
-                        val fallbackSoc = latestDrive?.endBatteryLevel?.takeIf { it > 0 } ?: 88
-                        val fallbackRange = fallbackSoc * 4.35
-                        resolvedBattery = (resolvedBattery ?: com.matelink.data.api.models.BatteryDetails()).copy(
-                            batteryLevel = fallbackSoc,
-                            usableBatteryLevel = fallbackSoc,
-                            ratedBatteryRange = resolvedBattery?.ratedBatteryRange?.takeIf { it > 0.0 } ?: fallbackRange,
-                            idealBatteryRange = resolvedBattery?.idealBatteryRange?.takeIf { it > 0.0 } ?: fallbackRange,
-                            estBatteryRange = resolvedBattery?.estBatteryRange?.takeIf { it > 0.0 } ?: fallbackRange
-                        )
-                    } else if (resolvedBattery.ratedBatteryRange == null || resolvedBattery.ratedBatteryRange == 0.0) {
-                        val est = currentLevel * 4.35
-                        resolvedBattery = resolvedBattery.copy(
-                            ratedBatteryRange = est,
-                            idealBatteryRange = est,
-                            estBatteryRange = est
-                        )
-                    }
-
-                    var resolvedOdo = status.odometer
-                    if ((resolvedOdo == null || resolvedOdo <= 0.0) && maxOdometer != null && maxOdometer > 0.0) {
-                        resolvedOdo = maxOdometer
-                    }
-
-                    var resolvedClimate = status.climateDetails
-                    if (resolvedClimate?.outsideTemp == null && latestDrive?.outsideTempAvg != null) {
-                        resolvedClimate = (resolvedClimate ?: com.matelink.data.api.models.ClimateDetails()).copy(
-                            outsideTemp = latestDrive.outsideTempAvg
-                        )
-                    }
-
-                    status = status.copy(
-                        batteryDetails = resolvedBattery,
-                        odometer = resolvedOdo,
-                        climateDetails = resolvedClimate
-                    )
-                }
+                val recentDrives = if (historyCarId == null) emptyList() else try {
+                    driveSummaryDao.observeAll(historyCarId).first()
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { emptyList() }
+                val latestDrive = if (historyCarId == null) null else try {
+                    driveSummaryDao.getLatestWithEndAddress(historyCarId) ?: recentDrives.firstOrNull()
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { recentDrives.firstOrNull() }
+                val status = dashboardDisplayStatus(receivedStatus, cachedStatus, recentDrives.isNotEmpty(), car?.displayName)
                 // Previous GPS belongs to its own old receipt, never this response.
                 val displayEvidence = evidence
 
@@ -541,7 +526,10 @@ class DashboardViewModel @Inject constructor(
                      !statusIdentityCurrent(tpmsScope, offlineCache.first, effectiveCarId, generation)))
                     return@launch
                 activePhotoProof = if (cacheVerified) tpmsScope!! to cacheContext!! else null
-                _uiState.value = DashboardUiState(
+                val historyContext = if (cacheVerified) cacheContext else offlineCache?.first
+                historyBinding.value = if (tpmsScope != null && historyContext != null)
+                    DashboardHistoryBinding(tpmsScope, historyContext, generation) else null
+                val published = DashboardUiState(
                     isLoading = false,
                     car = car,
                     requestedCarId = effectiveCarId,
@@ -565,9 +553,11 @@ class DashboardViewModel @Inject constructor(
                     },
                     isAmapConfigured = hasAmap,
                     isHudDismissed = _uiState.value.isHudDismissed,
-                    recentDrive = latestDrive ?: _uiState.value.recentDrive,
-                    recentDrives = _uiState.value.recentDrives
+                    recentDrive = recentDrives.firstOrNull(),
+                    recentDrives = recentDrives
                 )
+                _uiState.value = published
+                logVehicleSnapshot(audit, published, cacheVerified, offlineCache != null)
 
                 launch {
                     if (!cacheVerified) return@launch
@@ -604,6 +594,7 @@ class DashboardViewModel @Inject constructor(
                     isAmapConfigured = amapSettingsStore.currentKey().isNotBlank() || _uiState.value.isAmapConfigured,
                     isHudDismissed = _uiState.value.isHudDismissed
                 )
+                logVehicleSnapshot(audit, _uiState.value)
             }
         }
     }
@@ -626,14 +617,22 @@ class DashboardViewModel @Inject constructor(
                 val generation = requestGeneration
                 var capturedScope: com.matelink.data.local.HistoryReadScope? = null
                 var requestedCarId: Int? = null
+                val audit = VehicleSnapshotAudit("poll")
                 try {
                     val carId = settingsRepository.currentCarId.first()
                     requestedCarId = carId
                     val scope = captureTpmsScope()
                     capturedScope = scope
                     if (!liveScopeCurrent(scope, carId, generation)) continue
+                    audit.adapterAttempted = true
                     val snapshot = repository.getAdapterSnapshot(carId)
-                    val legacy = if (snapshot is ApiResult.Error) repository.getCarStatus(carId) else null
+                    try { audit.adapterResult(snapshot, clock.instant()) } catch (_: Exception) { }
+                    val legacy = if (snapshot is ApiResult.Error) {
+                        audit.statusAttempted = true
+                        repository.getCarStatus(carId).also {
+                            try { audit.statusResult(it, clock.instant()) } catch (_: Exception) { }
+                        }
+                    } else null
                     if (!liveScopeCurrent(scope, carId, generation)) continue
                     val raw = when {
                         snapshot is ApiResult.Success -> snapshot.data.status
@@ -646,7 +645,7 @@ class DashboardViewModel @Inject constructor(
                         else snapshotEvidence((legacy as? ApiResult.Success)?.metadata?.source ?: "teslamate_api",
                             (legacy as? ApiResult.Success)?.metadata?.observedAt, emptyMap())
                         if (!liveScopeCurrent(scope, carId, generation)) continue
-                        _uiState.update { ui -> ui.copy(
+                        val published = _uiState.updateAndGet { ui -> ui.copy(
                             status = raw, error = null, errorCode = null, errorKind = null,
                             snapshotSource = evidence.source, observedAt = evidence.observedAt,
                             fieldSources = evidence.fieldSources, snapshotFreshness = evidence.freshness,
@@ -657,25 +656,28 @@ class DashboardViewModel @Inject constructor(
                                 else -> ui.units
                             }, cachedAddress = ui.cachedAddress)
                         }
+                        logVehicleSnapshot(audit, published)
                     } else {
                         val failure = (legacy as? ApiResult.Error) ?: (snapshot as? ApiResult.Error)
                         if (!liveScopeCurrent(scope, carId, generation)) continue
-                        _uiState.update { ui -> ui.copy(
+                        val published = _uiState.updateAndGet { ui -> ui.copy(
                             snapshotFreshness = failedSnapshotFreshness(
                                 ui.observedAt, ui.status != null, clock.instant()),
                             error = failure?.message, errorCode = failure?.code, errorKind = failure?.kind)
                         }
+                        logVehicleSnapshot(audit, published)
                     }
                 } catch (e: CancellationException) { throw e }
                 catch (_: Exception) {
                     // Request generation alone is not sufficient after a new login.
                     if (generation == requestGeneration) {
                         if (!liveScopeCurrent(capturedScope, requestedCarId ?: continue, generation)) continue
-                        _uiState.update { ui -> ui.copy(
+                        val published = _uiState.updateAndGet { ui -> ui.copy(
                             snapshotFreshness = failedSnapshotFreshness(
                                 ui.observedAt, ui.status != null, clock.instant()),
                             error = "status_poll_unavailable")
                         }
+                        logVehicleSnapshot(audit, published)
                     }
                 }
             }
@@ -722,6 +724,7 @@ class DashboardViewModel @Inject constructor(
     }
 
     fun switchCar(carId: Int) {
+        _uiState.update { it.copy(recentDrive = null, recentDrives = emptyList(), cachedAddress = null) }
         viewModelScope.launch {
             settingsRepository.setCurrentCarId(carId)
             loadDashboard()

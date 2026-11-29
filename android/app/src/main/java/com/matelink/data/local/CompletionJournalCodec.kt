@@ -35,5 +35,10 @@ internal object CompletionJournalCodec {
         decode(raw, nowMillis), carId, remoteId, kind, scopeKey, receipts, nowMillis
     ))
     fun consume(raw: String, event: CompletedChargeEvent, system: Boolean, nowMillis: Long): String =
-        encode(consumeQualifiedCompletionEvent(decode(raw, nowMillis), event, system))
+        consumeBatch(raw, listOf(event), system, nowMillis)
+
+    fun consumeBatch(raw: String, events: List<CompletedChargeEvent>, system: Boolean, nowMillis: Long): String =
+        encode(events.fold(decode(raw, nowMillis)) { state, event ->
+            consumeQualifiedCompletionEvent(state, event, system)
+        })
 }

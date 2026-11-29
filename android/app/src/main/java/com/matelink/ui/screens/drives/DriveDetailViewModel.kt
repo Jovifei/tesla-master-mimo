@@ -29,6 +29,7 @@ import com.matelink.domain.LegRef
 import com.matelink.domain.TripRepository
 import com.matelink.domain.analytics.asCachedDetail
 import com.matelink.domain.analytics.resolveDriveEnergy
+import com.matelink.domain.analytics.safeEnergyResolutionDiagnostic
 import com.matelink.domain.analytics.toAnalysisDriveData
 import com.matelink.domain.model.Trip
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -238,6 +239,7 @@ class DriveDetailViewModel @Inject constructor(
                     if (pointWriteFailed) proposedEnergy else persisted!!.summary.toAnalysisDriveData()
                         .asCachedDetail().copy(positions = detail.positions).resolveDriveEnergy()
                 } else proposedEnergy
+                android.util.Log.i("HistorySync", "stage=drive_energy " + safeEnergyResolutionDiagnostic(proposedEnergy, resolvedEnergy))
                 val energy = resolvedEnergy.estimate
                 val stats = calculateDriveDetailStats(detail, presentDriveDetailEnergy(
                     energy.energyKwh, energy.efficiencyWhKm, energy.source.name.lowercase(),

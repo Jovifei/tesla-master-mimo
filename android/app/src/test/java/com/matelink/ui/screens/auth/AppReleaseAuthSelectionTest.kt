@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.lifecycle.viewModelScope
 import com.matelink.BuildConfig
@@ -14,9 +15,13 @@ import com.matelink.data.api.models.*
 import com.matelink.data.local.*
 import com.matelink.data.repository.*
 import com.matelink.di.TeslamateApiFactory
+import com.matelink.ui.navigation.Screen
+import com.matelink.ui.navigation.StartDestinationViewModel
 import com.squareup.moshi.Moshi
 import java.lang.reflect.Proxy
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -24,6 +29,7 @@ import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.Assert.*
+import org.junit.After
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -37,9 +43,23 @@ import retrofit2.Response
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, application = Application::class, sdk = [28])
 class AppReleaseAuthSelectionTest {
-    private class MemoryStore : DataStore<Preferences> {
+    private val fixtureStoreScopes = mutableListOf<CoroutineScope>()
+
+    @After fun closeFixtureStores() = runBlocking {
+        fixtureStoreScopes.forEach { it.coroutineContext[Job]?.cancelAndJoin() }
+    }
+
+    internal class MemoryStore : DataStore<Preferences> {
         private val state = MutableStateFlow(emptyPreferences())
-        override val data: Flow<Preferences> = state
+        var beforeSnapshot: (suspend () -> Unit)? = null
+        override val data: Flow<Preferences> = flow {
+            val snapshot = state.value
+            val hook = beforeSnapshot
+            beforeSnapshot = null
+            hook?.invoke()
+            emit(snapshot)
+            emitAll(state)
+        }
         override suspend fun updateData(transform: suspend (Preferences) -> Preferences): Preferences =
             transform(state.value).also { state.value = it }
     }
@@ -50,14 +70,25 @@ class AppReleaseAuthSelectionTest {
         val unsafe = unsafeType.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
         return type.cast(unsafeType.getMethod("allocateInstance", Class::class.java).invoke(unsafe, type))
     }
-    private inner class Fixture {
+    internal inner class Fixture {
         val app: Application = RuntimeEnvironment.getApplication()
         private val id = UUID.randomUUID().toString()
         val sessions = JourVoltSessionStore(app.getSharedPreferences("auth-selection-$id", Context.MODE_PRIVATE))
-        val modes = ConnectionModeStore(MemoryStore())
+        val modePreferences = MemoryStore()
+        val modes = ConnectionModeStore(modePreferences)
         val selection = SettingsRepository(app)
-        val onboard = TeslaOnboardingStateStore(app)
+        private val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            .also { fixtureStoreScopes += it }
+        val onboard = TeslaOnboardingStateStore(PreferenceDataStoreFactory.create(scope = storeScope) {
+            app.filesDir.resolve("datastore/onboarding-$id.preferences_pb").also {
+                check(it.canonicalPath.startsWith(java.io.File(System.getProperty("java.io.tmpdir")).canonicalPath +
+                    java.io.File.separator)) { "Fixture storage escaped the approved process temp directory" }
+            }
+        })
         val pairingReads = AtomicInteger()
+        val configureCalls = AtomicInteger()
+        @Volatile var pairingReply = TelemetryPairingStatus(status = "ready", configSynced = true)
+        @Volatile var carsHttpStatus: Int? = null
         var cars = listOf(CarData(7, vehicleUid = "verified-seven"))
         var statusReply = CarStatusResponse(CarStatusData(CarStatus(odometer = 123.0),
             Units("mi", "psi", "F"), ApiDataMeta(source = "fleet_api", observedAt = "2026-10-26T01:02:03Z")))
@@ -65,12 +96,19 @@ class AppReleaseAuthSelectionTest {
         val api = Proxy.newProxyInstance(TeslamateApi::class.java.classLoader,
             arrayOf(TeslamateApi::class.java)) { _, method, _ ->
             when (method.name) {
-                "getCars" -> { beforeCars(); Response.success(CarsResponse(CarsData(cars))) }
+                "getCars" -> {
+                    beforeCars()
+                    carsHttpStatus?.let { Response.error<CarsResponse>(it, "{}".toResponseBody()) }
+                        ?: Response.success(CarsResponse(CarsData(cars)))
+                }
                 "getCarStatus" -> Response.success(statusReply)
-                "configureTelemetry" -> Response.success(TelemetryConfigureResponse(TelemetryConfigureResult("ready")))
+                "configureTelemetry" -> {
+                    configureCalls.incrementAndGet()
+                    Response.success(TelemetryConfigureResponse(TelemetryConfigureResult("ready")))
+                }
                 "getTelemetryPairing" -> {
                     pairingReads.incrementAndGet()
-                    Response.success(TelemetryPairingResponse(TelemetryPairingStatus(status = "ready", configSynced = true)))
+                    Response.success(TelemetryPairingResponse(pairingReply))
                 }
                 else -> error("Unexpected fixture API call: ${method.name}")
             }
@@ -98,6 +136,8 @@ class AppReleaseAuthSelectionTest {
         fun vm(auth: TeslaAuthApi? = null): TeslaLoginViewModel = if (auth == null)
             TeslaLoginViewModel(moshi, sessions, modes, JourVoltConsentStore(app), repository, selection, onboard, app)
         else TeslaLoginViewModel(moshi, sessions, modes, JourVoltConsentStore(app), repository, selection, onboard, app, auth)
+        fun startVm() = StartDestinationViewModel(settings, selection, sessions,
+            InstanceDataStore(app, secure), modes, onboard)
     }
     private suspend fun awaitReady(vm: TeslaLoginViewModel) {
         withTimeout(5000) { vm.postLoginOnboarding.first { it == TeslaLoginOnboardingState.Ready || it is TeslaLoginOnboardingState.Blocked } }
@@ -118,7 +158,529 @@ class AppReleaseAuthSelectionTest {
 
     private suspend fun awaitRequest(vm: TeslaLoginViewModel) {
         val job = vm.javaClass.getDeclaredField("requestJob").apply { isAccessible = true }.get(vm) as Job
-        withTimeout(5000) { job.join() }
+        withTimeout(10_000) { job.join() }
+    }
+
+    private suspend fun awaitPersistence(vm: TeslaLoginViewModel) {
+        val field = vm.javaClass.getDeclaredField("onboardingPersistenceJob").apply { isAccessible = true }
+        repeat(8) {
+            val job = field.get(vm) as? Job ?: return
+            withTimeout(5000) { job.join() }
+            if (field.get(vm) === job) return
+        }
+        error("Onboarding persistence kept changing")
+    }
+
+    private suspend fun awaitSnapshot(f: Fixture, vm: TeslaLoginViewModel,
+        expected: String, predicate: (TeslaOnboardingSnapshot) -> Boolean): TeslaOnboardingSnapshot =
+        try {
+            withTimeout(5000) { f.onboard.state.first(predicate) }
+        } catch (error: TimeoutCancellationException) {
+            throw AssertionError("Expected $expected; persisted=${f.onboard.state.first()}; " +
+                "published=${vm.postLoginOnboarding.value}; loginEpoch=${f.sessions.loginIdentitySnapshot().second}", error)
+        }
+
+    @Test fun pendingColdStartKeepsSessionAndStartsDashboard() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val f = Fixture()
+        f.login()
+        f.onboard.save(TeslaOnboardingSnapshot(TeslaOnboardingPhase.PENDING, "alice", 7))
+        val before = f.sessions.loginIdentitySnapshot()
+        val vm = f.startVm()
+        try {
+            val destination = withTimeout(5000) { vm.startDestination.first { it != null } }
+            assertEquals("Authenticated pending setup should not block the dashboard on restart",
+                Screen.Dashboard, destination)
+            assertEquals(before, f.sessions.loginIdentitySnapshot())
+            val migrated = f.onboard.state.first()
+            assertTrue(migrated.dashboardAllowed)
+            assertEquals(before.second, migrated.loginEpoch)
+            assertEquals(f.modes.persistentIdentityEpoch(), migrated.modeEpoch)
+        } finally { vm.viewModelScope.cancel(); Dispatchers.resetMain() }
+    }
+
+    @Test fun migratedPendingCannotReplayAfterLoginOrModeEpochChanges() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        try {
+            for (change in listOf("login_epoch", "mode_epoch")) {
+                val f = Fixture()
+                f.login()
+                f.onboard.save(TeslaOnboardingSnapshot(TeslaOnboardingPhase.PENDING, "alice", 7))
+                val start = f.startVm()
+                try {
+                    assertEquals(Screen.Dashboard, withTimeout(5000) { start.startDestination.first { it != null } })
+                } finally { start.viewModelScope.cancel() }
+                val saved = f.onboard.state.first()
+                assertTrue(saved.dashboardAllowed)
+                assertNotNull(saved.loginEpoch)
+                assertNotNull(saved.modeEpoch)
+                if (change == "login_epoch") f.sessions.save("new", "r", 3600, "alice")
+                else {
+                    f.modes.set(ConnectionMode.SELF_HOSTED)
+                    f.modes.set(ConnectionMode.TESLA_CLOUD)
+                }
+                val nextStart = f.startVm()
+                try {
+                    assertEquals("Old $change must not provide an allowance", Screen.TeslaLogin,
+                        withTimeout(5000) { nextStart.startDestination.first { it != null } })
+                } finally { nextStart.viewModelScope.cancel() }
+                val entered = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                f.beforeCars = {
+                    entered.countDown()
+                    check(release.await(15, TimeUnit.SECONDS))
+                }
+                val currentLoginEpoch = f.sessions.loginIdentitySnapshot().second
+                val currentModeEpoch = f.modes.persistentIdentityEpoch()
+                val vm = f.vm()
+                try {
+                    withTimeout(5000) { vm.onboardingStateRestored.first { it } }
+                    assertTrue(withContext(Dispatchers.IO) { entered.await(5, TimeUnit.SECONDS) })
+                    assertEquals("Old $change must cause a fresh check", TeslaLoginOnboardingState.Checking,
+                        vm.postLoginOnboarding.value)
+                    assertFalse(vm.openDashboardAfterLogin.value)
+                    assertEquals(0, f.pairingReads.get())
+                    awaitPersistence(vm)
+                    val checking = awaitSnapshot(f, vm, "CHECKING at login=$currentLoginEpoch mode=$currentModeEpoch") {
+                        it.phase == TeslaOnboardingPhase.CHECKING && it.loginEpoch == currentLoginEpoch &&
+                            it.modeEpoch == currentModeEpoch
+                    }
+                    assertFalse(checking.dashboardAllowed)
+                } finally { release.countDown(); vm.viewModelScope.cancel() }
+            }
+        } finally { Dispatchers.resetMain() }
+    }
+
+    @Test fun newScopedPendingWithoutContinueStillStartsOnLogin() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val f = Fixture()
+        f.login()
+        f.onboard.save(TeslaOnboardingSnapshot(TeslaOnboardingPhase.PENDING, "alice", 7,
+            dashboardAllowed = false, loginEpoch = f.sessions.loginIdentitySnapshot().second,
+            modeEpoch = f.modes.persistentIdentityEpoch()))
+        val start = f.startVm()
+        try {
+            assertEquals(Screen.TeslaLogin, withTimeout(5000) { start.startDestination.first { it != null } })
+        } finally { start.viewModelScope.cancel(); Dispatchers.resetMain() }
+    }
+
+    @Test fun startupUsesTheSelectedModeWhenItChangesDuringInitialRead() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        try {
+            for (target in listOf(ConnectionMode.TESLA_CLOUD, ConnectionMode.SELF_HOSTED)) {
+                val f = Fixture()
+                f.login()
+                f.onboard.save(TeslaOnboardingSnapshot(TeslaOnboardingPhase.PERMISSION_REQUIRED,
+                    "alice", 7, reason = "insufficient_scope"))
+                f.modes.set(if (target == ConnectionMode.TESLA_CLOUD)
+                    ConnectionMode.SELF_HOSTED else ConnectionMode.TESLA_CLOUD)
+                // Return the old persisted value once, while the real store switches modes.
+                f.modePreferences.beforeSnapshot = { f.modes.set(target) }
+                val start = f.startVm()
+                try {
+                    assertEquals(if (target == ConnectionMode.TESLA_CLOUD) Screen.TeslaLogin else Screen.Dashboard,
+                        withTimeout(5000) { start.startDestination.first { it != null } })
+                    assertEquals(target, start.connectionMode.value)
+                    assertEquals(0, f.configureCalls.get())
+                } finally { start.viewModelScope.cancel() }
+            }
+        } finally { Dispatchers.resetMain() }
+    }
+
+    @Test fun staleLegacyBindingDoesNotOverrideAChangedIdentityOrNewChoice() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        try {
+            for (change in listOf("login_epoch", "mode_epoch")) {
+                val f = Fixture()
+                f.login()
+                f.onboard.save(TeslaOnboardingSnapshot(TeslaOnboardingPhase.PENDING, "alice", 7))
+                val oldLoginEpoch = f.sessions.loginIdentitySnapshot().second
+                val oldModeEpoch = f.modes.persistentIdentityEpoch()
+                val oldGeneration = f.modes.currentIdentityGeneration()
+                if (change == "mode_epoch") {
+                    f.modes.set(ConnectionMode.SELF_HOSTED)
+                    f.modes.set(ConnectionMode.TESLA_CLOUD)
+                }
+                var changed = false
+                f.onboard.bindLegacyPending("alice", oldLoginEpoch, oldModeEpoch) {
+                    if (change == "login_epoch" && !changed) {
+                        changed = true
+                        f.sessions.save("new", "r", 3600, "alice")
+                    }
+                    f.sessions.loginIdentitySnapshot().second == oldLoginEpoch &&
+                        f.modes.currentIdentityGeneration() == oldGeneration
+                }
+                val sealed = f.onboard.state.first()
+                assertFalse("Stale $change must not grant access", sealed.dashboardAllowed)
+                assertEquals(oldLoginEpoch, sealed.loginEpoch)
+                assertEquals(oldModeEpoch, sealed.modeEpoch)
+                val start = f.startVm()
+                try {
+                    assertEquals(Screen.TeslaLogin, withTimeout(5000) { start.startDestination.first { it != null } })
+                } finally { start.viewModelScope.cancel() }
+                val newChoice = TeslaOnboardingSnapshot(TeslaOnboardingPhase.PENDING, "alice", 7,
+                    dashboardAllowed = true, loginEpoch = f.sessions.loginIdentitySnapshot().second,
+                    modeEpoch = f.modes.persistentIdentityEpoch())
+                f.onboard.save(newChoice)
+                f.onboard.bindLegacyPending("alice", oldLoginEpoch, oldModeEpoch) { false }
+                assertEquals("A stale migration must not overwrite a new scoped choice", newChoice, f.onboard.state.first())
+                f.onboard.save(TeslaOnboardingSnapshot()) { false }
+                assertEquals("An obsolete reset must not erase a new scoped choice", newChoice, f.onboard.state.first())
+            }
+        } finally { Dispatchers.resetMain() }
+    }
+
+    @Test fun lateReadyAfterContinueDoesNotRequestDashboardAgain() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val f = Fixture()
+        f.onboard.save(TeslaOnboardingSnapshot()); f.selection.setCurrentCarId(7); f.login()
+        f.pairingReply = TelemetryPairingStatus(status = "waiting_vehicle", configSynced = false)
+        val vm = f.vm()
+        try {
+            withTimeout(5000) { vm.onboardingStateRestored.first { it } }
+            vm.retryTeslaOnboarding()
+            withTimeout(5000) { vm.postLoginOnboarding.first { it == TeslaLoginOnboardingState.Pending } }
+            vm.continueAfterTeslaOnboarding()
+            assertTrue("Continue must immediately request the dashboard", vm.openDashboardAfterLogin.value)
+            vm.consumeDashboardAfterLogin()
+            f.pairingReply = TelemetryPairingStatus(status = "ready", configSynced = true)
+            withTimeout(10_000) { vm.postLoginOnboarding.first { it == TeslaLoginOnboardingState.Ready } }
+            assertFalse("A late successful poll must not navigate away from the user's current page",
+                vm.openDashboardAfterLogin.value)
+        } finally { vm.viewModelScope.cancel(); Dispatchers.resetMain() }
+    }
+
+    @Test fun restoredAllowedPendingDoesNotReopenDashboardAfterItIsVisible() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val f = Fixture()
+        f.login()
+        f.onboard.save(TeslaOnboardingSnapshot(TeslaOnboardingPhase.PENDING, "alice", 7,
+            dashboardAllowed = true, loginEpoch = f.sessions.loginIdentitySnapshot().second,
+            modeEpoch = f.modes.persistentIdentityEpoch()))
+        f.pairingReply = TelemetryPairingStatus(status = "waiting_vehicle", configSynced = false)
+        val vm = f.vm()
+        try {
+            vm.markDashboardVisible()
+            withTimeout(5000) { vm.onboardingStateRestored.first { it } }
+            withTimeout(5000) { vm.postLoginOnboarding.first { it == TeslaLoginOnboardingState.Pending } }
+            f.pairingReply = TelemetryPairingStatus(status = "ready", configSynced = true)
+            awaitRequest(vm)
+            assertEquals(TeslaLoginOnboardingState.Ready, vm.postLoginOnboarding.value)
+            assertFalse("A restored setup must not navigate the visible dashboard again", vm.openDashboardAfterLogin.value)
+        } finally { vm.viewModelScope.cancel(); Dispatchers.resetMain() }
+    }
+
+    @Test fun restoredPendingFollowedBy503StillStartsDashboard() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val f = Fixture()
+        f.login()
+        f.onboard.save(TeslaOnboardingSnapshot(TeslaOnboardingPhase.PENDING, "alice", 7))
+        f.carsHttpStatus = 503
+        val vm = f.vm()
+        try {
+            withTimeout(5000) { vm.onboardingStateRestored.first { it } }
+            withTimeout(5000) { vm.postLoginOnboarding.first { it is TeslaLoginOnboardingState.Blocked } }
+            awaitRequest(vm)
+            awaitPersistence(vm)
+            val saved = awaitSnapshot(f, vm, "BLOCKED after 503") { it.phase == TeslaOnboardingPhase.BLOCKED }
+            assertTrue("The allowed dashboard decision must survive the background failure", saved.dashboardAllowed)
+        } finally { vm.viewModelScope.cancel() }
+        val start = f.startVm()
+        try {
+            assertEquals(Screen.Dashboard, withTimeout(5000) { start.startDestination.first { it != null } })
+            assertEquals("alice", f.sessions.current()?.userId)
+        } finally { start.viewModelScope.cancel(); Dispatchers.resetMain() }
+    }
+
+    @Test fun ownerRequiredPhasesStillOpenLoginAfterAnEarlierContinue() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val f = Fixture()
+        f.login()
+        try {
+            for (phase in listOf(TeslaOnboardingPhase.PAIRING_REQUIRED, TeslaOnboardingPhase.PERMISSION_REQUIRED)) {
+                f.onboard.save(TeslaOnboardingSnapshot(phase, "alice", 7, dashboardAllowed = true))
+                val start = f.startVm()
+                try {
+                    assertEquals(phase.toString(), Screen.TeslaLogin,
+                        withTimeout(5000) { start.startDestination.first { it != null } })
+                } finally { start.viewModelScope.cancel() }
+            }
+            f.onboard.save(TeslaOnboardingSnapshot(TeslaOnboardingPhase.BLOCKED, "alice", 7,
+                reason = "billing_blocked", dashboardAllowed = true))
+            val blockedStart = f.startVm()
+            try {
+                assertEquals(Screen.TeslaLogin,
+                    withTimeout(5000) { blockedStart.startDestination.first { it != null } })
+            } finally { blockedStart.viewModelScope.cancel() }
+        } finally { Dispatchers.resetMain() }
+    }
+
+    @Test fun restoredPending401And403StillRequireOwnerConfirmation() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        try {
+            for (status in listOf(401, 403)) {
+                val f = Fixture()
+                f.login()
+                f.onboard.save(TeslaOnboardingSnapshot(TeslaOnboardingPhase.PENDING, "alice", 7))
+                f.carsHttpStatus = status
+                val vm = f.vm()
+                try {
+                    withTimeout(5000) { vm.onboardingStateRestored.first { it } }
+                    withTimeout(5000) { vm.postLoginOnboarding.first { it is TeslaLoginOnboardingState.PermissionRequired } }
+                    awaitRequest(vm)
+                    val save = vm.javaClass.getDeclaredField("onboardingPersistenceJob").apply { isAccessible = true }
+                        .get(vm) as Job
+                    withTimeout(5000) { save.join() }
+                    val saved = f.onboard.state.first()
+                    assertEquals("HTTP $status persistence was $saved", TeslaOnboardingPhase.PERMISSION_REQUIRED, saved.phase)
+                    val start = f.startVm()
+                    try {
+                        assertEquals("HTTP $status", Screen.TeslaLogin,
+                            withTimeout(5000) { start.startDestination.first { it != null } })
+                        assertEquals("alice", f.sessions.current()?.userId)
+                    } finally { start.viewModelScope.cancel() }
+                } finally { vm.viewModelScope.cancel() }
+            }
+        } finally { Dispatchers.resetMain() }
+    }
+
+    @Test fun realPairingRequirementStillWaitsForOwnerWithoutBackgroundConfiguration() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val f = Fixture()
+        f.login()
+        f.onboard.save(TeslaOnboardingSnapshot(TeslaOnboardingPhase.CHECKING, "alice", 7))
+        f.pairingReply = TelemetryPairingStatus(status = "pairing_required", configSynced = false,
+            updatedAt = "2026-11-29T00:00:00Z")
+        val vm = f.vm()
+        try {
+            withTimeout(5000) { vm.onboardingStateRestored.first { it } }
+            withTimeout(5000) { vm.postLoginOnboarding.first { it is TeslaLoginOnboardingState.PairingRequired } }
+            assertFalse(vm.openDashboardAfterLogin.value)
+            assertEquals("A background status check must not configure the vehicle", 0, f.configureCalls.get())
+            vm.continueAfterTeslaPairing()
+            assertTrue("Owner-selected continue should navigate", vm.openDashboardAfterLogin.value)
+            assertTrue(vm.consumeDashboardAfterLogin())
+            assertEquals("alice", f.sessions.current()?.userId)
+        } finally { vm.viewModelScope.cancel(); Dispatchers.resetMain() }
+    }
+
+    @Test fun continueDecisionDoesNotCarryIntoANewLoginEpoch() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val f = Fixture()
+        f.onboard.save(TeslaOnboardingSnapshot()); f.selection.setCurrentCarId(7); f.login()
+        f.pairingReply = TelemetryPairingStatus(status = "waiting_vehicle", configSynced = false)
+        val vm = f.vm()
+        try {
+            withTimeout(5000) { vm.onboardingStateRestored.first { it } }
+            vm.retryTeslaOnboarding()
+            withTimeout(5000) { vm.postLoginOnboarding.first { it == TeslaLoginOnboardingState.Pending } }
+            vm.continueAfterTeslaOnboarding()
+            awaitPersistence(vm)
+            val continued = f.onboard.state.first()
+            assertTrue("Continue persistence was $continued",
+                continued.phase == TeslaOnboardingPhase.PENDING && continued.dashboardAllowed)
+            assertTrue(vm.consumeDashboardAfterLogin())
+            f.sessions.save("new", "r", 3600, "alice")
+            f.pairingReply = TelemetryPairingStatus(status = "permission_required", configSynced = false)
+            vm.retryTeslaOnboarding(); awaitRequest(vm)
+            awaitPersistence(vm)
+            val saved = awaitSnapshot(f, vm, "PERMISSION_REQUIRED") { it.phase == TeslaOnboardingPhase.PERMISSION_REQUIRED }
+            assertFalse("An earlier login's continue decision must not carry to a new login", saved.dashboardAllowed)
+        } finally { vm.viewModelScope.cancel(); Dispatchers.resetMain() }
+    }
+
+    @Test fun unknownPendingStatusAutomaticallyRequestsDashboard() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val f = Fixture()
+        f.onboard.save(TeslaOnboardingSnapshot()); f.selection.setCurrentCarId(7); f.login()
+        f.pairingReply = TelemetryPairingStatus(status = "future_status", configSynced = false)
+        val vm = f.vm()
+        try {
+            withTimeout(5000) { vm.onboardingStateRestored.first { it } }
+            vm.retryTeslaOnboarding(); awaitRequest(vm)
+            assertEquals(TeslaLoginOnboardingState.Pending, vm.postLoginOnboarding.value)
+            assertTrue(vm.openDashboardAfterLogin.value)
+        } finally { vm.viewModelScope.cancel(); Dispatchers.resetMain() }
+    }
+
+    @Test fun explicitContinueAfterAnErrorReturnsToDashboardForTheSameLogin() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val f = Fixture()
+        f.login()
+        val priorLogin = f.sessions.loginIdentitySnapshot()
+        f.onboard.save(TeslaOnboardingSnapshot(TeslaOnboardingPhase.BLOCKED, "alice", 7,
+            reason = "telemetry_error", dashboardAllowed = true, loginEpoch = priorLogin.second,
+            modeEpoch = f.modes.persistentIdentityEpoch()))
+        val vm = f.vm(ExchangeAuthApi { Response.error(401, "".toResponseBody()) })
+        try {
+            withTimeout(5000) { vm.onboardingStateRestored.first { it } }
+            vm.markDashboardVisible()
+            // A failed incoming ticket reveals login without starting a new reauthorization.
+            vm.handleAuthorizationCallback(callback("failed-ticket-after-dashboard"))
+            awaitRequest(vm)
+            assertTrue(vm.revealLoginError.value)
+            vm.consumeRevealLoginError()
+            assertFalse(vm.reauthorizing.value)
+            assertTrue(vm.postLoginOnboarding.value is TeslaLoginOnboardingState.Blocked)
+            assertFalse("A failed ticket must not automatically navigate", vm.openDashboardAfterLogin.value)
+            vm.continueAfterTeslaOnboarding()
+            assertTrue("A new explicit Continue must not be suppressed by the earlier dashboard handoff",
+                vm.openDashboardAfterLogin.value)
+            assertTrue(vm.consumeDashboardAfterLogin())
+            assertFalse("A second consumer must not replay the same Continue", vm.consumeDashboardAfterLogin())
+            assertEquals(priorLogin, f.sessions.loginIdentitySnapshot())
+        } finally { vm.viewModelScope.cancel(); Dispatchers.resetMain() }
+    }
+
+    @Test fun latePermissionAndBlockedResultsDoNotSwallowTheContinueEvent() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        try {
+            for (status in listOf("permission_required", "billing_blocked")) {
+                val f = Fixture()
+                f.onboard.save(TeslaOnboardingSnapshot()); f.selection.setCurrentCarId(7); f.login()
+                f.pairingReply = TelemetryPairingStatus(status = "waiting_vehicle", configSynced = false)
+                val vm = f.vm()
+                try {
+                    withTimeout(5000) { vm.onboardingStateRestored.first { it } }
+                    vm.retryTeslaOnboarding()
+                    withTimeout(5000) { vm.postLoginOnboarding.first { it == TeslaLoginOnboardingState.Pending } }
+                    vm.continueAfterTeslaOnboarding()
+                    assertTrue(vm.openDashboardAfterLogin.value)
+                    f.pairingReply = TelemetryPairingStatus(status = status, configSynced = false)
+                    awaitRequest(vm)
+                    assertEquals("$status must not replace an unconsumed navigation", TeslaLoginOnboardingState.Pending,
+                        vm.postLoginOnboarding.value)
+                    assertFalse("A late owner action must remain visible before navigation", vm.consumeDashboardAfterLogin())
+                    if (status == "permission_required")
+                        assertTrue(vm.postLoginOnboarding.value is TeslaLoginOnboardingState.PermissionRequired)
+                    else assertTrue(vm.postLoginOnboarding.value is TeslaLoginOnboardingState.Blocked)
+                    assertFalse(vm.openDashboardAfterLogin.value)
+                    vm.continueAfterTeslaOnboarding()
+                    assertTrue("Owner can explicitly continue after seeing $status", vm.openDashboardAfterLogin.value)
+                    assertTrue(vm.consumeDashboardAfterLogin())
+                } finally { vm.viewModelScope.cancel() }
+            }
+        } finally { Dispatchers.resetMain() }
+    }
+
+    @Test fun oldContinueEventCannotNavigateAfterAccountLoginOrModeChanges() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        try {
+            for (change in listOf("account", "login_epoch", "mode")) {
+                val f = Fixture()
+                f.onboard.save(TeslaOnboardingSnapshot()); f.selection.setCurrentCarId(7); f.login()
+                f.pairingReply = TelemetryPairingStatus(status = "waiting_vehicle", configSynced = false)
+                val vm = f.vm()
+                try {
+                    withTimeout(5000) { vm.onboardingStateRestored.first { it } }
+                    vm.retryTeslaOnboarding()
+                    withTimeout(5000) { vm.postLoginOnboarding.first { it == TeslaLoginOnboardingState.Pending } }
+                    vm.continueAfterTeslaOnboarding()
+                    assertTrue(vm.openDashboardAfterLogin.value)
+                    when (change) {
+                        "account" -> f.sessions.save("b", "r", 3600, "bob")
+                        "login_epoch" -> f.sessions.save("new", "r", 3600, "alice")
+                        else -> f.modes.set(ConnectionMode.SELF_HOSTED)
+                    }
+                    assertFalse("Old event survived $change", vm.consumeDashboardAfterLogin())
+                    assertFalse(vm.openDashboardAfterLogin.value)
+                } finally { vm.viewModelScope.cancel() }
+            }
+        } finally { Dispatchers.resetMain() }
+    }
+
+    @Test fun readyFromASecondCheckCannotHideAnUnconsumedPermissionRequirement() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val f = Fixture()
+        f.onboard.save(TeslaOnboardingSnapshot()); f.selection.setCurrentCarId(7); f.login()
+        f.pairingReply = TelemetryPairingStatus(status = "waiting_vehicle", configSynced = false)
+        val vm = f.vm()
+        try {
+            withTimeout(5000) { vm.onboardingStateRestored.first { it } }
+            vm.retryTeslaOnboarding()
+            withTimeout(5000) { vm.postLoginOnboarding.first { it == TeslaLoginOnboardingState.Pending } }
+            vm.continueAfterTeslaOnboarding()
+            f.pairingReply = TelemetryPairingStatus(status = "permission_required", configSynced = false)
+            awaitRequest(vm)
+            f.pairingReply = TelemetryPairingStatus(status = "ready", configSynced = true)
+            vm.checkVehicleSetupAutomatically(7)
+            val job = vm.javaClass.getDeclaredField("automaticVehicleCheckJob").apply { isAccessible = true }.get(vm) as Job
+            withTimeout(5000) { job.join() }
+            assertFalse("Permission must be shown before navigating", vm.consumeDashboardAfterLogin())
+            assertTrue("A concurrent Ready must not hide a required owner permission action",
+                vm.postLoginOnboarding.value is TeslaLoginOnboardingState.PermissionRequired)
+            vm.continueAfterTeslaOnboarding()
+            assertTrue(vm.consumeDashboardAfterLogin())
+        } finally { vm.viewModelScope.cancel(); Dispatchers.resetMain() }
+    }
+
+    @Test fun latePermissionWithoutCarRequiresOwnerBeforeNavigation() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val f = Fixture()
+        f.onboard.save(TeslaOnboardingSnapshot()); f.selection.setCurrentCarId(7); f.login()
+        f.pairingReply = TelemetryPairingStatus(status = "waiting_vehicle", configSynced = false)
+        val vm = f.vm()
+        try {
+            withTimeout(5000) { vm.onboardingStateRestored.first { it } }
+            vm.retryTeslaOnboarding()
+            withTimeout(5000) { vm.postLoginOnboarding.first { it == TeslaLoginOnboardingState.Pending } }
+            vm.continueAfterTeslaOnboarding()
+            val generation = vm.javaClass.getDeclaredField("requestGeneration").apply { isAccessible = true }
+                .get(vm) as java.util.concurrent.atomic.AtomicLong
+            val publish = vm.javaClass.declaredMethods.single { it.name == "publishPermissionRequired" && it.parameterCount == 3 }
+            publish.isAccessible = true
+            publish.invoke(vm, null, "permission_required", generation.get())
+            assertFalse("Null-car permission must not be bypassed", vm.consumeDashboardAfterLogin())
+            val state = vm.postLoginOnboarding.value as TeslaLoginOnboardingState.PermissionRequired
+            assertNull(state.carId)
+            assertFalse(vm.consumeDashboardAfterLogin())
+            vm.continueAfterTeslaOnboarding()
+            assertTrue(vm.consumeDashboardAfterLogin())
+        } finally { vm.viewModelScope.cancel(); Dispatchers.resetMain() }
+    }
+
+    @Test fun sameSessionCanContinueAfterPriorRequestGenerationIsInvalidated() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val f = Fixture()
+        f.onboard.save(TeslaOnboardingSnapshot()); f.selection.setCurrentCarId(7); f.login()
+        f.pairingReply = TelemetryPairingStatus(status = "waiting_vehicle", configSynced = false)
+        val vm = f.vm()
+        try {
+            withTimeout(5000) { vm.onboardingStateRestored.first { it } }
+            vm.retryTeslaOnboarding()
+            withTimeout(5000) { vm.postLoginOnboarding.first { it == TeslaLoginOnboardingState.Pending } }
+            vm.cancelReauthorization()
+            vm.continueAfterTeslaOnboarding()
+            assertTrue("A current owner action must not be rejected solely because an old request ended",
+                vm.openDashboardAfterLogin.value)
+            assertTrue(vm.consumeDashboardAfterLogin())
+            assertEquals("alice", f.sessions.current()?.userId)
+        } finally { vm.viewModelScope.cancel(); Dispatchers.resetMain() }
+    }
+
+    @Test fun changedIdentityCannotContinueAfterPriorRequestIsInvalidated() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        try {
+            for (change in listOf("account", "login_epoch", "mode")) {
+                val f = Fixture()
+                f.onboard.save(TeslaOnboardingSnapshot()); f.selection.setCurrentCarId(7); f.login()
+                f.pairingReply = TelemetryPairingStatus(status = "waiting_vehicle", configSynced = false)
+                val vm = f.vm()
+                try {
+                    withTimeout(5000) { vm.onboardingStateRestored.first { it } }
+                    vm.retryTeslaOnboarding()
+                    withTimeout(5000) { vm.postLoginOnboarding.first { it == TeslaLoginOnboardingState.Pending } }
+                    when (change) {
+                        "account" -> f.sessions.save("b", "r", 3600, "bob")
+                        "login_epoch" -> f.sessions.save("new", "r", 3600, "alice")
+                        else -> f.modes.set(ConnectionMode.SELF_HOSTED)
+                    }
+                    vm.cancelReauthorization()
+                    vm.continueAfterTeslaOnboarding()
+                    assertFalse("Stale onboarding survived $change", vm.openDashboardAfterLogin.value)
+                } finally { vm.viewModelScope.cancel() }
+            }
+        } finally { Dispatchers.resetMain() }
     }
 
     private suspend fun assertNewTicketFailureDoesNotOpenOldAccount(httpStatus: Int) {

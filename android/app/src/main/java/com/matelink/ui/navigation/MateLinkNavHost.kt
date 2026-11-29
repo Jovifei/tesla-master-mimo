@@ -85,8 +85,14 @@ private fun navigateToTopLevel(
         TopLevelDestination.Charges -> Screen.Charges(currentCarId, null)
         TopLevelDestination.More -> Screen.More(currentCarId, null)
     }
+    // Login can remove the graph's original start destination.
+    val rootId = try {
+        navController.getBackStackEntry(Screen.Dashboard).destination.id
+    } catch (_: IllegalArgumentException) {
+        navController.graph.findStartDestination().id
+    }
     navController.navigate(screen) {
-        popUpTo(navController.graph.findStartDestination().id) {
+        popUpTo(rootId) {
             saveState = true
         }
         launchSingleTop = true

@@ -27,6 +27,11 @@ import com.matelink.domain.history.isAnalysisEligible
 import com.matelink.domain.telemetry.usableVehicleCoordinates
 import com.matelink.data.api.models.driveEnergySource
 import com.matelink.data.repository.ApiResult
+import com.matelink.data.repository.ApiErrorKind
+import com.matelink.data.repository.SafeApiFailure
+import com.matelink.data.repository.historyFailureCategory
+import com.matelink.data.repository.historyFailureDiagnostic
+import com.matelink.data.repository.safeApiException
 import com.matelink.data.repository.HistoryDetailRepository
 import com.matelink.data.repository.HistoryDetailPointSaveRejected
 import com.matelink.data.repository.persistVerifiedChargeDetail
@@ -39,6 +44,16 @@ import com.matelink.util.parseIsoInstant
 import com.matelink.notification.TripNotificationManager
 import javax.inject.Inject
 import javax.inject.Singleton
+
+internal fun safeSyncFailureStage(stage: String): String =
+    stage.takeIf { it in setOf("cars", "history_context", "drives", "charges", "drive_detail", "charge_detail") }
+        ?: "unknown"
+
+internal fun safeSyncFailureSummary(stage: String, error: ApiResult.Error): String {
+    val tls = if (error.safeFailure == SafeApiFailure.TLS)
+        error.safeTlsCause?.let { " tls_cause=${it.label}" }.orEmpty() else ""
+    return "stage=${safeSyncFailureStage(stage)} http=${error.code ?: "none"} category=${historyFailureCategory(error)}$tls"
+}
 
 internal class DriveSummarySyncAccumulator(private val guard: CompletionPageGuard = CompletionPageGuard()) {
     private val collectedSummaries = mutableListOf<DriveSummary>()
@@ -117,12 +132,18 @@ class SyncRepository @Inject constructor(
     private suspend fun withSyncRun(run: SyncRun?, action: suspend (SyncRun) -> CarSyncResult): CarSyncResult {
         val execution = run ?: syncManager.newRun()
         return try {
-            action(execution).also { if (it is CarSyncResult.Failed) syncManager.failRun(execution, "history_sync_failed") }
+            action(execution).also {
+                if (it is CarSyncResult.Failed) syncManager.failRun(execution, safeSyncFailureSummary(it.stage, it.error))
+            }
         } catch (e: CancellationException) {
             syncManager.cancelRun(execution)
             throw e
         } catch (e: Exception) {
-            syncManager.failRun(execution, "history_sync_failed")
+            val safe = try { safeApiException(e) } catch (cancelled: CancellationException) {
+                syncManager.cancelRun(execution)
+                throw cancelled
+            }
+            syncManager.failRun(execution, safeSyncFailureSummary("unknown", safe))
             throw e
         }
     }
@@ -146,9 +167,13 @@ class SyncRepository @Inject constructor(
 // identity remain server-backed; personal history stays in Room.
         // uploadLocalHistory(...) is intentionally not called here.
         syncManager.updateSummaryProgress(historyCarId, run = run)
-        val drivesSynced = syncDriveSummaries(context.remoteApiCarId, historyCarId, scope)
-        val chargesSynced = syncChargeSummaries(context.remoteApiCarId, historyCarId, scope)
-        if (!drivesSynced || !chargesSynced) return CarSyncResult.Failed(ApiResult.Error("history_summary_sync_incomplete"))
+        val driveFailure = syncDriveSummaries(context.remoteApiCarId, historyCarId, scope)
+        val chargeFailure = syncChargeSummaries(context.remoteApiCarId, historyCarId, scope)
+        val failures = listOfNotNull(
+            driveFailure?.let { CarSyncResult.Failed(it, "drives") },
+            chargeFailure?.let { CarSyncResult.Failed(it, "charges") }
+        )
+        if (failures.isNotEmpty()) return failures.firstOrNull { isTerminalDriveDetailFailure(it.error) } ?: failures.first()
         syncManager.markSummariesComplete(historyCarId, run)
         if (summariesOnly) return CarSyncResult.Deferred(pendingDetails(historyCarId))
         return syncDetailsOnly(carId, detailBudget, run)
@@ -185,9 +210,9 @@ class SyncRepository @Inject constructor(
         val historyCarId = context.localHistoryCarId
         syncManager.claimCar(run, historyCarId)
         val drive = syncDriveDetails(context.remoteApiCarId, historyCarId, scope, context, budget, 1, run)
-        drive.failure?.let { return CarSyncResult.Failed(it) }
+        drive.failure?.let { return CarSyncResult.Failed(it, "drive_detail") }
         val chargeFailure = syncChargeDetails(context.remoteApiCarId, historyCarId, scope, context, budget, 1, run)
-        chargeFailure?.let { return CarSyncResult.Failed(it) }
+        chargeFailure?.let { return CarSyncResult.Failed(it, "charge_detail") }
         requireIdentity(scope, historyCarId, context.remoteApiCarId)
         val pending = pendingDetails(historyCarId)
         if (pending > 0) return CarSyncResult.Deferred(pending)
@@ -195,26 +220,36 @@ class SyncRepository @Inject constructor(
         syncManager.markSyncComplete(historyCarId, run)
         return CarSyncResult.Complete
     }
-    private suspend fun syncDriveSummaries(remoteApiCarId: Int, historyCarId: Int, scope: HistoryReadScope): Boolean = try {
-        DriveSummarySyncRunner(
-            fetchPage = { page ->
-                requireIdentity(scope, historyCarId, remoteApiCarId)
-                val result = teslamateRepository.getDrives(remoteApiCarId, page = page, show = 50)
-                requireIdentity(scope, historyCarId, remoteApiCarId)
-                when (result) {
-                    is ApiResult.Success -> {
-                        result.metadata?.let { historyMetadataStore.updateDrives(historyCarId, it) }
-                        DriveSummaryPageResult.Success(result.data.map { it.id }, result.data.mapNotNull { it.toSyncSummary(historyCarId) })
+    private suspend fun syncDriveSummaries(remoteApiCarId: Int, historyCarId: Int, scope: HistoryReadScope): ApiResult.Error? {
+        var failure: ApiResult.Error? = null
+        return try {
+            val completed = DriveSummarySyncRunner(
+                fetchPage = { page ->
+                    requireIdentity(scope, historyCarId, remoteApiCarId)
+                    val requestedAt = java.time.Instant.now()
+                    val result = teslamateRepository.getDrives(remoteApiCarId, page = page, show = 50)
+                    requireIdentity(scope, historyCarId, remoteApiCarId)
+                    when (result) {
+                        is ApiResult.Success -> {
+                            result.metadata?.let { historyMetadataStore.updateDrives(historyCarId, it) }
+                            DriveSummaryPageResult.Success(result.data.map { it.id }, result.data.mapNotNull { it.toSyncSummary(historyCarId) })
+                        }
+                        is ApiResult.Error -> {
+                            failure = result
+                            Log.w("HistorySync", historyFailureDiagnostic("drives", requestedAt, result))
+                            DriveSummaryPageResult.Failure
+                        }
                     }
-                    is ApiResult.Error -> DriveSummaryPageResult.Failure
-                }
-            },
-            persistPage = { rows -> requireIdentity(scope, historyCarId, remoteApiCarId); driveSummaryDao.upsertPreservingEvidence(rows) },
-            onCompleted = { summaries -> notifyCompletedDriveUpdates(historyCarId, remoteApiCarId, summaries, scope) }
-        ).sync()
-    } catch (e: CancellationException) { throw e } catch (_: Exception) {
-        Log.w(TAG, "event=drive_summary_sync_failed")
-        false
+                },
+                persistPage = { rows -> requireIdentity(scope, historyCarId, remoteApiCarId); driveSummaryDao.upsertPreservingEvidence(rows) },
+                onCompleted = { summaries -> notifyCompletedDriveUpdates(historyCarId, remoteApiCarId, summaries, scope) }
+            ).sync()
+            if (completed) null else failure ?: ApiResult.Error("history_summary_sync_incomplete")
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            val error = safeApiException(e).copy(kind = ApiErrorKind.UNKNOWN)
+            Log.w("HistorySync", historyFailureDiagnostic("drives", java.time.Instant.now(), error))
+            error
+        }
     }
     private suspend fun notifyCompletedDriveUpdates(carId: Int, remoteCarId: Int, summaries: List<DriveSummary>, scope: HistoryReadScope) {
         requireIdentity(scope, carId, remoteCarId)
@@ -223,17 +258,18 @@ class SyncRepository @Inject constructor(
         })
         val now = java.time.Instant.now()
         val key = completionScopeKey(scope, carId, remoteCarId)
-        chargeEventStore.record(carId, remoteCarId,
-            summaries.mapNotNull { it.completionReceipt(scope.source, now) }, key, "drive")
         chargeDeliveryMutex.withLock {
-            deliverPendingCompletions(
+            requireIdentity(scope, carId, remoteCarId)
+            chargeEventStore.record(carId, remoteCarId,
+                summaries.mapNotNull { it.completionReceipt(scope.source, now) }, key, "drive")
+            deliverPendingDriveBatch(
                 events = chargeEventStore.events(carId, key, "drive").first(),
                 scopeStillCurrent = { requireIdentity(scope, carId, remoteCarId); true },
                 resolve = { event -> resolvePendingCompletion(event, carId, remoteCarId, key,
                     { requireIdentity(scope, carId, remoteCarId); true }, { driveSummaryDao.get(carId, event.chargeId) },
                     { it.canPublishCompletion(scope.source, now) && event.matchesDrive(it) }) },
-                post = { _, row -> tripNotificationManager.showCompletedDrive(carId, row) },
-                acknowledge = { event -> chargeEventStore.consume(event, true) }
+                post = { batch -> tripNotificationManager.showCompletedDrives(carId, batch.map { it.second }) },
+                acknowledge = { batch -> chargeEventStore.consumeBatch(batch, true) }
             )
         }
     }
@@ -264,13 +300,14 @@ class SyncRepository @Inject constructor(
         }
     }
 
-    private suspend fun syncChargeSummaries(remoteApiCarId: Int, historyCarId: Int, scope: HistoryReadScope): Boolean {
+    private suspend fun syncChargeSummaries(remoteApiCarId: Int, historyCarId: Int, scope: HistoryReadScope): ApiResult.Error? {
         return try {
             var page = 1
             val guard = CompletionPageGuard()
             val completed = mutableListOf<ChargeSummary>()
             while (true) {
                 requireIdentity(scope, historyCarId, remoteApiCarId)
+                val requestedAt = java.time.Instant.now()
                 val result = teslamateRepository.getCharges(remoteApiCarId, page = page, show = 50)
                 requireIdentity(scope, historyCarId, remoteApiCarId)
                 when (result) {
@@ -284,12 +321,15 @@ class SyncRepository @Inject constructor(
                             CompletionPageDecision.COMPLETE -> break
                             CompletionPageDecision.INCOMPLETE -> {
                                 Log.w(TAG, "event=charge_page_walk_incomplete")
-                                return false
+                                return ApiResult.Error("history_summary_sync_incomplete")
                             }
                             CompletionPageDecision.CONTINUE -> page++
                         }
                     }
-                    is ApiResult.Error -> return false
+                    is ApiResult.Error -> {
+                        Log.w("HistorySync", historyFailureDiagnostic("charges", requestedAt, result))
+                        return result
+                    }
                 }
             }
             requireIdentity(scope, historyCarId, remoteApiCarId)
@@ -298,23 +338,25 @@ class SyncRepository @Inject constructor(
             })
             val now = java.time.Instant.now()
             val key = completionScopeKey(scope, historyCarId, remoteApiCarId)
-            chargeEventStore.record(historyCarId, remoteApiCarId,
-                completed.mapNotNull { it.completionReceipt(scope.source, now) }, key)
             chargeDeliveryMutex.withLock {
-                deliverPendingCompletions(
+                requireIdentity(scope, historyCarId, remoteApiCarId)
+                chargeEventStore.record(historyCarId, remoteApiCarId,
+                    completed.mapNotNull { it.completionReceipt(scope.source, now) }, key)
+                deliverPendingCompletionBatch(
                     events = chargeEventStore.events(historyCarId, key).first(),
                     scopeStillCurrent = { requireIdentity(scope, historyCarId, remoteApiCarId); true },
                     resolve = { event -> resolvePendingCompletion(event, historyCarId, remoteApiCarId, key,
                         { requireIdentity(scope, historyCarId, remoteApiCarId); true }, { chargeSummaryDao.get(historyCarId, event.chargeId) },
                         { it.canPublishCompletion(scope.source, now) && event.matchesCharge(it) }) },
-                    post = { event, _ -> chargeNotifier.show(event) },
-                    acknowledge = { event -> chargeEventStore.consume(event, true) }
+                    post = { batch -> chargeNotifier.showBatch(batch.map { it.first }) },
+                    acknowledge = { batch -> chargeEventStore.consumeBatch(batch, true) }
                 )
             }
-            true
-        } catch (e: CancellationException) { throw e } catch (_: Exception) {
-            Log.w(TAG, "event=charge_summary_sync_failed")
-            false
+            null
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            val error = safeApiException(e).copy(kind = ApiErrorKind.UNKNOWN)
+            Log.w("HistorySync", historyFailureDiagnostic("charges", java.time.Instant.now(), error))
+            error
         }
     }
     private suspend fun syncDriveDetails(remoteApiCarId: Int, historyCarId: Int, scope: HistoryReadScope,
