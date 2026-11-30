@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.matelink.data.api.models.DriveData
 import com.matelink.data.api.models.EnergyMetric
 import com.matelink.data.api.models.EnergyContract
+import com.matelink.data.api.models.forDriveEnergyResolution
 import com.matelink.data.api.models.driveEnergySource
 import com.matelink.data.api.models.legacyScalarEnergyAllowed
 import com.matelink.domain.analytics.DriveEnergyResolver
@@ -177,7 +178,8 @@ data class DriveHistoryMetrics(
     val evidence: EnergyMetric? = null,
     val historySource: String? = null,
     val startDate: String? = null,
-    val endDate: String? = null
+    val endDate: String? = null,
+    val energyContract: EnergyContract? = null
 )
 
 /** Same qualified projection used by the actual history list card.
@@ -191,7 +193,8 @@ internal fun DriveSummary.toQualifiedHistoryMetrics(): DriveHistoryMetrics {
         source = qualified.netEnergyKwh?.let { qualified.energyContract?.netEnergy.driveEnergySource() },
         coverageRatio = energyCoverageRatio,
         evidence = qualified.energyContract?.netEnergy,
-        historySource = qualified.source, startDate = qualified.startDate, endDate = qualified.endDate
+        historySource = qualified.source, startDate = qualified.startDate, endDate = qualified.endDate,
+        energyContract = qualified.energyContract
     )
 }
 
@@ -203,27 +206,32 @@ internal fun DriveData.historyEnergy(
     model: String? = null,
     trimBadging: String? = null
 ): DriveDetailEnergyPresentation {
+    if (sourceRecordIdentity.conflicted) return presentDriveDetailEnergy(null, null, null, null, null, null)
+    val windowStart = parseIsoInstant(startDate)
+    val windowEnd = parseIsoInstant(endDate)
     val matching = metrics?.takeIf {
-        (it.historySource == null || source == null || it.historySource == source) &&
-        parseIsoInstant(startDate) != null && parseIsoInstant(it.startDate) == parseIsoInstant(startDate) &&
-        parseIsoInstant(it.endDate) == parseIsoInstant(endDate)
+        it.historySource == source &&
+        windowStart != null && windowEnd != null && windowEnd.isAfter(windowStart) &&
+        parseIsoInstant(it.startDate) == windowStart && parseIsoInstant(it.endDate) == windowEnd
     }
-    val evidence = matching?.evidence ?: energyContract?.netEnergy
-    val energy = matching?.energyKwh ?: netEnergyKwh
+    val evidence = if (matching != null) matching.evidence else energyContract?.netEnergy
+    if (metrics != null && matching == null) return presentDriveDetailEnergy(null, null, null, null, null, evidence)
+    val energy = if (matching != null) matching.energyKwh else netEnergyKwh
     if (energy != null) {
-        return presentDriveDetailEnergy(energy, matching?.efficiencyWhKm ?: efficiencyWhKm,
+        return presentDriveDetailEnergy(energy, if (matching != null) matching.efficiencyWhKm else efficiencyWhKm,
             evidence.driveEnergySource(), evidence?.coverageSeconds?.toLong(),
             evidence?.coverageRatio, evidence)
     }
-    val isUnmeasuredServerDrive = evidence?.quality == "unknown" &&
-        (evidence?.reason == "no_verified_driving_net_energy" ||
-         energyContract?.netEnergy?.reason == "no_verified_driving_net_energy")
+    val fallbackContract = if (matching != null) matching.energyContract else energyContract
+    val isUnmeasuredServerDrive = fallbackContract != null &&
+        fallbackContract.forDriveEnergyResolution(source, startDate, endDate) == null &&
+        energyContract.forDriveEnergyResolution(source, startDate, endDate) == null
     // Rejected scoped proof and explicit unknown (other than unmeasured fleet telemetry) are not permission to invent SOC energy.
-    if (((metrics != null && matching == null) || energyContract != null || evidence != null) && !isUnmeasuredServerDrive) {
+    if ((fallbackContract != null || energyContract != null || evidence != null) && !isUnmeasuredServerDrive) {
         return presentDriveDetailEnergy(null, null, null, null, null, evidence)
     }
     val resolved = DriveEnergyResolver.resolve(
-        apiEnergyKwh = energyConsumedNet?.takeIf { it.isFinite() && (legacyScalarEnergyAllowed(source) || source == "telemetry_mqtt" || source == "fleet_api") },
+        apiEnergyKwh = energyConsumedNet?.takeIf { it.isFinite() && legacyScalarEnergyAllowed(source) },
         distanceKm = distanceKm,
         samples = emptyList(),
         durationSeconds = durationMin?.toLong()?.times(60),

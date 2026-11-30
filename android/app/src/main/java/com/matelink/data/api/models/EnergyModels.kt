@@ -135,6 +135,18 @@ fun EnergyMetric?.driveEnergySource(): String? = when {
 internal fun legacyScalarEnergyAllowed(source: String?): Boolean =
     source == null || source == "teslamate_archive"
 
+/** An empty backend drive placeholder supplies no new claim; explicit invalidation still wins. */
+internal fun EnergyContract?.forDriveEnergyResolution(source: String?, start: String?, end: String?): EnergyContract? {
+    val contract = this ?: return null
+    val metric = contract.netEnergy ?: return contract
+    if (contract.version != 1 || metric.copy(source = null, startDate = null, endDate = null) !=
+        EnergyMetric(reason = "no_verified_driving_net_energy")) return contract
+    if (metric.source != null && metric.source != source) return contract
+    fun matches(boundary: String?, expected: String?): Boolean = boundary == null ||
+        (energyInstant(boundary) != null && energyInstant(boundary) == energyInstant(expected))
+    return if (matches(metric.startDate, start) && matches(metric.endDate, end)) null else contract
+}
+
 private fun energyInstant(raw: String?): Instant? = com.matelink.util.parseIsoInstant(raw)
 
 fun EnergyContract?.netValueForWindow(start: String?, end: String?): Double? =

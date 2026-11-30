@@ -14,11 +14,13 @@ import com.matelink.data.repository.mergeStoredDrive
 import com.matelink.data.local.entity.DriveSummary
 import kotlinx.coroutines.flow.Flow
 import com.matelink.data.api.models.DriveDetail
+import com.matelink.data.api.models.forDriveEnergyResolution
 import com.matelink.domain.analytics.ResolvedDriveEnergy
 import com.matelink.domain.analytics.resolveDriveEnergy
 import com.matelink.domain.analytics.withResolvedDriveEnergy
 import com.matelink.domain.analytics.toAnalysisDriveData
 import com.matelink.domain.analytics.asCachedDetail
+import com.matelink.domain.analytics.sameChargeSourceInstance
 import com.matelink.util.parseIsoInstant
 
 @Dao
@@ -65,12 +67,16 @@ interface DriveSummaryDao {
         ensureCurrent()
         if (newest == null) return null
         val latest = newest.toAnalysisDriveData().asCachedDetail()
-        if (latest.source != expected.source || parseIsoInstant(latest.startDate) == null || parseIsoInstant(latest.endDate) == null ||
+        if (latest.source != expected.source ||
+            !sameChargeSourceInstance(latest.sourceInstanceId, latest.sourceRecordIdentity,
+                expected.sourceInstanceId, expected.sourceRecordIdentity) ||
+            parseIsoInstant(latest.startDate) == null || parseIsoInstant(latest.endDate) == null ||
             parseIsoInstant(latest.startDate) != parseIsoInstant(expected.startDate) ||
             parseIsoInstant(latest.endDate) != parseIsoInstant(expected.endDate)) return null
         val basis = proposal.evidence
         // Explicit unknown/provider contracts and stronger non-SOC results remain authoritative.
-        if (expected.energyContract != null || basis.capacityKwh == null || latest.netEnergyKwh == null ||
+        if (expected.energyContract.forDriveEnergyResolution(expected.source, expected.startDate, expected.endDate) != null ||
+            basis.capacityKwh == null || latest.netEnergyKwh == null ||
             latest.energyContract?.netEnergy?.method != "soc_capacity_estimate") return newest
         val input = latest.copy(energyContract = null, energyConsumedNet = null, consumptionNet = null)
         val recalculated = input.resolveDriveEnergy(basis.capacityKwh, basis.capacityModel, basis.capacityTrim, basis.capacityBasis)

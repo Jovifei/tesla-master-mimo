@@ -122,7 +122,8 @@ object DriveEnergyResolver {
         if (startSoc != null && endSoc != null && startSoc in 0..100 && endSoc in 0..100) {
             val deltaSoc = startSoc - endSoc
             if (deltaSoc == 0) {
-                if (calculated.energyKwh != null && (coverage ?: 0.0) >= 0.85) {
+                if (calculated.qualityReason == "incomplete_power_coverage" &&
+                    calculated.energyKwh != null && (coverage ?: 0.0) >= 0.85) {
                     val energy = calculated.energyKwh
                     return DriveEnergyEstimate(
                         energyKwh = energy,

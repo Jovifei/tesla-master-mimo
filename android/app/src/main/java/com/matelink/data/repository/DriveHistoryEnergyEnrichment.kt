@@ -2,6 +2,7 @@ package com.matelink.data.repository
 
 import androidx.room.withTransaction
 import com.matelink.data.api.models.DriveDetail
+import com.matelink.data.api.models.forDriveEnergyResolution
 import com.matelink.data.local.HistoryConnectionSource
 import com.matelink.data.local.StatsDatabase
 import com.matelink.data.local.entity.DriveSummary
@@ -45,7 +46,7 @@ internal fun DriveSummary.canEnrichPower(proof: VerifiedHistoryReadContext): Boo
     val endpoints = qualified.startBatteryLevel != null && qualified.endBatteryLevel != null
     val scalar = raw.energyConsumedNet
     val hasScalar = scalar != null && scalar.isFinite() && scalar > 0.0
-    return raw.energyContract == null && (
+    return raw.energyContract.forDriveEnergyResolution(raw.source, raw.startDate, raw.endDate) == null && (
         raw.source == "teslamate_archive" ||
             (raw.source == null && proof.context.connectionSource == HistoryConnectionSource.SELF_HOSTED) ||
             ((raw.source == "telemetry_mqtt" || raw.source == "fleet_api") && (endpoints || hasScalar))
@@ -54,9 +55,10 @@ internal fun DriveSummary.canEnrichPower(proof: VerifiedHistoryReadContext): Boo
 
 /** Power integrals require full coverage; SOC/capacity and energy deltas require observed endpoints. */
 private suspend fun fullPowerEstimate(detail: DriveDetail) = withContext(Dispatchers.Default) {
-    val cleanDetail = if (detail.energyContract?.netEnergy?.quality == "unknown" &&
-        detail.energyContract?.netEnergy?.reason in setOf("no_verified_driving_net_energy", "local_detail_scope_or_window_mismatch"))
-        detail.copy(energyContract = null) else detail
+    val contract = detail.energyContract.forDriveEnergyResolution(detail.source, detail.startDate, detail.endDate)
+    val cleanDetail = detail.copy(energyContract = contract?.takeUnless {
+        it.netEnergy?.quality == "unknown" && it.netEnergy?.reason == "local_detail_scope_or_window_mismatch"
+    })
     if (cleanDetail.energyContract != null) return@withContext null
     val resolved = cleanDetail.resolveDriveEnergy()
     val powerComplete = if (resolved.estimate.source == DriveEnergySource.POWER_SAMPLES) {

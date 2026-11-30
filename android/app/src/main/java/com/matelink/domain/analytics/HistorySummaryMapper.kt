@@ -4,6 +4,7 @@ import com.matelink.data.api.models.ChargeData
 import com.matelink.data.api.models.DriveBatteryDetails
 import com.matelink.data.api.models.DriveData
 import com.matelink.data.api.models.EnergyContract
+import com.matelink.data.api.models.forDriveEnergyResolution
 import com.matelink.data.api.models.DriveOdometerDetails
 import com.matelink.data.local.entity.ChargeSummary
 import com.matelink.data.local.entity.DriveSummary
@@ -284,9 +285,10 @@ internal object HistorySummaryEvidenceCodec {
                 next.sourceInstanceId, next.sourceRecordIdentity) ||
             !sameEvidenceInstant(old.startDate, next.startDate) || !sameEvidenceInstant(old.endDate, next.endDate)) return null
         // A new provider contract supersedes only the energy claim, not other verified fields.
-        val sourceContractChanged = next.energyContract != null && next.energyContract != old.energyContract
+        val nextContract = next.energyContract.forDriveEnergyResolution(next.source, next.startDate, next.endDate)
+        val sourceContractChanged = nextContract != null && nextContract != old.energyContract
         val updated = detail.copy(rawJson = receipt, rawDriveLengthUnit = next.lengthUnit,
-            derivedContract = if (sourceContractChanged) next.energyContract else detail.derivedContract)
+            derivedContract = if (sourceContractChanged) nextContract else detail.derivedContract)
         val presentation = detail.detailDrivePresentation?.copy(lengthUnit = detail.detailDriveLengthUnit)
             ?: return envelopeAdapter.toJson(updated)
         // Sparse list fields do not erase independently persisted detail inputs.

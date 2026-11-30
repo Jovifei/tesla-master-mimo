@@ -7,6 +7,7 @@ import com.matelink.data.api.models.EnergyMetric
 import com.matelink.data.api.models.legacyScalarEnergyAllowed
 import com.matelink.data.api.models.netValueForWindow
 import com.matelink.data.api.models.driveEnergySource
+import com.matelink.data.api.models.forDriveEnergyResolution
 import com.matelink.util.parseIsoInstant
 import com.matelink.data.local.entity.DriveSummary
 
@@ -20,9 +21,7 @@ fun DriveDetail.resolveDriveEnergy(
     trimBadging: String? = null,
     capacityBasis: String? = null
 ): ResolvedDriveEnergy {
-    val supplied = energyContract?.takeUnless {
-        it.netEnergy?.quality == "unknown" && it.netEnergy?.reason == "no_verified_driving_net_energy"
-    }
+    val supplied = energyContract.forDriveEnergyResolution(source, startDate, endDate)
     if (supplied != null) {
         val metric = supplied.netEnergy
         val value = netEnergyKwh
@@ -151,6 +150,7 @@ fun DriveSummary.withResolvedDriveEnergy(detail: DriveDetail, resolved: Resolved
         parseIsoInstant(nextStart) == parseIsoInstant(startDate) &&
         parseIsoInstant(nextEnd) == parseIsoInstant(endDate)
     val priorMetric = current.energyContract?.netEnergy
+    val supplied = detail.energyContract.forDriveEnergyResolution(detail.source, nextStart, nextEnd)
     fun capacityRank(metric: EnergyMetric?): Int = when (metric?.capacityBasis) {
         "api_reported_current_capacity", "provided_capacity" -> 3
         "model_trim_assumption" -> 2
@@ -158,7 +158,7 @@ fun DriveSummary.withResolvedDriveEnergy(detail: DriveDetail, resolved: Resolved
         else -> 0
     }
     // Capacity belongs to this verified source/vehicle; recompute corrected SOC, never carry old kWh.
-    val chosen = if (detail.energyContract == null && resolved.estimate.source == DriveEnergySource.SOC_CAPACITY_ESTIMATE &&
+    val chosen = if (supplied == null && resolved.estimate.source == DriveEnergySource.SOC_CAPACITY_ESTIMATE &&
         sameWindow && rawPrevious.source == detail.source &&
         current.netEnergyKwh != null && priorMetric?.method == "soc_capacity_estimate" &&
         capacityRank(priorMetric) >= capacityRank(resolved.evidence)) {
@@ -168,7 +168,7 @@ fun DriveSummary.withResolvedDriveEnergy(detail: DriveDetail, resolved: Resolved
     val estimate = chosen.estimate
     val oldProof = current.energyContract
     val carried = current.netEnergyKwh?.takeIf { v ->
-        detail.energyContract == null && estimate.energyKwh == null && sameWindow &&
+        supplied == null && estimate.energyKwh == null && sameWindow &&
         oldProof?.netValueForWindow(nextStart, nextEnd) == v &&
         (priorMetric?.method != "soc_capacity_estimate" ||
             ((detail.startBatteryLevel == null || detail.startBatteryLevel == priorMetric?.startSoc) &&
