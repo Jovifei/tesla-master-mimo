@@ -226,7 +226,7 @@ class HistorySourceRecordWireAliasTest {
                 positions = listOf(DrivePosition(date = start, power = 0.0)))
             assertTrue(HistoryDetailRepository(fixture.db.historyDetailDao()).saveDrive(identity, pointDetail) is HistoryDetailWriteResult.Stored)
             viewModel.loadDriveDetail(1, 17)
-            val withPoints = withTimeout(10_000) { viewModel.uiState.first { !it.isLoading } }
+            val withPoints = withTimeout(10_000) { viewModel.uiState.first { it.driveDetail?.positions?.isNotEmpty() == true } }
             assertEquals("record-A", withPoints.driveDetail!!.sourceId)
             assertNull(withPoints.driveDetail!!.sourceRecordId)
             assertEquals(1, withPoints.driveDetail!!.positions!!.size)

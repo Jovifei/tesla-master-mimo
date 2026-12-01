@@ -6,6 +6,7 @@ import com.matelink.data.api.OpenMeteoApi
 import com.matelink.data.api.models.DriveData
 import com.matelink.data.api.models.DriveDetail
 import com.matelink.data.api.models.DrivePosition
+import com.matelink.data.local.dao.HistoryDetailDao
 import com.matelink.data.repository.HistoryDetailIdentity
 import com.matelink.data.repository.HistoryDetailRepository
 import com.matelink.data.repository.HistoryDetailWriteResult
@@ -17,6 +18,7 @@ import com.matelink.domain.TripDetector
 import com.matelink.domain.TripRepository
 import java.io.File
 import java.lang.reflect.Proxy
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
@@ -44,10 +46,12 @@ import org.robolectric.annotation.Config
 class DriveDetailOfflinePointConsumerTest {
     @get:Rule val temp = TemporaryFolder()
 
-    @Test fun offlineDriveViewModelReplaysPointsThenRejectsCorruptChunk() = runBlocking {
+    @Test fun summaryPrecedesBlockedPointReadThenReplaysPointsAndRejectsCorruptChunk() = runBlocking {
         val fixture = HistoryResourceFixture(File(temp.root, "drive-vm-points.db"))
         Dispatchers.setMain(UnconfinedTestDispatcher())
         var vm: DriveDetailViewModel? = null
+        val pointReadStarted = CompletableDeferred<Unit>()
+        val releasePointRead = CompletableDeferred<Unit>()
         try {
             fixture.initialize()
             val context = fixture.vehicleContexts.cachedContextForRemote(1)!!
@@ -77,14 +81,28 @@ class DriveDetailOfflinePointConsumerTest {
                 arrayOf(OpenMeteoApi::class.java)) { _, _, _ ->
                 error("Weather must not be requested for a distance-less cached drive")
             } as OpenMeteoApi
+            val dao = fixture.db.historyDetailDao()
+            val heldPoints = object : HistoryDetailDao by dao {
+                override suspend fun latestCompleteCandidates(identityKey: String, limit: Int) =
+                    dao.latestCompleteCandidates(identityKey, limit).also {
+                        pointReadStarted.complete(Unit)
+                        releasePointRead.await()
+                    }
+            }
             val viewModel = DriveDetailViewModel(fixture.apiRepo, fixture.db.driveSummaryDao(),
                 UnifiedHistoryRepository(fixture.apiRepo, fixture.vehicleContexts,
                     fixture.db.driveSummaryDao(), fixture.db.chargeSummaryDao()),
                 WeatherRepository(noWeather), tripRepo, fixture.geocodingRepository,
-                fixture.db, HistoryDetailRepository(fixture.db.historyDetailDao()))
+                fixture.db, HistoryDetailRepository(heldPoints))
             vm = viewModel
             viewModel.loadDriveDetail(1, 64)
-            val restored = withTimeout(10_000) { viewModel.uiState.first { !it.isLoading } }
+            withTimeout(10_000) { pointReadStarted.await() }
+            val summary = viewModel.uiState.value
+            assertEquals("Room summary must be visible while points are still blocked", 64, summary.driveDetail?.driveId)
+            assertFalse(summary.isLoading)
+            assertNull(summary.driveDetail?.positions)
+            releasePointRead.complete(Unit)
+            val restored = withTimeout(10_000) { viewModel.uiState.first { it.driveDetail?.positions?.size == 3 } }
             assertEquals(3, restored.driveDetail?.positions?.size)
             assertEquals(-55.0, restored.driveDetail!!.positions!![0].power!!, 0.0)
             assertEquals(0.0, restored.driveDetail!!.positions!![0].speed!!, 0.0)
@@ -96,11 +114,14 @@ class DriveDetailOfflinePointConsumerTest {
                 "UPDATE history_detail_chunks SET payload = X'00' WHERE receiptId = ? AND chunkIndex = 0",
                 arrayOf(receiptId))
             viewModel.loadDriveDetail(1, 64)
-            val damaged = withTimeout(10_000) { viewModel.uiState.first { !it.isLoading } }
+            val damaged = withTimeout(10_000) {
+                viewModel.uiState.first { it.historySyncWarning == "history_detail_cache_corrupt" }
+            }
             assertNull(damaged.driveDetail?.positions)
             assertEquals("history_detail_cache_corrupt", damaged.historySyncWarning)
             assertFalse(damaged.isLoading)
         } finally {
+            releasePointRead.complete(Unit)
             vm?.viewModelScope?.cancel()
             fixture.close()
             Dispatchers.resetMain()

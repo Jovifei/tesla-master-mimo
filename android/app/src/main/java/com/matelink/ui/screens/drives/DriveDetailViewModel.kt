@@ -34,6 +34,7 @@ import com.matelink.domain.analytics.toAnalysisDriveData
 import com.matelink.domain.model.Trip
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -42,6 +43,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 
@@ -156,7 +158,9 @@ class DriveDetailViewModel @Inject constructor(
                     }
                     checkCached()
                     historyProof = cachedProof
-                    val cached = readCachedDetail(cachedProof, driveId, ::checkCached)
+                    val cached = readCachedDetail(cachedProof, driveId, ::checkCached) { summary ->
+                        if (_uiState.value.driveDetail == null) publishCached(summary, "history_cached")
+                    }
                     cached?.let { (detail, warning) ->
                         checkCached()
                         publishCached(detail, warning)
@@ -280,14 +284,22 @@ class DriveDetailViewModel @Inject constructor(
     }
 
     private suspend fun readCachedDetail(
-        proof: VerifiedHistoryReadContext, id: Int, check: suspend () -> Unit
+        proof: VerifiedHistoryReadContext,
+        id: Int,
+        check: suspend () -> Unit,
+        onSummaryBeforePoints: ((DriveDetail) -> Unit)? = null
     ): Pair<DriveDetail, String>? {
         val cached = driveSummaryDao.get(proof.context.localHistoryCarId, id) ?: return null
         check()
-        val points = try { cached.verifiedDetailIdentity(proof.context)?.let { historyDetailStore.readDrive(it) } }
-        catch (e: CancellationException) { throw e } catch (_: Exception) { null }
-        check()
         val summary = cached.toAnalysisDriveData().asCachedDetail()
+        val identity = cached.verifiedDetailIdentity(proof.context)
+        val points = if (identity == null) null else {
+            // Render the verified summary while the larger route is read and decoded.
+            onSummaryBeforePoints?.invoke(summary)
+            try { withContext(Dispatchers.Default) { historyDetailStore.readDrive(identity) } }
+            catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+        }
+        check()
         val header = points?.detail
         val sameLength = header == null || com.matelink.data.api.models.sameDriveLengthUnit(summary.lengthUnit, header.lengthUnit)
         // The complete point header is one received record, including alias spellings and
