@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest'
-import { socDailyTrend } from './soc_daily_trend'
+import { consecutiveSocDays, consecutiveSocHours, socDailyTrend } from './soc_daily_trend'
 
 const NOW = Date.parse('2026-11-16T12:00:00+08:00')
+
+it('connects adjacent observation hours while leaving missing or rejected hours disconnected', () => {
+  expect(consecutiveSocHours('2026-11-16T10:59:00Z', '2026-11-16T11:10:00Z')).toBe(true)
+  expect(consecutiveSocHours('2026-11-16T10:59:00Z', '2026-11-16T12:00:00Z')).toBe(false)
+  expect(consecutiveSocHours('2026-11-16T10:00:00Z', '2026-11-16T10:59:00Z')).toBe(false)
+  expect(consecutiveSocHours('bad', '2026-11-16T11:00:00Z')).toBe(false)
+})
 
 function drive(start: string, end: string | null, startSoc: number | null, endSoc: number | null, extra: Record<string, unknown> = {}) {
   return { startDate: start, endDate: end, startBatteryLevel: startSoc, endBatteryLevel: endSoc, ...extra }
@@ -27,7 +34,20 @@ describe('socDailyTrend', () => {
     ], 7, NOW)
     expect(result.points).toHaveLength(1)
     expect(result.points[0]!.soc).toBe(63)
+    expect(result.points[0]!.date).toBe(new Date('2026-11-16T08:00:00+08:00').toISOString())
     expect(result.change).toBeNull()
+  })
+
+  it('does not assign a start SOC to the end time when the start instant is missing', () => {
+    const result = socDailyTrend([drive('invalid', '2026-11-16T09:00:00+08:00', 63, null)], 7, NOW)
+    expect(result.points).toEqual([])
+    expect(result.unavailableReason).toBe('no_qualified_soc_samples')
+  })
+
+  it('only connects consecutive local calendar days, including across month and year boundaries', () => {
+    expect(consecutiveSocDays('2026-10-31', '2026-11-01')).toBe(true)
+    expect(consecutiveSocDays('2026-12-31', '2027-01-01')).toBe(true)
+    expect(consecutiveSocDays('2026-11-01', '2026-11-03')).toBe(false)
   })
 
   it('skips quarantined, implausible and out-of-window rows', () => {

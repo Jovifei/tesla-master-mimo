@@ -119,3 +119,29 @@ func TestChargeLocationCaptureRejectsBeforeStart(t *testing.T) {
 		t.Fatal("charge session must retain only locations observed at or after its start")
 	}
 }
+
+func TestLocationInOverlappingDriveAndChargeSessions(t *testing.T) {
+	start := time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)
+	machine := newTelemetrySessionMachine(5 * time.Minute)
+	apply := func(field string, value any, seconds int, id string) {
+		machine.apply(telemetrySessionEvent{FieldName: field, Value: value, ObservedAt: start.Add(time.Duration(seconds) * time.Second), EventID: id})
+	}
+	apply("Gear", "D", 0, "driving")
+	apply("Gear", "P", 1, "parking")
+	apply("DetailedChargeState", "Charging", 2, "charging")
+	apply("Location", map[string]any{"latitude": 10.5, "longitude": 20.5}, 1, "before-charge")
+	apply("Location", map[string]any{"latitude": 10.5, "longitude": 20.5}, 3, "location")
+	if machine.drive == nil || machine.charge == nil || len(machine.drive.Route) != 2 || len(machine.charge.ChargePoints) != 1 {
+		t.Fatal("one in-window observation must be retained in both active sessions")
+	}
+	point := machine.charge.ChargePoints[0]
+	if point.Latitude == nil || point.Longitude == nil || *point.Latitude != 10.5 || *point.Longitude != 20.5 || !point.ObservedAt.Equal(start.Add(3*time.Second)) {
+		t.Fatal("charge must retain the original location observation and time")
+	}
+	apply("DetailedChargeState", "Complete", 4, "completed")
+	apply("Location", map[string]any{"latitude": 10.5, "longitude": 20.5}, 5, "after-charge")
+	completed := machine.completedSessions()
+	if len(completed) != 1 || completed[0].Kind != "charge" || len(completed[0].ChargePoints) != 1 {
+		t.Fatal("locations outside the charge window must not be attached to the completed charge")
+	}
+}

@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest'
 import { clearNewAccountCaches } from './account_cache_cleanup'
 import { DEFAULT_VEHICLE_APPEARANCE, vehicleAppearanceKey, writeVehicleAppearance } from './vehicle_appearance'
+import { nearbyCacheKey, writeNearbyCache } from './nearby_cache'
 const encode = (value: string) => encodeURIComponent(value).replace(/\./g, '%2E')
 it('deletes only known schema and exact encoded owner/UID suffixes, retaining ambiguous and future archives', () => {
   const origin = 'https://api.example.test', owner = `${encode(origin)}.${encode('a.b')}`
@@ -28,5 +29,18 @@ it('deletes only the confirmed account appearance settings and preserves preview
   expect(values.has(vehicleAppearanceKey(own)!)).toBe(false)
   expect(values.has(vehicleAppearanceKey(other)!)).toBe(true)
   expect(values.has(vehicleAppearanceKey(preview)!)).toBe(true)
+  expect(values.has(future)).toBe(true)
+})
+
+it('confirmed account deletion includes nearby envelopes but retains other owners and future schemas', () => {
+  const values = new Map<string, unknown>(), origin = 'https://api.example.test'
+  const storage = { getStorageSync: (key: string) => values.get(key), setStorageSync: (key: string, value: unknown) => { values.set(key, value) }, getStorageInfoSync: () => ({ keys: [...values.keys()] }), removeStorageSync: (key: string) => { values.delete(key) } }
+  const own = { origin, userId: 'a', carId: 7, stableId: 'uid.a' }, other = { ...own, userId: 'b' }, unknown = { ...own, stableId: 'future' }
+  for (const scope of [own, other, unknown]) expect(writeNearbyCache(storage, scope, { sites: [], meta: { source: 'fleet_api' } })).toBe(true)
+  const future = nearbyCacheKey(unknown)!
+  values.set(future, { ...(values.get(future) as object), schema: 9 })
+  clearNewAccountCaches(storage, 'a', origin)
+  expect(values.has(nearbyCacheKey(own)!)).toBe(false)
+  expect(values.has(nearbyCacheKey(other)!)).toBe(true)
   expect(values.has(future)).toBe(true)
 })

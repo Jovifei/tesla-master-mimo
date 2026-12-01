@@ -365,10 +365,11 @@ func downsampleRoutePoints(points []telemetryRoutePoint, minInterval time.Durati
 }
 
 type telemetrySessionEvent struct {
-	FieldName  string
-	Value      any
-	ObservedAt time.Time
-	EventID    string
+	FieldName      string
+	Value          any
+	ObservedAt     time.Time
+	EventID        string
+	SampleConflict bool
 }
 
 type telemetrySession struct {
@@ -405,14 +406,22 @@ type telemetryChargePoint struct {
 	BatteryCounter *float64 `json:",omitempty"`
 	ACInputCounter *float64 `json:",omitempty"`
 	// Mode classification is from actual FastChargerPresent/ChargerPhases events.
-	ChargeMode string `json:",omitempty"`
+	ChargeMode      string `json:",omitempty"`
 	ChargeModeField string `json:",omitempty"`
 	// Small verified completion metadata, persisted in the existing charge JSON.
-	EnergyContract map[string]any `json:",omitempty"`
-	ChargerPower *float64
-	Latitude     *float64
-	Longitude    *float64
-	OutsideTemp  *float64 `json:",omitempty"`
+	EnergyContract  map[string]any `json:",omitempty"`
+	ChargerPower    *float64
+	Latitude        *float64
+	Longitude       *float64
+	OutsideTemp     *float64 `json:",omitempty"`
+	ACInputCurrent  *float64 `json:",omitempty"`
+	PackVoltage     *float64 `json:",omitempty"`
+	PackCurrent     *float64 `json:",omitempty"`
+	SampleField     string   `json:",omitempty"`
+	SampleUnit      string   `json:",omitempty"`
+	SampleSource    string   `json:",omitempty"`
+	SampleTimeBasis string   `json:",omitempty"`
+	SampleConflict  bool     `json:",omitempty"`
 }
 
 func classifyTelemetrySession(session telemetrySession) (string, string) {
@@ -427,12 +436,12 @@ func classifyTelemetrySession(session telemetrySession) (string, string) {
 		return "incomplete", "missing_route_or_odometer"
 	}
 	if session.Source == "telemetry_mqtt" {
-        contract := completedSessionEnergyContract(session)
-        if battery, ok := contract["battery_input"].(map[string]any); ok && battery["quality"] == "reported" {
-            return "observed", "complete_battery_input_counter"
-        }
-        return "incomplete", "partial_or_missing_charge_counter"
-    }
+		contract := completedSessionEnergyContract(session)
+		if battery, ok := contract["battery_input"].(map[string]any); ok && battery["quality"] == "reported" {
+			return "observed", "complete_battery_input_counter"
+		}
+		return "incomplete", "partial_or_missing_charge_counter"
+	}
 	if session.EnergyAdded != nil && *session.EnergyAdded >= 0 && !math.IsNaN(*session.EnergyAdded) && !math.IsInf(*session.EnergyAdded, 0) {
 		return "observed", "legacy_charge_energy_delta"
 	}
@@ -561,6 +570,8 @@ func (m *telemetrySessionMachine) apply(event telemetrySessionEvent) {
 		m.applyChargeModeEvidence(event)
 	case "Soc":
 		m.applyChargeBatteryLevel(event)
+	case "OutsideTemp", "ChargeAmps", "PackVoltage", "PackCurrent":
+		m.applyChargeSensorObservation(event)
 	case "GpsHeading":
 		if heading, ok := numberFromJSONValue(event.Value); ok {
 			m.lastHeading = &heading
@@ -581,12 +592,14 @@ func (m *telemetrySessionMachine) apply(event telemetrySessionEvent) {
 			}
 		}
 	case "Location":
-		if point, ok := routePointFromLocationWithDefaults(event,
+		point, ok := routePointFromLocationWithDefaults(event,
 			m.recentObservation(m.lastSpeed, m.lastSpeedAt, event.ObservedAt),
 			nil,
-			m.recentObservation(m.lastHeading, m.lastHeadingAt, event.ObservedAt)); ok && m.drive != nil {
+			m.recentObservation(m.lastHeading, m.lastHeadingAt, event.ObservedAt))
+		if ok && m.drive != nil {
 			m.drive.Route = append(m.drive.Route, point)
-		} else if point, ok := routePointFromLocation(event); ok && m.charge != nil && !event.ObservedAt.Before(m.charge.StartAt) {
+		}
+		if ok && m.charge != nil && !event.ObservedAt.Before(m.charge.StartAt) {
 			latitude, longitude := point.Latitude, point.Longitude
 			m.appendChargePoint(telemetryChargePoint{ObservedAt: event.ObservedAt, Latitude: &latitude, Longitude: &longitude})
 		}
@@ -626,23 +639,39 @@ func (m *telemetrySessionMachine) updateDrivingObservation(event telemetrySessio
 // Only explicit provider mode fields are observations of charging type.
 // Positive ACChargingEnergyIn is not evidence of a whole-session AC mode.
 func (m *telemetrySessionMachine) applyChargeModeEvidence(event telemetrySessionEvent) {
-    if m.charge == nil { return }
-    mode := ""
-    switch event.FieldName {
-    case "FastChargerPresent":
-        explicit, ok := event.Value.(bool)
-        if !ok { return }
-        if explicit { mode = "dc" } else { mode = "ac" }
-    case "ChargerPhases":
-        phases, ok := numberFromJSONValue(event.Value)
-        if !ok || math.IsNaN(phases) || math.IsInf(phases, 0) || math.Trunc(phases) != phases { return }
-        if phases == 0 { mode = "dc" } else if phases >= 1 && phases <= 3 { mode = "ac" } else { return }
-    }
-    if mode != "" {
-        m.appendChargePoint(telemetryChargePoint{
-            ObservedAt: event.ObservedAt, ChargeMode: mode, ChargeModeField: event.FieldName,
-        })
-    }
+	if m.charge == nil {
+		return
+	}
+	mode := ""
+	switch event.FieldName {
+	case "FastChargerPresent":
+		explicit, ok := event.Value.(bool)
+		if !ok {
+			return
+		}
+		if explicit {
+			mode = "dc"
+		} else {
+			mode = "ac"
+		}
+	case "ChargerPhases":
+		phases, ok := numberFromJSONValue(event.Value)
+		if !ok || math.IsNaN(phases) || math.IsInf(phases, 0) || math.Trunc(phases) != phases {
+			return
+		}
+		if phases == 0 {
+			mode = "dc"
+		} else if phases >= 1 && phases <= 3 {
+			mode = "ac"
+		} else {
+			return
+		}
+	}
+	if mode != "" {
+		m.appendChargePoint(telemetryChargePoint{
+			ObservedAt: event.ObservedAt, ChargeMode: mode, ChargeModeField: event.FieldName,
+		})
+	}
 }
 
 func (m *telemetrySessionMachine) applyChargingEnergy(event telemetrySessionEvent) {
@@ -674,8 +703,8 @@ func (m *telemetrySessionMachine) applyChargingEnergy(event telemetrySessionEven
 	delta := value - *m.chargeEnergyStart
 	if !isFiniteChargeCounterDelta(delta) {
 		// Persist the reset sample itself, including a same-timestamp reset.
-        // Recomputing after completion or database restart must see this evidence.
-        m.appendChargePoint(telemetryChargePoint{ObservedAt: event.ObservedAt, BatteryCounter: &value})
+		// Recomputing after completion or database restart must see this evidence.
+		m.appendChargePoint(telemetryChargePoint{ObservedAt: event.ObservedAt, BatteryCounter: &value})
 		m.charge.EnergyAdded = nil
 		m.chargeEnergyField = "invalid_dc"
 		m.chargeEnergyStart = nil
@@ -697,11 +726,67 @@ func (m *telemetrySessionMachine) applyChargeBatteryLevel(event telemetrySession
 	m.appendChargePoint(telemetryChargePoint{ObservedAt: event.ObservedAt, BatteryLevel: &level})
 }
 
+func isChargeSensorField(field string) bool {
+	switch field {
+	case "OutsideTemp", "ChargeAmps", "PackVoltage", "PackCurrent":
+		return true
+	}
+	return false
+}
+
+func (m *telemetrySessionMachine) applyChargeSensorObservation(event telemetrySessionEvent) {
+	if m.charge == nil || event.ObservedAt.Before(m.charge.StartAt) {
+		return
+	}
+	if event.SampleConflict {
+		for i := range m.charge.ChargePoints {
+			prior := &m.charge.ChargePoints[i]
+			if prior.SampleField == event.FieldName && prior.ObservedAt.UTC().Truncate(time.Microsecond).Equal(event.ObservedAt.UTC().Truncate(time.Microsecond)) {
+				prior.SampleConflict = true
+			}
+		}
+	}
+	value, ok := numberFromJSONValue(event.Value)
+	if !ok || math.IsNaN(value) || math.IsInf(value, 0) {
+		return
+	}
+	point := telemetryChargePoint{ObservedAt: event.ObservedAt, SampleField: event.FieldName, SampleSource: "telemetry_mqtt", SampleTimeBasis: "collector_received_at", SampleConflict: event.SampleConflict}
+	switch event.FieldName {
+	case "OutsideTemp":
+		if value < -60 || value > 80 {
+			return
+		}
+		point.OutsideTemp = &value
+		point.SampleUnit = "C"
+	case "ChargeAmps":
+		if value < 0 || value > 1000 {
+			return
+		}
+		point.ACInputCurrent = &value
+		point.SampleUnit = "A"
+	case "PackVoltage":
+		if value < 0 || value > 1500 {
+			return
+		}
+		point.PackVoltage = &value
+		point.SampleUnit = "V"
+	case "PackCurrent":
+		if value < -3000 || value > 3000 {
+			return
+		}
+		point.PackCurrent = &value
+		point.SampleUnit = "A"
+	default:
+		return
+	}
+	m.appendChargePoint(point)
+}
+
 func (m *telemetrySessionMachine) appendChargePoint(point telemetryChargePoint) {
 	if m.charge == nil || point.ObservedAt.IsZero() {
 		return
 	}
-	if point.BatteryLevel == nil && point.EnergyAdded == nil && point.BatteryCounter == nil && point.ACInputCounter == nil && point.ChargeMode == "" && point.ChargerPower == nil && point.Latitude == nil && point.OutsideTemp == nil {
+	if point.BatteryLevel == nil && point.EnergyAdded == nil && point.BatteryCounter == nil && point.ACInputCounter == nil && point.ChargeMode == "" && point.ChargerPower == nil && point.Latitude == nil && point.OutsideTemp == nil && point.ACInputCurrent == nil && point.PackVoltage == nil && point.PackCurrent == nil {
 		return
 	}
 	m.charge.ChargePoints = append(m.charge.ChargePoints, point)
@@ -801,18 +886,22 @@ func (m *telemetrySessionMachine) complete(session *telemetrySession) {
 	if session.Source == "" {
 		session.Source = "telemetry_mqtt"
 	}
-    if session.Kind == "charge" && session.Source == "telemetry_mqtt" {
-        // The old non-null session scalar must never retain a pre-reset or
-        // partial-window delta after completion. It is a projection of the
-        // qualified whole-session battery-side counter, including valid zero.
-        contract := completedSessionEnergyContract(*session)
-        battery, _ := contract["battery_input"].(map[string]any)
-        if battery != nil && battery["quality"] == "reported" {
-            if value, ok := battery["value_kwh"].(float64); ok && isFiniteChargeCounterDelta(value) {
-                session.EnergyAdded = &value
-            } else { session.EnergyAdded = nil }
-        } else { session.EnergyAdded = nil }
-    }
+	if session.Kind == "charge" && session.Source == "telemetry_mqtt" {
+		// The old non-null session scalar must never retain a pre-reset or
+		// partial-window delta after completion. It is a projection of the
+		// qualified whole-session battery-side counter, including valid zero.
+		contract := completedSessionEnergyContract(*session)
+		battery, _ := contract["battery_input"].(map[string]any)
+		if battery != nil && battery["quality"] == "reported" {
+			if value, ok := battery["value_kwh"].(float64); ok && isFiniteChargeCounterDelta(value) {
+				session.EnergyAdded = &value
+			} else {
+				session.EnergyAdded = nil
+			}
+		} else {
+			session.EnergyAdded = nil
+		}
+	}
 	session.QualityState, session.QualityReason = classifyTelemetrySession(*session)
 	session.CompletionKey = sessionCompletionKey(*session)
 	m.completed = append(m.completed, *cloneTelemetrySession(session))
@@ -870,12 +959,17 @@ func cloneTelemetryChargePoints(values []telemetryChargePoint) []telemetryCharge
 		copyValue.EnergyAdded = cloneFloat(value.EnergyAdded)
 		copyValue.BatteryCounter = cloneFloat(value.BatteryCounter)
 		copyValue.ACInputCounter = cloneFloat(value.ACInputCounter)
-        if value.EnergyContract != nil {
-            copyValue.EnergyContract = make(map[string]any, len(value.EnergyContract))
-            for key, metric := range value.EnergyContract { copyValue.EnergyContract[key] = metric }
-        }
+		if value.EnergyContract != nil {
+			copyValue.EnergyContract = make(map[string]any, len(value.EnergyContract))
+			for key, metric := range value.EnergyContract {
+				copyValue.EnergyContract[key] = metric
+			}
+		}
 		copyValue.ChargerPower = cloneFloat(value.ChargerPower)
 		copyValue.OutsideTemp = cloneFloat(value.OutsideTemp)
+		copyValue.ACInputCurrent = cloneFloat(value.ACInputCurrent)
+		copyValue.PackVoltage = cloneFloat(value.PackVoltage)
+		copyValue.PackCurrent = cloneFloat(value.PackCurrent)
 		copyValue.Latitude = cloneFloat(value.Latitude)
 		copyValue.Longitude = cloneFloat(value.Longitude)
 		result = append(result, copyValue)
@@ -972,6 +1066,7 @@ type telemetryMemoryStore struct {
 	machines        map[telemetryKey]*telemetrySessionMachine
 	completed       map[telemetryKey][]telemetrySession
 	pairings        map[telemetryKey]telemetryPairing
+	controlEvents   map[string]telemetryControlEvent
 	startedAt       map[telemetryKey]time.Time
 	archiveBindings map[string]archiveBinding
 	nextPublicID    int
@@ -1026,6 +1121,12 @@ func (s *telemetryMemoryStore) ingestLocked(record telemetryRecord, stopDebounce
 		current, exists := s.latest[key][record.FieldName]
 		valueHash := hashTelemetryValue(record.Value)
 		if exists && !record.ObservedAt.After(current.ObservedAt) {
+			if isChargeSensorField(record.FieldName) && record.ObservedAt.Equal(current.ObservedAt) && current.ValueHash != valueHash {
+				if machine := s.machines[key]; machine != nil {
+					machine.apply(telemetrySessionEvent{FieldName: record.FieldName, Value: record.Value, ObservedAt: record.ObservedAt, EventID: record.EventID, SampleConflict: true})
+					accepted++
+				}
+			}
 			continue
 		}
 		s.latest[key][record.FieldName] = telemetryLatestValue{FieldName: record.FieldName, Value: record.Value, ValueHash: valueHash, ObservedAt: record.ObservedAt, Source: record.Source, EventID: record.EventID}

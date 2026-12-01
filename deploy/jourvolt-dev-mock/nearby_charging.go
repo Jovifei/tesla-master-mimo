@@ -293,6 +293,7 @@ func (a *app) nearbyChargingSites(w http.ResponseWriter, r *http.Request, userID
 		}})
 		return
 	}
+	var fleetErr error
 	if provider, ok := a.provider.(nearbyChargingProvider); ok {
 		sites, err := provider.NearbyChargingSites(r.Context(), userID, carID)
 		if err == nil {
@@ -305,8 +306,8 @@ func (a *app) nearbyChargingSites(w http.ResponseWriter, r *http.Request, userID
 			}})
 			return
 		}
-		// A Fleet account without the nearby-charging scope, or a transient
-		// Fleet failure, both fall through to the configured POI provider.
+		// A configured POI provider may still supply nearby sites.
+		fleetErr = err
 	}
 	if strings.TrimSpace(a.amapKey) != "" && hasLocation {
 		sites, err := amapNearbyChargingSites(r.Context(), a.amapKey, latitude, longitude)
@@ -321,6 +322,10 @@ func (a *app) nearbyChargingSites(w http.ResponseWriter, r *http.Request, userID
 			"sites": []chargingSite{},
 			"meta":  map[string]any{"source": "amap_unavailable", "reason": "amap_query_failed"},
 		}})
+		return
+	}
+	if fleetErr != nil && !errors.Is(fleetErr, errNearbyUnsupported) && !errors.Is(fleetErr, errNotConfigured) {
+		a.providerError(w, fleetErr)
 		return
 	}
 	reason := "nearby_requires_fleet_or_amap_key"

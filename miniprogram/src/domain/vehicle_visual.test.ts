@@ -35,6 +35,16 @@ it.each([
   expect(plan.assetKey).toBe(key); expect(plan.assetPath).toMatch(new RegExp(`/images/${key}\\.png$`))
   expect(plan.packageName).toMatch(/^vehicle-assets-\d+$/); expect(plan.quality).not.toBe('unknown')
 })
+it.each([
+  ['珍珠白', 'my_PPSW_WY19B'],
+  ['黑色', 'my_PBSB_WY19B'],
+  ['深蓝', 'my_PPSB_WY19B'],
+])('matches the exact Chinese paint label %s to its existing model asset', (exteriorColor, assetKey) => {
+  const plan = resolveVehicleVisual({ model: 'Y', exteriorColor, wheelType: 'Gemini19' })
+  expect(plan.assetKey).toBe(assetKey)
+  expect(plan.quality).toBe('matched')
+})
+
 it('uses wheel variants instead of one image per model, while labelling an unavailable wheel fallback', () => {
   const first = resolveVehicleVisual({ model: 'Y', exteriorColor: 'PPSB', wheelType: 'Gemini19' })
   const second = resolveVehicleVisual({ model: 'Y', exteriorColor: 'PPSB', wheelType: 'Induction20' })

@@ -1,6 +1,6 @@
 .analysis-page {
-  padding: 32rpx;
-  padding-bottom: calc(32rpx + env(safe-area-inset-bottom));
+  padding: 24rpx;
+  padding-bottom: calc(24rpx + env(safe-area-inset-bottom));
   box-sizing: border-box;
 
   .app-toolbar {
@@ -53,7 +53,7 @@
     background: var(--apple-surface);
     border: 1rpx solid var(--apple-separator);
     color: var(--apple-label-secondary);
-    font-size: 26rpx;
+    font-size: var(--type-body);
     border-radius: 999rpx;
     line-height: 1.4;
     &::after { border: 0; }
@@ -62,7 +62,7 @@
     color: var(--apple-label-primary);
     background: var(--apple-teal-soft);
     border-color: var(--apple-label-primary);
-    font-weight: 600;
+    font-weight: var(--type-weight-emphasis);
   }
   .analysis-date-range {
     display: flex;
@@ -71,14 +71,14 @@
     align-items: center;
     flex-wrap: wrap;
     picker {
-      font-size: 26rpx;
+      font-size: var(--type-body);
       color: var(--apple-label-secondary);
     }
   }
   .analysis-coverage {
     padding: 16rpx 0 20rpx;
     color: var(--apple-label-secondary);
-    font-size: 26rpx;
+    font-size: var(--type-caption);
     line-height: 1.5;
     > text { display: block; overflow-wrap: anywhere; }
   }
@@ -94,7 +94,7 @@
     gap: 16rpx;
     align-items: center;
     margin-top: 20rpx;
-    font-size: 26rpx;
+    font-size: var(--type-body);
     text { overflow-wrap: anywhere; }
   }
   .analysis-bar-track {
@@ -130,7 +130,7 @@
   .analysis-curve-route {
     display: block;
     font-size: 28rpx;
-    font-weight: 600;
+    font-weight: var(--type-weight-emphasis);
     line-height: 1.5;
     overflow-wrap: anywhere;
   }
@@ -150,16 +150,16 @@
   }
   .analysis-curve-kpi-label {
     color: #6b7280;
-    font-size: 22rpx;
+    font-size: var(--type-caption);
   }
   .analysis-curve-kpi-value {
     margin-top: 6rpx;
-    font-size: 24rpx;
-    font-weight: 600;
+    font-size: var(--type-metric);
+    font-weight: var(--type-weight-emphasis);
     line-height: 1.35;
   }
   .analysis-curve-kpi-unit {
-    font-size: 20rpx;
+    font-size: var(--type-caption);
     font-weight: 400;
   }
   .analysis-curve-expand {
@@ -201,7 +201,7 @@
   .analysis-cursor {
     display: block;
     color: #157a86;
-    font-size: 26rpx;
+    font-size: 28rpx;
     line-height: 1.5;
   }
   .calendar-week, .analysis-calendar {
@@ -211,7 +211,7 @@
   }
   .calendar-week {
     text-align: center;
-    font-size: 26rpx;
+    font-size: 28rpx;
     color: #6b7280;
     margin: 24rpx 0 16rpx;
   }
@@ -220,7 +220,7 @@
     padding: 16rpx 0;
     border: 1rpx solid #e9edf2;
     background: #f5f7f9;
-    font-size: 26rpx;
+    font-size: 28rpx;
     line-height: 1.5;
     border-radius: 14rpx;
     &::after { border: none; }
@@ -228,9 +228,9 @@
   }
   .calendar-distance {
     color: #157a86;
-    font-size: 22rpx;
+    font-size: var(--type-caption);
     overflow-wrap: anywhere;
-    font-weight: 600;
+    font-weight: var(--type-weight-emphasis);
   }
   .timeline-event {
     border-left: 6rpx solid #157a86;
@@ -244,7 +244,7 @@
     gap: 20rpx;
     flex-wrap: wrap;
     padding: 16rpx 0;
-    font-weight: 600;
+    font-weight: var(--type-weight-emphasis);
     font-size: 28rpx;
   }
   .timeline-date {

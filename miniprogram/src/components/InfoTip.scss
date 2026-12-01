@@ -1,0 +1,19 @@
+.info-tip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 36rpx;
+  min-width: 36rpx;
+  height: 36rpx;
+  padding: 0;
+  margin: 0 8rpx;
+  border: 1rpx solid var(--apple-separator, #d5d7db);
+  border-radius: 50%;
+  background: transparent;
+  color: var(--apple-label-secondary, #6b7280);
+  font-size: 22rpx;
+  line-height: 1;
+  vertical-align: middle;
+  &::after { border: 0; }
+}

@@ -173,15 +173,17 @@ function rawCharge(row: PlannedCharge, withSamples = false): RawCharge {
     latitude: 30.281, longitude: 119.991,
     charger_power: row.dc ? Math.round(between(96, 138)) : 7,
     charge_type: row.dc ? 'dc' : 'ac', fast_charger_present: row.dc,
-    charger_phases: row.dc ? null : 3,
+    charger_phases: row.dc ? null : 1,
     source: 'mock_fixture', quality_state: 'observed', quality_reason: 'mock_fixture_observed',
     battery_details: { start_battery_level: row.socStart, end_battery_level: row.socEnd },
     energy_contract: { version: 1, charge_mode: row.dc ? 'dc' : 'ac', charge_mode_evidence: 'mock_fixture_boundary_modes',
       battery_input: { value_kwh: row.kwhAdded, unit: 'kWh', method: 'session_counter_delta', measurement_point: 'battery_input', source: 'mock_fixture', quality: 'reported', start_date: iso(row.start), end_date: iso(row.end), coverage_kind: 'endpoints', coverage_ratio: 1, coverage_seconds: Math.round((row.end - row.start) / 1000) } },
     ...(withSamples ? { charge_details: Array.from({ length: 21 }, (_, index) => {
       const ratio = index / 20, date = iso(row.start + (row.end - row.start) * ratio)
+      const powerKw = row.dc ? round1(95 - 45 * ratio) : 7
+      const voltageV = row.dc ? 400 : 230
       return index % 2 === 0 ? { date, battery_level: Math.round(row.socStart + (row.socEnd - row.socStart) * ratio) }
-        : { date, charger_details: { charger_power: row.dc ? round1(95 - 45 * ratio) : 7 } }
+        : { date, charger_details: { charger_power: powerKw, charger_voltage: voltageV, charger_actual_current: round1(powerKw * 1000 / voltageV) } }
     }) } : {}),
   }
 }
@@ -255,9 +257,24 @@ export function mockRequest(path: string, enabled: boolean = MOCK_FIXTURE_ENABLE
   if (path === `${carPrefix}/data-readiness`) return { data: readiness }
   if (path === `${carPrefix}/telemetry/pairing`) return { data: { status: 'paired', source: 'mock_fixture' } }
   if (path === `${carPrefix}/charges/current`) return { data: { charge: null } }
+  const socHistory = new RegExp(`^${carPrefix}/soc-history\\?days=(7|30)$`).exec(path)
+  if (socHistory) {
+    const days = Number(socHistory[1]), end = Date.now(), start = end - days * 86400000
+    const lastHour = Math.floor(end / 3600000) * 3600000
+    const samples = Array.from({ length: days * 24 }, (_, index) => ({
+      observed_at: iso(lastHour - (days * 24 - index - 1) * 3600000),
+      soc_percent: 68 + Math.round(Math.sin(index / 5) * 4), source: 'mock_fixture', time_basis: 'synthetic',
+      origin: 'telemetry_observation', precision: 'reported_percent', quality: 'observed',
+    }))
+    return { data: { ...vehicleKeys, samples, meta: { days, unit: 'percent', aggregation: 'last_observation_per_utc_hour',
+      window_start: iso(start), window_end: iso(end), conflict_hours: 0, partial: false, rejected_charge_points: 0,
+      rejected_charge_sessions: 0, reason: null } } }
+  }
   // Analysis endpoints (analysis_api.ts shapes). car_id/vehicle_uid satisfy assertVehicle.
   if (path === `${carPrefix}/battery-health`) return { data: { ...vehicleKeys, source: 'mock_fixture', battery_health: { ...vehicleKeys,
     max_range: 298, current_range: 289, max_capacity: 60, current_capacity: currentCapacityFor(END), rated_efficiency: 142, battery_health_percentage: 99.3 },
+    capacity_history: Array.from({ length: 8 }, (_, index) => ({ started_at: iso(END - index * 3 * 86400000), capacity_kwh: 59.7 + index * .08 })),
+    capacity_history_meta: { unit: 'kWh', source: 'teslamate_archive', method: 'charge_energy_delta_over_soc_delta', quality_state: 'derived', time_basis: 'session_started_at' },
     units: { unit_of_length: 'km' } } }
   if (/^\/api\/v1\/cars\/\d+\/updates\?page=(\d+)&show=20$/.test(path)) {
     const updates = [

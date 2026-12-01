@@ -240,7 +240,7 @@ describe('bounded history cache payload', () => {
     const items = Array.from({ length: 500 }, (_, id) => ({ id: String(id), address: '汉😀'.repeat(600),
       positions: Array(1000).fill({ latitude: 1 }), energyReceipt: { drive_details: { positions: [1, 2], duration: 10 }, source: 'telemetry_mqtt' } }))
     expect(historyUtf8Bytes('汉😀')).toBe(7)
-    expect(writeHistoryCache(store, key, items)).toBe(true)
+    expect(writeHistoryCache(store, key, items)).toBe(false)
     expect(historyUtf8Bytes(JSON.stringify(store.values.get(key)))).toBeLessThanOrEqual(HISTORY_CACHE_MAX_BYTES)
     const read = readHistoryCache<Record<string, unknown>>(store, key)
     expect(read.length).toBeGreaterThan(0)
@@ -272,4 +272,35 @@ it('a normal code upgrade keeps a valid legacy archive above the new-cache reser
   const before = JSON.stringify(original)
   expect(writeHistoryCache(store, key, [...original.items, { id: 'growth', address: 'new' }])).toBe(false)
   expect(JSON.stringify(store.values.get(key))).toBe(before)
+})
+
+
+it('fits a bounded history response into the remaining shared budget without removing another account cache', () => {
+  const store = storage(), key = historyCacheKey('drives', 'a', 'uid', 'https://api.example.test')
+  const otherKey = historyCacheKey('drives', 'b', 'other', 'https://api.example.test')
+  const other = { payload: 'x'.repeat(660 * 1024) }
+  store.setStorageSync(otherKey, other)
+  const rows = Array.from({ length: 20 }, (_, i) => ({ id: String(i + 1), startAddress: 'place'.repeat(150) }))
+  expect(writeHistoryCache(store, key, rows)).toBe(false)
+  const saved = readHistoryCache<{ id: string }>(store, key)
+  expect(saved.length).toBeGreaterThan(0)
+  expect(saved.length).toBeLessThan(rows.length)
+  expect(store.values.get(otherKey)).toBe(other)
+})
+
+it('preserves an existing local-only row when newer online summaries fill the cache', () => {
+  const store = storage(), key = historyCacheKey('drives', 'a', 'uid', 'https://api.example.test')
+  const onlyLocal = { id: 'local-1', source: 'local_import', startDate: '2025-01-01T00:00:00Z' }
+  expect(writeHistoryCache(store, key, [onlyLocal])).toBe(true)
+  const before = store.values.get(key)
+  const online = Array.from({ length: 500 }, (_, id) => ({ id: String(id), source: 'telemetry_mqtt', startDate: '2026-11-01T00:00:00Z' }))
+  expect(writeHistoryCache(store, key, online)).toBe(false)
+  expect(store.values.get(key)).toBe(before)
+})
+
+it('does not report an empty saved history as success when every record exceeds the remaining capacity', () => {
+  const store = storage(), key = historyCacheKey('drives', 'a', 'uid', 'https://api.example.test')
+  store.setStorageSync('matelink.history.other-scope', { payload: 'x'.repeat(672 * 1024) })
+  expect(writeHistoryCache(store, key, [{ id: '1', startAddress: 'x'.repeat(4096) }])).toBe(false)
+  expect(store.values.has(key)).toBe(false)
 })

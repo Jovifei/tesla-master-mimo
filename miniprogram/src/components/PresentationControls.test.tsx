@@ -1,7 +1,7 @@
 import React from 'react'
 import TestRenderer, { act } from 'react-test-renderer'
 import { afterEach, expect, it, vi } from 'vitest'
-import { chargeCellPaint, activityLevel, calendarHistoryGroups, daySwipeTarget, civilDay, historyDayGroups, normalizeAppearance, verticalDayTarget } from '../domain/ui_presentation'
+import { chargeCellPaint, activityLevel, calendarHistoryGroups, dayCaption, daySwipeTarget, civilDay, historyDayGroups, normalizeAppearance, verticalDayTarget } from '../domain/ui_presentation'
 
 const storage = vi.hoisted(() => ({ values: new Map<string, unknown>(), writes: [] as string[], fail: false }))
 vi.mock('@tarojs/components', () => ({ View: 'view', Text: 'text', Button: 'button', Switch: 'switch', ScrollView: 'scroll-view' }))
@@ -18,6 +18,28 @@ const groups = historyDayGroups([
   { key: 'd2', date: '2026-11-08' }, { key: 'd3', date: '2026-11-07' },
 ], row => row.date)
 function render(scope = 'A') { return <VerticalDayStack groups={groups} scopeKey={scope}>{group => <span>{group.items.map(item => item.key).join(',')}</span>}</VerticalDayStack> }
+it('labels relative days and valid calendar dates with the weekday without inventing invalid dates', () => {
+  const now = new Date(2026, 11, 31, 12)
+  expect(dayCaption('2026-12-31', now)).toBe('今天 · 2026-12-31 · 周四')
+  expect(dayCaption('2026-12-30', now)).toBe('昨天 · 2026-12-30 · 周三')
+  expect(dayCaption('2026-12-29', now)).toBe('前天 · 2026-12-29 · 周二')
+  expect(dayCaption('2027-01-01', now)).toBe('明天 · 2027-01-01 · 周五')
+  expect(dayCaption('2026-12-28', now)).toBe('2026-12-28 · 周一')
+  expect(dayCaption('2026-02-30', now)).toBe('日期待确认')
+  expect(dayCaption('unknown', now)).toBe('日期待确认')
+})
+it('shows relative date and weekday in the selected heading and date card', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date(2026, 10, 27, 12))
+  try {
+    const days = historyDayGroups([{ date: '2026-11-27' }, { date: '2026-11-28' }], row => row.date)
+    await act(async () => { tree = TestRenderer.create(<VerticalDayStack groups={days} scopeKey="date" initialKey="2026-11-27">{() => null}</VerticalDayStack>) })
+    expect(tree!.root.findByProps({ className: 'day-stack-heading-row' }).findByProps({ className: 'section-title' }).children.join('')).toBe('今天 · 2026-11-27 · 周五')
+    const dates = tree!.root.findAllByProps({ className: 'day-stack-date' })
+    expect(dates.some(node => String(node.props.ariaLabel).includes('明天 · 2026-11-28 · 周六'))).toBe(true)
+    expect(JSON.stringify(tree!.toJSON())).toContain('今天 · 周五')
+  } finally { vi.useRealTimers() }
+})
 afterEach(async () => { if (tree) await act(async () => tree!.unmount()); tree = null; storage.fail = false; writeAppearance({ palette: 'neutral', reducedMotion: false, dayAxis: 'horizontal' }); storage.values.clear(); storage.writes = [] })
 it('defaults to C, accepts only A/C and preserves valid zero/unknown levels', () => {
   expect(normalizeAppearance(null)).toEqual({ palette: 'neutral', reducedMotion: false, dayAxis: 'horizontal' })

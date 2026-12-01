@@ -9,7 +9,7 @@ import type { Drive } from '../services/types'
 it('renders large value and complete smaller unit independently, including zero/negative/unknown', () => {
   for (const value of [0, -16.4, null, undefined]) {
     const tree = renderer.create(<MetricValue label="平均能耗" value={value} unit="kWh/100km" icon="energy" negative={value != null && value < 0} />)
-    expect(tree.root.findByProps({ className: 'metric-value' }).children.join('')).toBe(value == null ? '暂无数据' : String(value))
+    expect(tree.root.findByProps({ className: 'metric-value' }).children.join('')).toBe(value == null ? '—' : String(value))
     if (value == null) {
       expect(tree.root.findAllByProps({ className: 'metric-unit' })).toHaveLength(0)
       expect(tree.root.findByProps({ className: 'metric' }).props.ariaLabel).not.toContain('kWh/100km')
@@ -25,10 +25,21 @@ it('renders large value and complete smaller unit independently, including zero/
 
 it('does not append a measurement unit when the metric is unavailable', () => {
   const tree = renderer.create(<MetricValue label="最高速度" value={null} unit="km/h" icon="speed" />)
-  expect(tree.root.findByProps({ className: 'metric-value' }).children.join('')).toBe('暂无数据')
+  expect(tree.root.findByProps({ className: 'metric-value' }).children.join('')).toBe('—')
   expect(tree.root.findAllByProps({ className: 'metric-unit' })).toHaveLength(0)
   expect(tree.root.findByProps({ className: 'metric' }).props.ariaLabel).toBe('最高速度 暂无数据')
   tree.unmount()
+})
+
+it('supports a compact missing value without changing a real zero', () => {
+  const missing = renderer.create(<MetricValue label="最高速度" value={null} unit="km/h" unavailableLabel="—" />)
+  expect(missing.root.findByProps({ className: 'metric-value' }).children.join('')).toBe('—')
+  expect(missing.root.findByProps({ className: 'metric' }).props.ariaLabel).toBe('最高速度 暂无数据')
+  expect(missing.root.findAllByProps({ className: 'metric-unit' })).toHaveLength(0)
+  missing.unmount()
+  const zero = renderer.create(<MetricValue label="最高速度" value={0} unit="km/h" unavailableLabel="—" />)
+  expect(zero.root.findByProps({ className: 'metric' }).props.ariaLabel).toBe('最高速度 0 km/h')
+  zero.unmount()
 })
 
 it('formats SOC ranges cleanly with arrows and dashes', () => {
@@ -84,12 +95,15 @@ it('puts the selected unit on each actual chart value, including genuine zero', 
   tree.unmount()
 })
 
-it('matches the App telemetry cell hierarchy: icon, number/unit, then label', () => {
+it('keeps the telemetry number and its unit together under the heading', () => {
   const tree = renderer.create(<MetricValue label="距离" value={10} unit="km" icon="distance" presentation="telemetry" />)
   const root = tree.root.findByProps({ className: 'metric' })
   expect(root.children.filter(child => typeof child !== 'string').map(child => child.props.className)).toEqual([
-    'metric-heading', 'metric-value ', 'metric-unit',
+    'metric-heading', 'metric-reading',
   ])
+  const reading = tree.root.findByProps({ className: 'metric-reading' })
+  expect(reading.findByProps({ className: 'metric-value ' }).children.join('')).toBe('10')
+  expect(reading.findByProps({ className: 'metric-unit' }).children.join('')).toBe('km')
   expect(tree.root.findByProps({ className: 'metric-heading' }).findAllByProps({ className: 'metric-label' })).toHaveLength(1)
   tree.unmount()
 })

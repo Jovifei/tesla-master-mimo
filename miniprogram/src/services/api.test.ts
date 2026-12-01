@@ -631,3 +631,14 @@ describe('MateLink API transport', () => {
     await expect(api.matelinkApi.getCurrentCharge(11)).rejects.toMatchObject({ code: 'history_unavailable' })
   })
 })
+
+
+it('keeps a verified adjacent-drive charging-location qualification separate from a directly reported coordinate', async () => {
+  const { normalizeCharge } = await import('./api')
+  const raw = { charge_id: 10, start_date: '2026-11-30T01:00:00Z', end_date: '2026-11-30T02:00:00Z', latitude: 39.9, longitude: 116.4,
+    location_inferred: true, location_source: 'adjacent_drive_endpoint' }
+  expect(normalizeCharge(raw)?.locationInferred).toBe(true)
+  expect(normalizeCharge({ ...raw, location_inferred: false })?.locationInferred).toBeUndefined()
+  expect(normalizeCharge({ ...raw, location_source: 'unverified' })?.locationInferred).toBeUndefined()
+  expect(normalizeCharge({ ...raw, longitude: null })?.locationInferred).toBeUndefined()
+})

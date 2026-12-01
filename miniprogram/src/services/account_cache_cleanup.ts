@@ -1,7 +1,9 @@
 import { readTariff, tariffKey } from '../domain/tariff'
 import { validTpmsProfile } from '../domain/tpms_alerts'
 import { validVehicleAppearance } from './vehicle_appearance'
+import { clearNearbyCachesForAccount } from './nearby_cache'
 import type { WechatStorage } from './session'
+export { clearNearbyCachesForAccount } from './nearby_cache'
 
 const encode = (value: string) => encodeURIComponent(value).replace(/\./g, '%2E')
 const record = (value: unknown): Record<string, unknown> | null => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null
@@ -9,9 +11,45 @@ function component(value: string): boolean {
   try { return Boolean(value) && !value.includes('.') && encode(decodeURIComponent(value)) === value } catch { return false }
 }
 
+/** Clear only exact owned SOC cache envelopes; other account data is retained on logout. */
+export function clearSocHistoryCachesForAccount(storage: Pick<WechatStorage, 'getStorageSync' | 'getStorageInfoSync' | 'removeStorageSync'>, user: string, origin: string): void {
+  if (!user.trim() || !/^https:\/\/[a-z0-9.-]+(?::443)?$/i.test(origin)) return
+  const prefix = `matelink.soc-history.v1.${encode(origin)}.${encode(user)}.`
+  let keys: string[]
+  try { keys = storage.getStorageInfoSync?.().keys ?? [] } catch { return }
+  for (const key of keys) {
+    try {
+      if (!key.startsWith(prefix)) continue
+      const suffix = key.slice(prefix.length).split('.')
+      if (suffix.length !== 2 || !component(suffix[0]) || !['7', '30'].includes(suffix[1])) continue
+      const value = record(storage.getStorageSync(key)), history = record(value?.history), meta = record(history?.meta)
+      if (value?.schema !== 1 || value.scope !== key || !history || !meta || !Array.isArray(history.samples) ||
+        !Number.isSafeInteger(history.car_id) || (history.car_id as number) <= 0 || meta.days !== Number(suffix[1]) ||
+        meta.unit !== 'percent' || meta.aggregation !== 'last_observation_per_utc_hour') continue
+      storage.removeStorageSync(key)
+    } catch { /* Preserve unreadable records and continue. */ }
+  }
+}
+
+/** Remove only canonical envelopes owned by this account and origin. */
+export function clearLastObservationCachesForAccount(storage: Pick<WechatStorage, 'getStorageSync' | 'getStorageInfoSync' | 'removeStorageSync'>, user: string, origin: string): void {
+  if (!user.trim() || !/^https:\/\/[a-z0-9.-]+(?::443)?$/i.test(origin)) return
+  const prefix = `matelink.last-observations.v1.${encode(origin)}.${encode(user)}.`
+  let keys: string[]
+  try { keys = storage.getStorageInfoSync?.().keys ?? [] } catch { return }
+  for (const key of keys) try {
+    if (!key.startsWith(prefix) || !component(key.slice(prefix.length))) continue
+    const value = record(storage.getStorageSync(key)), history = record(value?.history)
+    if (value?.schema === 1 && value.scope === key && history && Number.isSafeInteger(history.car_id) && record(history.fields)) storage.removeStorageSync(key)
+  } catch { /* Preserve unreadable envelopes. */ }
+}
+
 /** Only called after a server-confirmed deletion and current epoch/account check. Logout never calls this. */
 export function clearNewAccountCaches(storage: Pick<WechatStorage, 'getStorageSync' | 'getStorageInfoSync' | 'removeStorageSync'>, user: string, origin: string): void {
   if (!user.trim() || !/^https:\/\/[a-z0-9.-]+(?::443)?$/i.test(origin)) return
+  clearSocHistoryCachesForAccount(storage, user, origin)
+  clearLastObservationCachesForAccount(storage, user, origin)
+  clearNearbyCachesForAccount(storage, user, origin)
   const owner = `${encode(origin)}.${encode(user)}.`, tariff = tariffKey(user, origin)
   let keys: string[]
   try { keys = storage.getStorageInfoSync?.().keys ?? [] } catch { return }

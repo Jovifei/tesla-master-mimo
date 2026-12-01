@@ -8,6 +8,8 @@ const apiBaseUrl = process.env.TARO_APP_API_BASE_URL || 'https://api.teslalink.j
 // Compile-time constant: mini-program runtime has no process global; a bare
 // process.env reference would throw at module load and blank every page.
 const mockFixture = process.env.TARO_APP_MOCK_FIXTURE === 'true' ? 'true' : 'false'
+const requestedBuildId = process.env.TARO_APP_BUILD_ID ?? ''
+const buildId = requestedBuildId.length === 64 && /^[0-9a-f]{64}$/i.test(requestedBuildId) ? requestedBuildId : ''
 const appVersion = JSON.parse(readFileSync(resolve(process.cwd(), 'package.json'), 'utf8')).version as string
 const sourceRevision = (() => {
   try {
@@ -56,6 +58,7 @@ export default defineConfig({
     'process.env.TARO_APP_MOCK_FIXTURE': JSON.stringify(mockFixture),
     'process.env.TARO_APP_MINIPROGRAM_VERSION': JSON.stringify(appVersion),
     'process.env.TARO_APP_SOURCE_REVISION': JSON.stringify(sourceRevision),
+    'process.env.TARO_APP_BUILD_ID': JSON.stringify(buildId),
   },
   mini: {
     postcss: {

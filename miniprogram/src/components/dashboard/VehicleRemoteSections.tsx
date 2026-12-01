@@ -1,6 +1,7 @@
 import { Button, Input, Slider, Text, View } from '@tarojs/components'
 import { useState } from 'react'
-import type { CarStatus, ChargingSite, VehiclePlace } from '../../services/types'
+import Taro from '@tarojs/taro'
+import type { CarStatus, ChargingSite, NearbyChargingData, VehiclePlace } from '../../services/types'
 import {
   commandErrorMessage,
   commandLabel,
@@ -20,20 +21,6 @@ export type CommandOutcome = {
   errorClass?: string
 }
 
-/** The server explains why a nearby response is empty; never hide that reason. */
-function nearbyReasonText(reason: string | null | undefined): string {
-  switch (reason) {
-    case 'nearby_requires_fleet_or_amap_key':
-      return '服务端未开通 Fleet 附近充电能力，也未配置高德 Web 服务 Key。配置其中一项后即可查询附近充电站。'
-    case 'nearby_requires_vehicle_location':
-      return '车辆当前位置未知，无法按位置查询附近充电站。'
-    case 'amap_query_failed':
-      return '高德充电站查询失败，请稍后重试。'
-    default:
-      return '车辆附近暂无可显示的充电站。'
-  }
-}
-
 export type VehicleRemoteSectionsProps = {
   carId: number
   status: CarStatus
@@ -45,6 +32,7 @@ export type VehicleRemoteSectionsProps = {
 
   nearbySites: ChargingSite[] | null
   nearbySource: string | null
+  nearbyMeta?: NearbyChargingData['meta']
   nearbyReason?: string | null
   nearbyLoading: boolean
   nearbyError: boolean
@@ -62,6 +50,7 @@ export type VehicleRemoteSectionsProps = {
   /** The App dashboard puts the four status chips inside the vehicle card and
    * has no separate control card; keep the section available for other hosts. */
   showControlCard?: boolean
+  showPlaces?: boolean
 }
 
 export default function VehicleRemoteSections({
@@ -74,6 +63,7 @@ export default function VehicleRemoteSections({
   onDismissOutcome,
   nearbySites,
   nearbySource,
+  nearbyMeta,
   nearbyReason,
   nearbyLoading,
   nearbyError,
@@ -88,6 +78,7 @@ export default function VehicleRemoteSections({
   onSaveFrequentPlace,
   onDeletePlace,
   showControlCard = true,
+  showPlaces = true,
 }: VehicleRemoteSectionsProps) {
   const [unlockConfirmOpen, setUnlockConfirmOpen] = useState(false)
   const [climateModalOpen, setClimateModalOpen] = useState(false)
@@ -368,82 +359,9 @@ export default function VehicleRemoteSections({
         </View>
       ) : null}
 
-      {/* 2. Nearby Charging Section */}
-      <View className="card nearby-charging-card">
-        <View className="nearby-card-header">
-          <View className="nearby-card-title">
-            <DashboardIcon name="bolt" tone="primary" />
-            <Text className="section-title">附近充电</Text>
-          </View>
-          {nearbySites !== null ? (
-            <Button className="dashboard-icon-button" onClick={onLoadNearby} loading={nearbyLoading}>
-              <DashboardIcon name="refresh" tone="muted" />
-            </Button>
-          ) : null}
-        </View>
+      <NearbyChargingCard nearbySites={nearbySites} nearbySource={nearbySource} nearbyMeta={nearbyMeta} nearbyReason={nearbyReason} nearbyLoading={nearbyLoading} nearbyError={nearbyError} onLoadNearby={onLoadNearby} onNavigateSite={onNavigateSite} />
 
-        {nearbySites === null && !nearbyLoading ? (
-          <View className="nearby-unloaded">
-            <Text className="nearby-hint">车辆附近的超级充电站与目的地充电，按需加载。</Text>
-            <Button className="button" onClick={onLoadNearby}>
-              加载附近充电站
-            </Button>
-          </View>
-        ) : nearbyLoading ? (
-          <LoadingIndicator label="正在搜索附近充电站…" compact />
-        ) : nearbyError ? (
-          <View className="nearby-error">
-            <Text className="muted">附近充电站加载失败，请重试。</Text>
-            <Button className="button button-secondary" onClick={onLoadNearby}>
-              重试
-            </Button>
-          </View>
-        ) : (
-          <View className="nearby-list">
-            {nearbySites && nearbySites.length > 0 ? (
-              nearbySites.slice(0, 5).map(site => (
-                <View
-                  key={`${site.latitude}-${site.longitude}-${site.name}`}
-                  className="nearby-site-row"
-                  onClick={onNavigateSite ? () => onNavigateSite(site) : undefined}
-                >
-                  <View className="site-main-row">
-                    <View className={`site-type-badge ${isSuperchargerSite(site) ? 'super' : 'dest'}`}>
-                      <DashboardIcon name="bolt" tone={isSuperchargerSite(site) ? 'warning' : 'primary'} />
-                    </View>
-                    <View className="site-info">
-                      <Text className="site-name">{site.name || '充电站'}</Text>
-                      <Text className="site-desc">
-                        {isAmapPoiSite(site) ? '地图充电站' : isSuperchargerSite(site) ? '超级充电站' : '目的地充电'}
-                        {siteStallsText(site) ? ` · 空闲 ${siteStallsText(site)}` : ''}
-                      </Text>
-                    </View>
-                    {site.site_closed ? (
-                      <Text className="site-closed-tag">已关闭</Text>
-                    ) : site.distance_km != null ? (
-                      <Text className="site-distance">{site.distance_km.toFixed(1)} km</Text>
-                    ) : null}
-                  </View>
-                  <View className="site-price-row">
-                    <Text className="site-price">{siteDisplayPrice(site)}</Text>
-                    <Text className="site-parking">🅿️ {siteDisplayParking(site)}</Text>
-                  </View>
-                </View>
-              ))
-            ) : (
-              <Text className="muted">{nearbyReasonText(nearbyReason)}</Text>
-            )}
-            {nearbySource === 'cache' ? (
-              <Text className="muted nearby-cached-hint">数据来自缓存</Text>
-            ) : nearbySource === 'amap' ? (
-              <Text className="muted nearby-cached-hint">数据来自高德地图 · 车辆位置 5 公里范围</Text>
-            ) : null}
-          </View>
-        )}
-      </View>
-
-      {/* 3. Vehicle Places Section */}
-      <View className="card vehicle-places-card">
+      {showPlaces ? <View className="card vehicle-places-card">
         <View className="places-card-header">
           <View className="places-card-title">
             <DashboardIcon name="location" tone="primary" />
@@ -533,7 +451,7 @@ export default function VehicleRemoteSections({
             )}
           </View>
         )}
-      </View>
+      </View> : null}
 
       {/* Place Delete Confirmation Modal (mirrors the App's pendingDelete dialog) */}
       {placePendingDelete ? (
@@ -713,5 +631,82 @@ export default function VehicleRemoteSections({
         </View>
       ) : null}
     </View>
+  )
+}
+
+export function NearbyChargingCard({ nearbySites, nearbySource, nearbyMeta, nearbyReason, nearbyLoading, nearbyError, onLoadNearby, onNavigateSite }: Pick<VehicleRemoteSectionsProps, 'nearbySites' | 'nearbySource' | 'nearbyMeta' | 'nearbyReason' | 'nearbyLoading' | 'nearbyError' | 'onLoadNearby' | 'onNavigateSite'>) {
+  const reference = nearbyMeta?.location_reference
+  const cloudCache = nearbyMeta?.cache_kind === 'cloud'
+  const staleNearby = nearbyError || nearbyLoading || nearbySource === 'cache' || nearbyMeta?.source === 'cache' || Boolean(reference)
+  return (
+<View className="card nearby-charging-card">
+        <View className="nearby-card-header">
+          <View className="nearby-card-title">
+            <DashboardIcon name="bolt" tone="primary" />
+            <Text className="section-title">{reference ? '上次位置附近充电' : cloudCache ? '云端缓存充电站' : '附近充电'}</Text>
+          </View>
+          {nearbySites !== null ? (
+            <Button className="dashboard-icon-button" ariaLabel="刷新附近充电站" onClick={onLoadNearby} loading={nearbyLoading}>
+              <DashboardIcon name="refresh" tone="muted" />
+            </Button>
+          ) : null}
+        </View>
+
+        {nearbyLoading && !nearbySites?.length ? (
+          <LoadingIndicator label="正在搜索附近充电站…" compact />
+        ) : nearbyError && !nearbySites?.length ? (
+          <View className="nearby-error">
+            <Text className="muted">附近充电站加载失败，请重试。</Text>
+            <Button className="button button-secondary" onClick={onLoadNearby}>
+              重试
+            </Button>
+          </View>
+        ) : nearbySites === null ? (
+          <View className="nearby-unloaded">
+            <Text className="nearby-hint">车辆附近的超级充电站与目的地充电，按需加载。</Text>
+            <Button className="button" onClick={onLoadNearby}>
+              加载附近充电站
+            </Button>
+          </View>
+        ) : (
+          <View className="nearby-list">
+            {nearbyError && nearbySites?.length ? <Text className="muted nearby-stale-result">未能更新，保留上次结果。</Text> : null}
+            {nearbySites && nearbySites.length > 0 ? (
+              nearbySites.slice(0, 5).map(site => (
+                <View
+                  key={`${site.latitude}-${site.longitude}-${site.name}`}
+                  className="nearby-site-row"
+                  onClick={onNavigateSite ? () => onNavigateSite(site) : undefined}
+                >
+                  <View className="site-main-row">
+                    <View className={`site-type-badge ${isSuperchargerSite(site) ? 'super' : 'dest'}`}>
+                      <DashboardIcon name="bolt" tone={isSuperchargerSite(site) ? 'warning' : 'primary'} />
+                    </View>
+                    <View className="site-info">
+                      <Text className="site-name">{site.name || '充电站'}</Text>
+                      <Text className="site-desc">
+                        {isAmapPoiSite(site) ? '地图充电站' : isSuperchargerSite(site) ? '超级充电站' : '目的地充电'}
+                        {!staleNearby && siteStallsText(site) ? ` · 空闲 ${siteStallsText(site)}` : ''}
+                      </Text>
+                    </View>
+                    {!staleNearby && site.site_closed ? (
+                      <Text className="site-closed-tag">已关闭</Text>
+                    ) : !staleNearby && site.distance_km != null ? (
+                      <Text className="site-distance">{site.distance_km.toFixed(1)} km</Text>
+                    ) : null}
+                  </View>
+                  {!staleNearby && (site.price_text || site.parking_policy) ? <View className="site-price-row">
+                    <Text className="site-price">{siteDisplayPrice(site)}</Text>
+                    <Text className="site-parking">{siteDisplayParking(site)}</Text>
+                  </View> : null}
+                </View>
+              ))
+            ) : (
+              <Text className="muted">{nearbyReason === 'nearby_requires_fleet_or_amap_key' ? '附近充电未开通' : nearbyReason === 'nearby_requires_vehicle_location' ? '需要车辆位置' : nearbyReason === 'amap_query_failed' ? '充电站查询失败' : '附近未返回可显示的充电站'}</Text>
+            )}
+
+          </View>
+        )}
+      </View>
   )
 }

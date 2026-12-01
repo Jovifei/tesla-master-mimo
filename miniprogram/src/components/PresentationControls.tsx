@@ -73,16 +73,19 @@ function DayStackState<T>({ groups, initialKey, rememberedKey, loading, onSelect
     }
   }
   const todayKey = civilDay(new Date().toISOString())
+  const tomorrow = new Date(); tomorrow.setDate(tomorrow.getDate() + 1)
+  const tomorrowKey = civilDay(tomorrow.toISOString())
   const dayBefore = new Date(); dayBefore.setDate(dayBefore.getDate() - 2)
   const dayBeforeKey = civilDay(dayBefore.toISOString())
   const cardMeta = (group: DayGroup<T>) => {
     const key = group.key
     const date = key.length === 10 ? new Date(`${key}T12:00:00`) : null
-    const valid = date && !Number.isNaN(date.getTime())
+    const valid = date && civilDay(key) === key && !Number.isNaN(date.getTime())
     const yesterday = new Date(); yesterday.setDate(yesterday.getDate() - 1)
     const yesterdayKey = civilDay(yesterday.toISOString())
     const weekday = valid ? ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][date.getDay()] : '日期待确认'
-    const title = key === 'unknown' ? '日期待确认' : key === todayKey ? '今天' : key === yesterdayKey ? '昨天' : key === dayBeforeKey ? '前天' : weekday
+    const relative = key === todayKey ? '今天' : key === tomorrowKey ? '明天' : key === yesterdayKey ? '昨天' : key === dayBeforeKey ? '前天' : null
+    const title = !valid ? '日期待确认' : relative ? `${relative} · ${weekday}` : weekday
     return {
       title,
       day: valid ? String(date.getDate()) : '—',
@@ -152,8 +155,10 @@ export function CompactChargeHeatmap({ cells }: { cells: ActivityCell[] }) {
             {monthCells.map(cell => {
               const paint = chargeCellPaint(cell.value, appearance.palette, false)
               const dark = chargeCellPaint(cell.value, appearance.palette, true)
+              const level = cell.value == null || !Number.isFinite(cell.value) || cell.value < 0 ? 'unknown'
+                : cell.value === 0 ? 'zero' : cell.value < 20 ? 'low' : cell.value < 40 ? 'medium' : 'high'
               return <Button key={cell.key}
-                className={`charge-activity-cell compact-heatmap-cell${selected === cell.key ? ' is-selected' : ''}`}
+                className={`charge-activity-cell compact-heatmap-cell charge-day-${level}${selected === cell.key ? ' is-selected' : ''}`}
                 style={`--charge-cell-bg:${paint.background};--charge-cell-ink:${paint.foreground};--charge-cell-bg-dark:${dark.background};--charge-cell-ink-dark:${dark.foreground}`}
                 ariaLabel={`${cell.key}，${cell.display}`}
                 onClick={() => setSelected(selected === cell.key ? null : cell.key)}>

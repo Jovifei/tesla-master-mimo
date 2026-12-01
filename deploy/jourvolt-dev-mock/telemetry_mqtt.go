@@ -607,13 +607,22 @@ func (s *telemetryService) consumeTelemetryControlMessage(ctx context.Context, t
 		if err := json.Unmarshal(payload, &value); err != nil || value.Status == "" {
 			return telemetryMQTTConsumeResult{Classification: telemetryMQTTPermanentInvalid, ErrorClass: "invalid_connectivity_payload"}
 		}
-		status := "collecting"
-		if strings.EqualFold(value.Status, "offline") || strings.EqualFold(value.Status, "disconnected") {
+		var status string
+		switch strings.ToLower(strings.TrimSpace(value.Status)) {
+		case "connected", "online":
+			status = "collecting"
+		case "disconnected", "offline":
 			status = "waiting_vehicle"
+		default:
+			return telemetryMQTTConsumeResult{Classification: telemetryMQTTPermanentInvalid, ErrorClass: "invalid_connectivity_payload"}
 		}
 		return mqttConsumeResultFromPersistence(s.updateStatusForVIN(ctx, vinHash, status))
 	case "alerts", "errors":
-		return mqttConsumeResultFromPersistence(s.updateStatusForVIN(ctx, vinHash, "telemetry_error"))
+		event, ok := parseTelemetryControlEvent(kind, parts[len(baseParts)+2:], parts[len(baseParts)], payload)
+		if !ok {
+			return telemetryMQTTConsumeResult{Classification: telemetryMQTTPermanentInvalid, ErrorClass: "invalid_control_event"}
+		}
+		return mqttConsumeResultFromPersistence(s.persistTelemetryControlEvent(ctx, vinHash, event))
 	default:
 		return telemetryMQTTConsumeResult{Classification: telemetryMQTTPermanentInvalid, ErrorClass: "unsupported_control_topic"}
 	}
@@ -636,6 +645,9 @@ func (s *telemetryService) updateStatusForVIN(ctx context.Context, vinHash, stat
 		for _, ref := range refs {
 			key := telemetryKey{UserID: ref.UserID, VehicleID: ref.VehicleID}
 			pairing := s.memory.pairings[key]
+			if (status == "collecting" || status == "waiting_vehicle") && preservePairingDiagnostic(pairing.Status) {
+				continue
+			}
 			pairing.Status, pairing.UpdatedAt = status, time.Now().UTC()
 			s.memory.pairings[key] = pairing
 		}
@@ -647,7 +659,9 @@ func (s *telemetryService) updateStatusForVIN(ctx context.Context, vinHash, stat
 	commandTag, err := s.store.pool.Exec(ctx, `
 INSERT INTO jourvolt_telemetry_pairing(user_id, vehicle_id, status, updated_at)
 SELECT user_id, vehicle_id, $2, now() FROM jourvolt_telemetry_vehicle_keys WHERE vin_hash=$1
-ON CONFLICT (user_id, vehicle_id) DO UPDATE SET status=EXCLUDED.status, updated_at=EXCLUDED.updated_at`, vinHash, status)
+ON CONFLICT (user_id, vehicle_id) DO UPDATE SET
+  status=CASE WHEN EXCLUDED.status IN ('collecting','waiting_vehicle') AND jourvolt_telemetry_pairing.status IN ('telemetry_error','permission_required','billing_blocked','configuring','pairing_required','telemetry_not_configured') THEN jourvolt_telemetry_pairing.status ELSE EXCLUDED.status END,
+  updated_at=CASE WHEN EXCLUDED.status IN ('collecting','waiting_vehicle') AND jourvolt_telemetry_pairing.status IN ('telemetry_error','permission_required','billing_blocked','configuring','pairing_required','telemetry_not_configured') THEN jourvolt_telemetry_pairing.updated_at ELSE EXCLUDED.updated_at END`, vinHash, status)
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return telemetryPersistenceResult{Classification: telemetryPersistenceError, ErrorClass: "context_cancelled"}
@@ -658,4 +672,13 @@ ON CONFLICT (user_id, vehicle_id) DO UPDATE SET status=EXCLUDED.status, updated_
 		return telemetryPersistenceResult{Classification: telemetryPersistenceUnknownMapping, ErrorClass: "unknown_mapping"}
 	}
 	return telemetryPersistenceResult{Classification: telemetryPersistenceDurable, ErrorClass: "durable"}
+}
+
+func preservePairingDiagnostic(status string) bool {
+	switch status {
+	case "telemetry_error", "permission_required", "billing_blocked", "configuring", "pairing_required", "telemetry_not_configured":
+		return true
+	default:
+		return false
+	}
 }

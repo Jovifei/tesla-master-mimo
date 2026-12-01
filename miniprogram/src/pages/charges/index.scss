@@ -58,7 +58,7 @@
   .analysis-cursor {
     display: block;
     color: #157a86;
-    font-size: 26rpx;
+    font-size: 28rpx;
     line-height: 1.5;
   }
   .history-detail-surface .history-detail-heading {
@@ -80,8 +80,8 @@
     box-sizing: border-box;
   }
   .history-detail-surface .section-title {
-    font-size: 34rpx;
-    font-weight: 700;
+    font-size: 30rpx;
+    font-weight: 500;
     color: #1f2937;
     margin: 0;
     flex: 1;
@@ -99,8 +99,8 @@
     box-sizing: border-box;
     .title {
       margin: 0;
-      font-size: 44rpx;
-      font-weight: 700;
+      font-size: 36rpx;
+      font-weight: 500;
       color: #1f2937;
     }
   }
@@ -138,7 +138,7 @@
     background: var(--apple-teal-soft) !important;
     border-color: var(--apple-label-primary) !important;
     color: var(--apple-label-primary) !important;
-    font-weight: 600;
+    font-weight: 500;
   }
 
   .history-record {
@@ -198,8 +198,8 @@
   }
   .location-name {
     display: block;
-    font-size: 30rpx;
-    font-weight: 600;
+    font-size: 28rpx;
+    font-weight: 500;
     color: #1f2937;
     white-space: nowrap;
     overflow: hidden;
@@ -218,7 +218,7 @@
     background: #ddf0f1;
     color: #157a86;
     font-size: 24rpx;
-    font-weight: 600;
+    font-weight: 500;
     flex: none;
   }
   .history-charge-mode-unknown { background: #edf0f2; color: #56646b; }
@@ -227,8 +227,23 @@
   .history-record-metrics .metric:nth-child(3) .metric-value { color: #12636c !important; }
   .history-charge-filter-row {
     display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    justify-content: flex-start;
     gap: 10rpx;
     margin: 4rpx 0 8rpx;
+  }
+  .history-charge-filter-row .history-more-toggle,
+  .history-charge-filter-row .history-view-recent {
+    width: auto !important;
+    min-height: 56rpx;
+    margin: 0 !important;
+    padding: 0 8rpx;
+    font-size: 24rpx;
+    line-height: 56rpx;
+    color: var(--apple-label-secondary);
+    background: transparent;
+    &::after { border: 0; }
   }
   .history-filter-button {
     display: inline-flex;
@@ -283,10 +298,10 @@
       justify-content: center !important;
     }
     .visual-icon {
-      width: 40rpx !important;
-      height: 40rpx !important;
+      width: 32rpx !important;
+      height: 32rpx !important;
       border-radius: 50% !important;
-      font-size: 22rpx !important;
+      font-size: 24rpx !important;
       display: flex !important;
       align-items: center !important;
       justify-content: center !important;
@@ -301,26 +316,27 @@
       max-width: 100% !important;
     }
     .metric-value {
-      font-family: monospace !important;
-      font-size: 26rpx !important;
-      font-weight: 700 !important;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif !important;
+      font-variant-numeric: tabular-nums;
+      font-size: 30rpx !important;
+      font-weight: 500 !important;
       line-height: 1.2 !important;
-      color: #1f2937 !important;
+      color: var(--apple-label-primary, #1f2937) !important;
       margin: 0 !important;
       white-space: nowrap !important;
       overflow: hidden !important;
       text-overflow: ellipsis !important;
     }
     .metric-unit {
-      font-size: 20rpx !important;
-      color: #6b7280 !important;
+      font-size: 24rpx !important;
+      color: var(--apple-label-secondary, #6b7280) !important;
       margin-left: 4rpx !important;
       white-space: nowrap !important;
       line-height: 1 !important;
     }
     .metric-label {
-      font-size: 22rpx !important;
-      color: #6b7280 !important;
+      font-size: 24rpx !important;
+      color: var(--apple-label-secondary, #6b7280) !important;
       line-height: 1.2 !important;
       margin-top: 4rpx !important;
       white-space: nowrap !important;
@@ -342,13 +358,13 @@
 
   .history-statistics-coverage {
     margin-top: 12rpx;
-    font-size: 22rpx;
+    font-size: 24rpx;
     color: #6b7280;
     line-height: 1.4;
   }
   .history-source {
     display: inline-block;
-    font-size: 22rpx;
+    font-size: 24rpx;
     color: #6b7280;
     background: #f3f4f6;
     border-radius: 8rpx;
@@ -358,7 +374,7 @@
     background: transparent !important;
     border: none !important;
     color: #157a86 !important;
-    font-size: 22rpx !important;
+    font-size: 24rpx !important;
     padding: 6rpx 0 !important;
     margin: 8rpx 0 0 !important;
     text-align: left !important;
@@ -389,8 +405,8 @@
     line-height: 1.4 !important;
     &::after { border: none !important; }
   }
-  .charge-history-heading { display: block; margin: 24rpx 0 16rpx; font-size: 34rpx; font-weight: 700; color: #1f2937; }
-  .charge-history-list .history-record { background: #fff; margin: 16rpx 0; }
+  .charge-history-heading { display: block; margin: 24rpx 0 16rpx; font-size: 30rpx; font-weight: 500; color: var(--apple-label-primary); }
+  .charge-history-list .history-record { background: transparent; margin: 0; }
 }
 
 .charge-month-chart {
@@ -416,7 +432,7 @@
 .charge-chart-tab-active {
   background: #ffffff !important;
   color: #157a86 !important;
-  font-weight: 600;
+  font-weight: 500;
   box-shadow: 0 2rpx 8rpx rgba(21, 122, 134, 0.15);
 }
 .charge-chart-bars {
@@ -449,12 +465,12 @@
   border-radius: 14rpx;
 }
 .charge-chart-value {
-  font-size: 20rpx;
+  font-size: 24rpx;
   color: #1f2937;
-  font-weight: 600;
+  font-weight: 500;
 }
 .charge-chart-month {
-  font-size: 22rpx;
+  font-size: 24rpx;
   color: #6b7280;
 }
 
@@ -466,6 +482,8 @@
   margin-bottom: 20rpx !important;
 }
 .charge-detail-summary {
+  flex-wrap: wrap;
+  .metric { flex: 1 1 30%; }
   margin-top: 16rpx;
   padding-top: 16rpx;
   border-top: 1rpx solid var(--apple-separator);
@@ -480,7 +498,7 @@
 .charge-detail-address {
   display: block;
   font-size: 32rpx;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--apple-label-primary);
   margin: 8rpx 0;
 }
@@ -518,7 +536,7 @@
     width: auto !important;
     padding: 8rpx 18rpx !important;
     margin: 0 !important;
-    font-size: 22rpx !important;
+    font-size: 24rpx !important;
     border-radius: 999rpx !important;
     background: #2563eb !important;
     color: #ffffff !important;
@@ -552,7 +570,7 @@
 .history-view-recent { margin: 0; padding: 0; background: transparent; color: var(--apple-label-secondary); font-size: 24rpx; }
 .history-view-recent::after { border: 0; }
 .charge-group { margin-bottom: 18rpx; }
-.charge-group-header { display: block; padding: 22rpx 16rpx 10rpx; font-size: 28rpx; font-weight: 600; color: var(--apple-label-secondary); }
+.charge-group-header { display: block; padding: 22rpx 16rpx 10rpx; font-size: 28rpx; font-weight: 500; color: var(--apple-label-secondary); }
 .charge-group-card { background: var(--apple-surface); border: 0.5px solid var(--apple-separator); border-radius: 28rpx; overflow: hidden; }
 .charge-group-card .history-record { position: relative; display: flex; align-items: center; gap: 18rpx; padding: 26rpx 24rpx; margin: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
 .charge-group-card .history-record:active { background: rgba(0, 0, 0, .02); }
@@ -561,15 +579,19 @@
 .charge-row-icon.is-dc { background: rgba(180, 83, 9, .12); }
 .charge-row-icon .visual-icon { width: 30rpx; height: 30rpx; background: transparent; }
 .history-charge-location { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4rpx; }
-.charge-row-address { font-size: 30rpx; font-weight: 600; color: var(--apple-label-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.charge-row-address { font-size: 28rpx; font-weight: 500; color: var(--apple-label-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .charge-row-meta { font-size: var(--type-caption, 24rpx); color: var(--apple-label-secondary); }
 .history-charge-mode { font-size: var(--type-caption, 24rpx); color: var(--apple-label-secondary); }
 .history-charge-mode.history-charge-mode-dc { color: #B45309; }
 .charge-row-right { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 4rpx; }
-.charge-row-energy { font-size: 32rpx; font-weight: 700; color: var(--apple-label-primary); }
-.charge-row-soc { font-size: 22rpx; color: var(--apple-label-secondary); }
+.charge-row-energy { font-size: 30rpx; font-weight: 500; color: var(--apple-label-primary); }
+.charge-row-partial-label { margin-right: 6rpx; font-size: 24rpx; color: var(--apple-label-secondary); }
+.charge-row-energy-wrap { align-items: baseline; white-space: nowrap; }
+.charge-energy-info { margin: 0; padding: 0; line-height: 1; }
+.charge-energy-info::after { border: 0; }
+.charge-row-soc { font-size: 24rpx; color: var(--apple-label-secondary); }
 .charge-row-soc { color: var(--apple-label-secondary); }
-.charge-row-cost { font-size: 22rpx; font-weight: 600; color: #15803d; background: rgba(34, 197, 94, .12); border-radius: 8rpx; padding: 2rpx 8rpx; }
+.charge-row-cost { font-size: 24rpx; font-weight: 500; color: #15803d; background: rgba(34, 197, 94, .12); border-radius: 8rpx; padding: 2rpx 8rpx; }
 
 .charge-row-mode-line { display: flex; align-items: center; }
 .charge-row-unitprice { font-size: var(--type-caption, 24rpx); color: var(--apple-label-secondary); }
@@ -586,30 +608,32 @@
 }
 
 /* Compact multi-month charge heatmap (App P1: 3–6 months side by side). */
-.charge-heatmap-legend { display: flex; align-items: center; gap: 4rpx; font-size: 20rpx; color: var(--apple-label-secondary); }
-.charge-heatmap-dot { width: 18rpx; height: 18rpx; border-radius: 6rpx; background: rgba(14, 116, 144, .12); }
-.charge-heatmap-dot.level-2 { background: rgba(14, 116, 144, .32); }
-.charge-heatmap-dot.level-3 { background: rgba(14, 116, 144, .68); }
+.charge-heatmap-legend { display: flex; align-items: center; gap: 4rpx; font-size: 24rpx; color: var(--apple-label-secondary); }
+.charge-heatmap-dot { width: 18rpx; height: 18rpx; border-radius: 6rpx; background: #d4efdc; }
+.charge-heatmap-dot.level-2 { background: #a8dfb9; }
+.charge-heatmap-dot.level-3 { background: #77c994; }
 .compact-heatmap { margin-top: 14rpx; }
 .compact-heatmap-scroll { width: 100%; white-space: nowrap; }
 .compact-heatmap-months { display: flex; gap: 16rpx; min-width: max-content; padding-bottom: 4rpx; }
-.compact-heatmap-month { flex: none; width: 190rpx; }
-.compact-heatmap-month-label { display: block; margin-bottom: 8rpx; text-align: center; font-size: 20rpx; color: var(--apple-label-secondary); }
-.compact-heatmap-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6rpx; }
+.compact-heatmap-month { flex: none; width: 308rpx; }
+.compact-heatmap-month-label { display: block; margin-bottom: 8rpx; text-align: center; font-size: 28rpx; font-weight: 500; color: var(--apple-label-primary, #17251c); }
+.compact-heatmap-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6rpx; min-height: 264rpx; align-content: start; }
 .compact-heatmap-pad { aspect-ratio: 1; }
-.compact-heatmap-cell { width: 100%; aspect-ratio: 1; min-height: 0; height: auto; padding: 0; margin: 0; border-radius: 8rpx; border: 1rpx solid var(--apple-separator); display: flex; align-items: center; justify-content: center; font-size: 16rpx; line-height: 1; background: var(--charge-cell-bg); color: var(--charge-cell-ink); }
+.compact-heatmap-cell { width: 100%; aspect-ratio: 1; min-height: 0; height: auto; padding: 0; margin: 0; border-radius: 8rpx; border: 1rpx solid var(--apple-separator); display: flex; align-items: center; justify-content: center; font-size: 24rpx; line-height: 1; color: #17251c !important; }
+.compact-heatmap-cell.charge-day-unknown { background: #f0f3f0 !important; color: #39483d !important; }
+.compact-heatmap-cell.charge-day-zero { background: #e5f4e9 !important; }
+.compact-heatmap-cell.charge-day-low { background: #d4efdc !important; }
+.compact-heatmap-cell.charge-day-medium { background: #a8dfb9 !important; }
+.compact-heatmap-cell.charge-day-high { background: #77c994 !important; }
 .compact-heatmap-cell::after { border: 0; }
 .compact-heatmap-cell.is-selected { border: 2px solid var(--apple-label-primary); }
 @media (prefers-color-scheme: dark) {
-  .compact-heatmap-cell[style] { background: var(--charge-cell-bg-dark); color: var(--charge-cell-ink-dark); }
-  .charge-heatmap-dot { background: rgba(140, 204, 210, .14); }
-  .charge-heatmap-dot.level-2 { background: rgba(140, 204, 210, .34); }
-  .charge-heatmap-dot.level-3 { background: rgba(140, 204, 210, .7); }
+  .compact-heatmap-cell.charge-day-unknown { background: #303a34 !important; color: #d4ded6 !important; }
 }
 
 /* P1: explicit DC/AC/unknown badge on the charge detail header. */
 .charge-detail-intro-heading { display: flex; align-items: center; justify-content: space-between; gap: 12rpx; }
-.charge-detail-mode-badge { flex: none; font-size: 22rpx; font-weight: 600; line-height: 1.4; padding: 4rpx 14rpx; border-radius: 999rpx; background: #edf0f2; color: #56646b; }
+.charge-detail-mode-badge { flex: none; font-size: 24rpx; font-weight: 500; line-height: 1.4; padding: 4rpx 14rpx; border-radius: 999rpx; background: #edf0f2; color: #56646b; }
 .charge-detail-mode-badge.is-ac { background: #e6f7ec; color: #166534; }
 .charge-detail-mode-badge.is-dc { background: #fef3c7; color: #92400e; }
 @media (prefers-color-scheme: dark) {
@@ -617,5 +641,15 @@
   .charge-detail-mode-badge.is-ac { background: #153a26; color: #7fe0a4; }
   .charge-detail-mode-badge.is-dc { background: #3a2a10; color: #fbbf24; }
 }
-/* P1: time + duration stay on one physical line; seconds never split. */
-.charge-row-meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Keep time and duration together while allowing the date to wrap. */
+.charge-row-meta { white-space: normal; overflow: visible; }
+.charge-row-time { display: inline-block; white-space: nowrap; }
+
+.charges-page {
+  .charge-source-button { margin: 0; padding: 8rpx 12rpx; min-height: 64rpx; display: inline-flex; align-items: center; justify-content: center; color: var(--apple-label-secondary); background: transparent; font-size: var(--type-caption); line-height: 1.4; white-space: nowrap; }
+  .charge-source-button::after { border: 0; }
+  .history-detail-heading { flex-wrap: wrap; gap: 8rpx; }
+  .detail-notes-panel { margin-bottom: 20rpx; padding: 20rpx; border-radius: 16rpx; background: var(--apple-surface-secondary); }
+  .detail-notes-panel > text { display: block; margin: 0 0 12rpx; color: var(--apple-label-secondary); font-size: var(--type-caption); line-height: 1.6; overflow-wrap: anywhere; }
+  .detail-notes-panel > text:last-child { margin-bottom: 0; }
+}

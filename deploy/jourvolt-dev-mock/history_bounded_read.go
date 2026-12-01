@@ -228,8 +228,17 @@ CASE WHEN s.kind='drive' AND s.source='telemetry_mqtt' THEN NULL ELSE `+historyR
 FROM page_ids p
 JOIN jourvolt_telemetry_sessions s ON s.id=p.id
 LEFT JOIN LATERAL (
-    SELECT MIN(ordinality) FILTER (WHERE level BETWEEN 0 AND 100) AS first_position,
-           MAX(ordinality) FILTER (WHERE level BETWEEN 0 AND 100) AS last_position,
+    SELECT to_char(s.started_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS') AS start_second,
+           to_char(s.started_at AT TIME ZONE 'UTC','US') AS start_micro,
+           to_char(s.ended_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS') AS end_second,
+           to_char(s.ended_at AT TIME ZONE 'UTC','US') AS end_micro
+    OFFSET 0
+) history_bound ON true
+LEFT JOIN LATERAL (
+    SELECT CASE WHEN COUNT(DISTINCT level) FILTER (WHERE level BETWEEN 0 AND 100 AND archive_start_match AND s.kind='drive' AND s.source='teslamate_archive') > 1 THEN NULL ELSE
+             MIN(ordinality) FILTER (WHERE level BETWEEN 0 AND 100 AND (s.kind<>'drive' OR s.source<>'teslamate_archive' OR archive_start_match)) END AS first_position,
+           CASE WHEN COUNT(DISTINCT level) FILTER (WHERE level BETWEEN 0 AND 100 AND archive_end_match AND s.kind='drive' AND s.source='teslamate_archive') > 1 THEN NULL ELSE
+             MAX(ordinality) FILTER (WHERE level BETWEEN 0 AND 100 AND (s.kind<>'drive' OR s.source<>'teslamate_archive' OR archive_end_match)) END AS last_position,
            MAX(speed) AS speed_max, AVG(speed) AS speed_avg, COUNT(speed) AS speed_count,
            AVG(inside_temp) AS inside_temp_avg, AVG(outside_temp) AS outside_temp_avg,
 		   MIN(ordinality) FILTER (WHERE latitude IS NOT NULL AND longitude IS NOT NULL AND location_time_valid
@@ -237,6 +246,18 @@ LEFT JOIN LATERAL (
     FROM (
         SELECT ordinality,
           CASE WHEN jsonb_typeof(soc)='number' AND soc::text ~ '^[0-9]{1,3}$' THEN (soc::text)::integer END AS level,
+          CASE WHEN s.kind='drive' AND s.source='teslamate_archive' THEN
+            CASE WHEN right(archive_date,1)='Z' THEN
+              CASE WHEN archive_date = history_bound.start_second || 'Z' THEN history_bound.start_micro='000000'
+                   WHEN left(archive_date,19) <> history_bound.start_second THEN false
+                   ELSE archive_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{1,9}Z$' AND rpad(left(substring(archive_date from 21 for length(archive_date)-21),6),6,'0') = history_bound.start_micro END
+            ELSE jsonb_path_match_tz(to_jsonb(archive_time[1] || '.' || rpad(left(COALESCE(substring(archive_time[2] from 2),''),6),6,'0') || archive_time[3]), '$.datetime() == $bound.datetime()', jsonb_build_object('bound',s.started_at), true) END END AS archive_start_match,
+          CASE WHEN s.kind='drive' AND s.source='teslamate_archive' THEN
+            CASE WHEN right(archive_date,1)='Z' THEN
+              CASE WHEN archive_date = history_bound.end_second || 'Z' THEN history_bound.end_micro='000000'
+                   WHEN left(archive_date,19) <> history_bound.end_second THEN false
+                   ELSE archive_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{1,9}Z$' AND rpad(left(substring(archive_date from 21 for length(archive_date)-21),6),6,'0') = history_bound.end_micro END
+            ELSE jsonb_path_match_tz(to_jsonb(archive_time[1] || '.' || rpad(left(COALESCE(substring(archive_time[2] from 2),''),6),6,'0') || archive_time[3]), '$.datetime() == $bound.datetime()', jsonb_build_object('bound',s.ended_at), true) END END AS archive_end_match,
           CASE WHEN jsonb_typeof(speed)='number' THEN CASE WHEN (speed::text)::numeric BETWEEN 0 AND 2147483647 THEN (speed::text)::double precision END END AS speed,
           CASE WHEN jsonb_typeof(inside_temp)='number' THEN CASE WHEN (inside_temp::text)::numeric BETWEEN -1e308 AND 1e308 THEN (inside_temp::text)::double precision END END AS inside_temp,
           CASE WHEN jsonb_typeof(outside_temp)='number' THEN CASE WHEN (outside_temp::text)::numeric BETWEEN -1e308 AND 1e308 THEN (outside_temp::text)::double precision END END AS outside_temp,
@@ -253,6 +274,8 @@ LEFT JOIN LATERAL (
 		  END AS location_time_valid
         FROM (
           SELECT point.ordinality,
+            CASE WHEN s.kind='drive' AND s.source='teslamate_archive' THEN point.value->>'date' END AS archive_date,
+            CASE WHEN s.kind='drive' AND s.source='teslamate_archive' AND right(point.value->>'date',1)<>'Z' THEN regexp_match(point.value->>'date', '^([0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9])([.][0-9]{1,9})?(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$') END AS archive_time,
             CASE WHEN s.kind='charge' THEN COALESCE(NULLIF(point.value->'BatteryLevel','null'::jsonb),point.value->'battery_level')
                  WHEN s.source='teslamate_archive' THEN point.value->'battery_level' ELSE point.value->'BatteryLevel' END AS soc,
             CASE WHEN s.kind='drive' THEN CASE WHEN s.source='teslamate_archive' THEN point.value->'speed' ELSE point.value->'Speed' END END AS speed,
@@ -586,11 +609,19 @@ func (s *telemetryService) historyPageContext(ctx context.Context, userID string
 	// or a reported contract. It is published as a qualified estimate.
 	if kind == "drive" {
 		s.attachDrivePowerEnergyContracts(readCtx, userID, vehicleID, items, sessions)
+		s.attachDrivePackEnergyContracts(readCtx, userID, vehicleID, items, sessions)
 	}
 	// Archive drives can carry rated-range endpoints and counter-based charge
 	// windows; live drives and charges with missing addresses can borrow a
 	// labelled archive place. Enrichment never fails the read.
 	s.enrichHistorySessions(ctx, userID, vehicleID, kind, items, sessions)
+	if kind == "drive" {
+		for _, item := range items {
+			if historyHasNumericEnergy(item) {
+				delete(item, "covered_net_energy")
+			}
+		}
+	}
 	return items, resultMeta, total, resolvedShow, readCtx.Err()
 }
 
@@ -718,6 +749,11 @@ func (s *telemetryService) historyDetailContext(ctx context.Context, userID stri
 		return nil, ok, err
 	}
 	item := historySessionMap(session, kind, 0)
+	if kind == "charge" {
+		if err := s.attachChargeClimateHistory(readCtx, userID, vehicleID, session, item); err != nil {
+			return nil, false, err
+		}
+	}
 	if err := readCtx.Err(); err != nil {
 		return nil, false, err
 	}
@@ -726,6 +762,16 @@ func (s *telemetryService) historyDetailContext(ctx context.Context, userID stri
 	if kind == "drive" {
 		attachDrivePowerEnergyContractFromSession(item, session)
 	}
-	s.enrichHistorySessions(ctx, userID, vehicleID, kind, []map[string]any{item}, []telemetrySession{session})
+	if kind == "drive" {
+		s.attachDriveSensorSamples(readCtx, userID, vehicleID, session, item)
+		s.attachDrivePackEnergyContracts(readCtx, userID, vehicleID, []map[string]any{item}, []telemetrySession{session})
+	}
+	s.enrichHistorySessions(readCtx, userID, vehicleID, kind, []map[string]any{item}, []telemetrySession{session})
+	if kind == "drive" && historyHasNumericEnergy(item) {
+		delete(item, "covered_net_energy")
+	}
+	if kind == "drive" {
+		finalizeDriveSensorSamplesBudget(item)
+	}
 	return item, true, nil
 }

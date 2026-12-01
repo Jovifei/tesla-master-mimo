@@ -3,7 +3,7 @@ import renderer, { act, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 const platform = vi.hoisted(() => ({ request: vi.fn(), values: new Map<string, unknown>(), params: { kind: 'battery' } as Record<string, string>,
   show: (() => {}) as () => void, hide: (() => {}) as () => void, unload: (() => {}) as () => void, switchTab: vi.fn(), navigateTo: vi.fn(), modal: vi.fn() }))
-vi.mock('@tarojs/components', () => ({ Text: 'text', View: 'view', Button: 'button', Picker: 'picker', Input: 'input', Image: 'image' }))
+vi.mock('@tarojs/components', () => ({ Text: 'text', View: 'view', Button: 'button', Picker: 'picker', Input: 'input', Image: 'image', Canvas: 'canvas', Slider: 'slider' }))
 vi.mock('@tarojs/taro', () => ({ default: {
   request: platform.request, getStorageSync: (key: string) => platform.values.get(key),
   setStorageSync: (key: string, value: unknown) => { platform.values.set(key, JSON.parse(JSON.stringify(value))) },
@@ -18,17 +18,20 @@ const rawCharge = (id: number, cost: number | null, currency: string | null) => 
   charger_power: 0, duration_min: 30, charge_energy_added: 2, energy_contract: { version: 1, battery_input: { value_kwh: 2, unit: 'kWh', source: 'telemetry_mqtt', quality: 'reported', method: 'session_counter_delta', measurement_point: 'battery_input', start_date: start, end_date: end, coverage_kind: 'endpoints', coverage_ratio: 1 } } })
 let drives = [rawDrive(1), rawDrive(2, null)], charges = [rawCharge(1, 0, 'EUR'), rawCharge(2, 5, 'USD'), rawCharge(3, 8, null)]
 let health: unknown = null, healthMeta: unknown = { availability: 'unsupported', source: 'fleet_telemetry_native' }, current: unknown = null
+let capacityHistory: unknown = {}
+let trendObservations: unknown[] = []
 const response = (data: unknown) => ({ statusCode: 200, header: {}, data: { data } })
 beforeEach(() => {
   vi.resetModules(); platform.values.clear(); platform.request.mockReset(); platform.switchTab.mockReset(); platform.navigateTo.mockReset(); platform.modal.mockResolvedValue({ confirm: true })
   platform.params = { kind: 'battery' }; drives = [rawDrive(1), rawDrive(2, null)]; charges = [rawCharge(1, 0, 'EUR'), rawCharge(2, 5, 'USD'), rawCharge(3, 8, null)]
-  health = null; healthMeta = { availability: 'unsupported', source: 'fleet_telemetry_native' }; current = null
+  health = null; healthMeta = { availability: 'unsupported', source: 'fleet_telemetry_native' }; current = null; capacityHistory = {}; trendObservations = []
   vi.stubEnv('TARO_APP_API_BASE_URL', 'https://api.example.test')
   vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-10-15T00:00:00Z'))
   platform.values.set('matelink.wechat.session.v1', { apiOrigin: 'https://api.example.test', userId: 'owner', accessToken: 'synthetic', refreshToken: null, expiresAt: null, linkRequired: false })
   platform.request.mockImplementation(async ({ url }: { url: string }) => {
     if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'uid7', name: '合成车辆' }] })
-    if (url.includes('/battery-health')) return response({ battery_health: health, meta: healthMeta })
+    if (url.includes('/battery-health')) return response({ battery_health: health, meta: healthMeta, ...(capacityHistory as object) })
+    if (url.includes('/battery-trend/evidence')) return response({ schema_version: 1, units: { rated_range: 'km', temperature: 'C', soc: 'percent' }, snapshot_max_seq: trendObservations.length, complete: true, next_cursor: null, observations: trendObservations })
     if (url.endsWith('/status')) return response({ status: { battery_details: { battery_level: 99, rated_battery_range: 123 }, driving_details: { speed: 60 }, climate_details: { outside_temp: 20 } }, units: { unit_of_length: 'km', unit_of_temperature: 'C' }, observed_at: start, source: 'telemetry_mqtt' })
     if (url.includes('/charges/current')) return response({ car: { car_id: 7 }, charge: current })
     if (url.includes('/drives?')) return response({ drives, units: { unit_of_length: 'km', unit_of_temperature: 'C' }, meta: { page: 1, show: 20, total: drives.length, total_pages: 1 } })
@@ -48,6 +51,42 @@ async function mount(kind: string) {
   return tree!
 }
 const shown = () => tree!.root.findAllByType('text').map(node => node.children.join('')).join('\n')
+it('keeps failed-cache details on demand and preserves existing local records', async () => {
+  const protectedValue = 'x'.repeat(900 * 1024)
+  platform.values.set('matelink.manual-trips.owner.uid7', protectedValue)
+  const page = await mount('range')
+  expect(shown()).not.toContain('本机缓存预算不足')
+  const info = page.root.findByProps({ ariaLabel: '查看本地保存提示' })
+  await act(async () => { info.props.onClick() })
+  expect(platform.modal).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining('本机缓存预算不足') }))
+  expect(platform.values.get('matelink.manual-trips.owner.uid7')).toBe(protectedValue)
+})
+it('renders qualified capacity history as estimated kWh and reveals its source on demand', async () => {
+  capacityHistory = { capacity_history_meta: { unit: 'kWh', source: 'teslamate_archive', method: 'charge_energy_delta_over_soc_delta', quality_state: 'derived', time_basis: 'session_started_at' },
+    capacity_history: [{ started_at: '2026-10-14T00:00:00Z', capacity_kwh: 58 }] }
+  await mount('battery')
+  expect(shown()).toContain('充电记录估算容量')
+  expect(shown()).not.toContain('采样范围 58 至 58 kWh')
+  const curve = tree!.root.findAllByProps({ id: 'battery-capacity-history' }).find(node => node.props.points)!
+  expect(curve.props.rangeMode).toBe('observed')
+  expect(curve.props.points.map((point: { capacityKwh: number }) => point.capacityKwh)).toEqual([58])
+  expect(JSON.stringify(tree!.toJSON())).toContain('58 kWh')
+  const info = tree!.root.findByProps({ ariaLabel: '查看容量趋势说明' })
+  await act(async () => { info.props.onClick() })
+  expect(platform.modal).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining('估算') }))
+})
+it('uses the observed range for normalized rated-range evidence', async () => {
+  const at = '2026-10-14T00:00:00Z'
+  trendObservations = [{ source_instance_id:'instance', source_vehicle_id:'vehicle', payload_sha256:'a'.repeat(64), observation:{ source_record_id:'teslamate:drive:1', started_at:at, ended_at:at,
+    start:{soc_percent:80, soc_position_observed_at:at, soc_position_id:1, rated_range_km:320, rated_range_source:'teslamate_drive_start_summary', rated_range_observed_at:null}, end:null,
+    outside_temp_avg_c:20, temperature_source:'teslamate_drive_average' } }]
+  await mount('battery')
+  expect(shown()).toContain('归一化额定续航趋势')
+  expect(shown()).not.toContain('采样范围 400 至 400 km')
+  const curve = tree!.root.findAllByProps({ id: 'battery-range-trend' }).find(node => node.props.points)!
+  expect(curve.props.rangeMode).toBe('observed')
+  expect(curve.props.points.map((point: { normalizedRangeKm: number }) => point.normalizedRangeKm)).toEqual([400])
+})
 it.each([true, false])('battery insight fixture=%s labels its source without changing real reports', async fixture => {
   vi.stubEnv('TARO_APP_MOCK_FIXTURE', fixture ? 'true' : 'false')
   if (fixture) vi.stubEnv('TARO_APP_API_BASE_URL', 'https://fixture.invalid/')
@@ -57,7 +96,7 @@ it.each([true, false])('battery insight fixture=%s labels its source without cha
   }
   const page = await mount('battery')
   expect(page.root.findAllByProps({ className: 'card fixture-data-notice' })).toHaveLength(fixture ? 1 : 0)
-  expect(shown()).toContain(fixture ? '容量与健康为合成测试数据，不使用当前SOC猜测。' : '容量与健康来自服务端实际报告，不使用当前SOC猜测。')
+  expect(shown()).toContain(fixture ? '容量与健康为合成测试数据，不使用当前SOC猜测。' : '容量和健康为服务端估算，不使用当前SOC猜测。')
   expect(shown()).toContain(fixture ? '合成容量报告' : '服务端容量报告')
   expect(shown()).toContain(fixture ? '合成测试数据' : 'Fleet')
   expect(page.root.findAllByProps({ className: 'metric' }).some(node => String(node.props.ariaLabel).startsWith(fixture ? '合成健康比例' : '服务端健康比例'))).toBe(true)
@@ -103,7 +142,8 @@ it('actual parsed charge histories render separate currencies and genuine zero w
   expect(rendered).toContain('EUR 费用'); expect(rendered).toContain('USD 费用')
   expect(tree!.root.findAllByProps({ className: 'metric' }).some(node => node.props.ariaLabel === '已记录／手动费用 0 EUR')).toBe(true)
   expect(rendered).not.toContain('CNY')
-  expect(rendered).toContain('数据读取完成')
+  expect(rendered).not.toContain('数据读取完成')
+  expect(tree!.root.findAllByProps({ ariaLabel: '查看统计范围说明' })).toHaveLength(0)
 })
 it('warns about an ambiguous cached charge without counting it in offline cost coverage or totals', async () => {
   const warning = '来源身份未确认的历史记录已保留，但未计入当前展示或统计'
@@ -163,7 +203,11 @@ it('actual manual selection saves a scoped bounded trip and rebuilds detail offl
   platform.request.mockRejectedValue(new Error('synthetic offline'))
   await mount('longTrips')
   expect(shown()).toContain('合成手动长途')
-  expect(shown()).toContain('本机缓存')
+  expect(shown()).not.toContain('本机缓存')
+  const coverage = tree!.root.findAllByProps({ ariaLabel: '查看统计范围说明' })
+  expect(coverage.length).toBeGreaterThan(0)
+  await act(async () => { coverage[0].props.onClick({ stopPropagation() {} }) })
+  expect(platform.modal.mock.lastCall?.[0].content).toContain('本机缓存')
   const row = tree!.root.findAllByProps({ className: 'card' }).find(node => node.props.onClick)
   await act(async () => { row!.props.onClick() })
   expect(shown()).toContain('行程时间线')

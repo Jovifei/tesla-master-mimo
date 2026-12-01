@@ -324,6 +324,7 @@ export type Drive = {
   qualityReason: string | null
   energy?: DriveEnergy
   energyReceipt?: DriveEnergyReceipt
+  coveredEnergy?: { energyKwh: number; coverageRatio: number } | null
   efficiencyWhKm?: number | null
   speedMaxKmh?: number | null
   speedSampleCount?: number | null
@@ -353,6 +354,7 @@ export type RawDrive = {
   energy_consumed_net?: number | null
   consumption_net?: number | null
   energy_contract?: EnergyContract | null
+  covered_net_energy?: unknown
   drive_details?: { date?: string | null; power?: number | null }[] | null
   start_latitude?: number | null
   start_longitude?: number | null
@@ -384,6 +386,7 @@ export type Charge = {
   cost: number | null
   startBatteryLevel: number | null
   endBatteryLevel: number | null
+  locationInferred?: boolean
   latitude: number | null
   longitude: number | null
   chargerPowerKw: number | null
@@ -427,6 +430,8 @@ export type RawCharge = {
   charge_energy_added?: number | null
   charge_energy_used?: number | null
   cost?: number | null
+  location_inferred?: boolean
+  location_source?: string | null
   latitude?: number | null
   longitude?: number | null
   charger_power?: number | null
@@ -458,6 +463,10 @@ export type EnergyMetric = {
   capacity_kwh?: number | null; capacity_basis?: string | null; capacity_source_field?: string | null
   capacity_model?: string | null; capacity_trim?: string | null; calculation_version?: number | null
   start_soc?: number | null; end_soc?: number | null
+  max_pair_skew_seconds?: number | null; integration_max_gap_seconds?: number | null
+  current_polarity?: string | null; calibration_basis?: string | null; calibration_sample_count?: number | null
+  calibration_agreement_ratio?: number | null; calibration_counter_kwh?: number | null; calibration_integral_ratio?: number | null
+  calibration_coverage_seconds?: number | null; calibration_start_date?: string | null; calibration_end_date?: string | null
 }
 
 export type EnergyContract = {
@@ -516,9 +525,15 @@ export type ChargingSite = {
   parking_policy: string | null
 }
 
+export type NearbyLocationReference = {
+  kind: 'last_observed_location'
+  scope: { origin: string; userId: string; carId: number; stableId: string }
+  latitude: number; longitude: number; unit: 'WGS84'
+  observed_at: string; source: 'telemetry_mqtt'; time_basis: 'collector_received_at'; quality: 'last_observed'
+}
 export type NearbyChargingData = {
   sites: ChargingSite[]
-  meta?: { source?: string | null; reason?: string | null } | null
+  meta?: { source?: string | null; reason?: string | null; original_source?: string | null; fetched_at?: string | null; refresh_error?: string | null; location_reference?: NearbyLocationReference; cache_kind?: 'cloud' } | null
 }
 
 export type ClimateSample = {

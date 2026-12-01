@@ -239,7 +239,7 @@ export default function MePage() {
   const navGeo = getAppNavGeometry()
   return (
     <View className={`page more-page ${appearance.className}${session ? '' : ' minimal-login'}`}>
-      <View className="app-toolbar" style={{ paddingTop: `${navGeo.navBarTop}px`, paddingRight: `${navGeo.capsuleRightPadding}px` }}><Text className="title">更多</Text></View>
+      <View className="compact-page-header" style={{ minHeight: `${navGeo.headerTotalHeight}px` }} />
       {MOCK_FIXTURE_ENABLED ? <Text className="muted">合成数据模式——账号状态为模拟，授权流程不可用；全部记录为 source=mock_fixture 的测试数据。</Text> : null}
       {!session ? <View className="login-welcome"><Text className="title">每一程，都有记录。</Text><Text className="muted">连接你的 Tesla，查看车辆状态、行程与充电。账号登录、官方授权和车辆确认各自独立。</Text></View> : null}
       {session ? <View className="card account-hero compact-account-hero" onClick={() => {

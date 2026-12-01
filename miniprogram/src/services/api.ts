@@ -5,8 +5,10 @@ import { statusFieldSources, type RawStatusPayload } from './types'
 import { clearHistoryCachesForAccount } from './history_cache'
 import { clearCarsCacheForAccount, writeCarsCache } from './cars_cache'
 import { clearVehicleCachesForAccount } from './vehicle_cache'
-import { clearNewAccountCaches } from './account_cache_cleanup'
-import { driveDistanceKm, driveEnergyReceipt, resolveDriveEnergy, resolveChargeEnergy, sameEnergyInstant } from '../domain/drive_energy'
+import { clearLastObservationCachesForAccount, clearNearbyCachesForAccount, clearNewAccountCaches, clearSocHistoryCachesForAccount } from './account_cache_cleanup'
+import { decodeNearbySites, historicalSites, nearbyRefreshError, qualifyNearbyReference, readNearbyCache, writeNearbyCache } from './nearby_cache'
+import { mapCoordinate } from '../domain/map_coordinate'
+import { driveDistanceKm, driveEnergyReceipt, readCoveredDriveEnergy, resolveDriveEnergy, resolveChargeEnergy, sameEnergyInstant } from '../domain/drive_energy'
 import { MOCK_FIXTURE_ENABLED, mockRequest } from './mock_fixture'
 import type {
   ApiEnvelope,
@@ -25,9 +27,9 @@ import type {
   TeslaAuthorization,
   TelemetryPairing,
   TeslaAuthorizationStatus,
-  ChargingSite,
   ClimateHistoryData,
   NearbyChargingData,
+  NearbyLocationReference,
   VehiclePlace,
   VehiclePlaceRequest,
   VehicleCommandRequest,
@@ -673,6 +675,7 @@ export function normalizeDrive(raw: RawDrive, car?: Car, distanceUnit?: string |
     speedUnit: speedKmh !== null ? 'km/h' : speedUnit,
     distanceKm: driveDistanceKm(receipt),
     energyConsumedKwh: energy.energyKwh,
+    coveredEnergy: energy.energyKwh === null ? readCoveredDriveEnergy(raw) : null,
     energy, energyReceipt: receipt, efficiencyWhKm: energy.efficiencyWhKm,
     startBatteryLevel: finite(raw.battery_details?.start_battery_level, 0, 100),
     endBatteryLevel: finite(raw.battery_details?.end_battery_level, 0, 100),
@@ -716,6 +719,7 @@ export function normalizeCharge(raw: RawCharge): Charge | null {
     reportedChargeMode: typeof raw.charge_type === 'string' ? raw.charge_type : null,
     startBatteryLevel: finite(raw.battery_details?.start_battery_level, 0, 100),
     endBatteryLevel: finite(raw.battery_details?.end_battery_level, 0, 100),
+    ...(raw.location_inferred === true && raw.location_source === 'adjacent_drive_endpoint' && finite(raw.latitude, -90, 90) != null && finite(raw.longitude, -180, 180) != null ? { locationInferred: true } : {}),
     latitude: finite(raw.latitude, -90, 90),
     longitude: finite(raw.longitude, -180, 180),
     chargerPowerKw: finite(raw.charger_power, 0),
@@ -951,6 +955,7 @@ export const matelinkApi = {
     wechatRecoveryFailure = null
     let preferenceFailure: unknown = null
     try { disableWechatRecovery(getApiOrigin()) } catch (reason) { preferenceFailure = reason }
+    if (session?.userId && session.apiOrigin) { clearSocHistoryCachesForAccount(Taro, session.userId, session.apiOrigin); clearLastObservationCachesForAccount(Taro, session.userId, session.apiOrigin); clearNearbyCachesForAccount(Taro, session.userId, session.apiOrigin) }
     clearAppSession(Taro)
     let pendingOriginMatches = false
     try { pendingOriginMatches = Boolean(pending && pending.apiOrigin === getApiOrigin()) } catch { pendingOriginMatches = false }
@@ -1185,30 +1190,60 @@ export const matelinkApi = {
     return { status: data.status ?? null }
   },
 
-  async getNearbyChargingSites(carId: number, car?: Car, location?: { latitude: number; longitude: number } | null): Promise<NearbyChargingData> {
+  async getNearbyChargingSites(carId: number, car?: Car, location?: { latitude: number; longitude: number } | null, control: { isCurrent?: () => boolean; reference?: NearbyLocationReference } = {}): Promise<NearbyChargingData> {
     assertVehicle(null, carId, car)
+    const owner = readAppSession(Taro)?.userId, origin = getApiOrigin(), epoch = sessionEpoch, authEpoch = authorizationEpoch, stableId = car?.stableId
+    const scope = owner && stableId ? { origin, userId: owner, carId, stableId } : null
+    const hasReference = Object.prototype.hasOwnProperty.call(control, 'reference')
+    const reference = hasReference && scope ? qualifyNearbyReference(control.reference, scope) : null
+    if (hasReference) {
+      const expected = reference ? mapCoordinate(reference.latitude, reference.longitude) : null
+      if (!expected || !location || !Number.isFinite(location.latitude) || !Number.isFinite(location.longitude) ||
+        expected.latitude.toFixed(6) !== location.latitude.toFixed(6) || expected.longitude.toFixed(6) !== location.longitude.toFixed(6))
+        throw new ApiError('上次参考位置未通过校验，请刷新后重试', { code: 'invalid_nearby_location_reference' })
+    }
+    const assertCurrent = () => {
+      if (epoch !== sessionEpoch || authEpoch !== authorizationEpoch || owner !== readAppSession(Taro)?.userId || origin !== getApiOrigin() ||
+        stableId !== car?.stableId || control.isCurrent?.() === false) throw sessionChangedError()
+      assertVehicle(null, carId, car)
+    }
+    const fallback = (code: string) => { assertCurrent(); return scope ? readNearbyCache(Taro, scope, code) : null }
     // Coordinates let the server use its configured Amap POI fallback when the
     // Tesla account has no Fleet nearby-charging capability. They are the
     // already display-converted (GCJ-02) coordinates, not the raw provider fix.
     const query = location && Number.isFinite(location.latitude) && Number.isFinite(location.longitude)
       ? `?lat=${location.latitude.toFixed(6)}&lng=${location.longitude.toFixed(6)}` : ''
-    const response = await requestJson<ApiEnvelope<NearbyChargingData> | NearbyChargingData>(`/api/v1/cars/${carId}/nearby-charging-sites${query}`)
-    const data = unwrap(response)
-    assertVehicle(data, carId, car)
-    return {
-      sites: Array.isArray(data.sites) ? data.sites.map(site => ({
-        name: stringValue(site.name),
-        type: stringValue(site.type),
-        latitude: finite(site.latitude, -90, 90),
-        longitude: finite(site.longitude, -180, 180),
-        distance_km: finite(site.distance_km, 0),
-        available_stalls: finite(site.available_stalls, 0),
-        total_stalls: finite(site.total_stalls, 0),
-        site_closed: bool(site.site_closed),
-        price_text: stringValue(site.price_text),
-        parking_policy: stringValue(site.parking_policy),
-      })) : [],
-      meta: data.meta ? { source: stringValue(data.meta.source), reason: stringValue(data.meta.reason) } : null,
+    try {
+      const response = await requestJson<ApiEnvelope<NearbyChargingData> | NearbyChargingData>(`/api/v1/cars/${carId}/nearby-charging-sites${query}`)
+      assertCurrent()
+      const data = unwrap(response)
+      assertVehicle(data, carId, car)
+      const sites = decodeNearbySites(data.sites), source = stringValue(data.meta?.source)
+      if (!sites || !['fleet_api', 'amap', 'cache'].includes(source ?? '') || data.meta?.reason || data.meta?.refresh_error) {
+        const unsupported = sites?.length === 0 && ['unsupported', 'amap_unavailable'].includes(source ?? '')
+        const code = unsupported ? nearbyRefreshError(data.meta?.reason) : 'invalid_api_response'
+        const cached = fallback(code)
+        if (cached) return cached
+        if (unsupported) return { sites: [], meta: { source, reason: code } }
+        throw new ApiError(errorMessages.invalid_api_response, { code: 'invalid_api_response' })
+      }
+      // Server cache is scoped and bounded upstream, but does not supply its original provider time or centre.
+      if (source === 'cache') return { sites: historicalSites(sites), meta: { source: 'cache', cache_kind: 'cloud', reason: null, fetched_at: null } }
+      const resultReference = reference && source === 'amap' && scope ? qualifyNearbyReference(reference, scope) : null
+      if (reference && source === 'amap' && !resultReference) throw new ApiError(errorMessages.invalid_api_response, { code: 'invalid_api_response' })
+      const fetchedAt = Date.now()
+      const result: NearbyChargingData = { sites: resultReference ? historicalSites(sites) : sites,
+        meta: { source, reason: null, fetched_at: new Date(fetchedAt).toISOString(), ...(resultReference ? { location_reference: resultReference } : {}) } }
+      assertCurrent()
+      if (scope) writeNearbyCache(Taro, scope, result, fetchedAt)
+      return result
+    } catch (reason) {
+      assertCurrent()
+      if (reason instanceof ApiError && ![401, 403, 404].includes(reason.status ?? 0) && ['network_error', 'tesla_temporarily_unavailable', 'upstream_unavailable', 'tesla_rate_limited', 'provider_not_configured', 'billing_blocked', 'invalid_api_response'].includes(reason.code ?? '')) {
+        const cached = fallback(reason.code!)
+        if (cached) return cached
+      }
+      throw reason
     }
   },
 

@@ -326,7 +326,7 @@ func (s *telemetryService) importHistoryWithGuard(ctx context.Context, userID st
 	}
 	if s.memory != nil {
 		if guard != nil {
-			if err := s.memory.importBoundSessions(ctx, *guard, drives, charges); err != nil {
+			if err := s.memory.importBoundSessions(ctx, *guard, drives, charges, request.Charges); err != nil {
 				return historyImportResult{}, err
 			}
 		} else {
@@ -334,7 +334,7 @@ func (s *telemetryService) importHistoryWithGuard(ctx context.Context, userID st
 		}
 		return historyImportResult{ImportedDrives: len(drives), ImportedCharges: len(charges)}, nil
 	}
-	return s.importHistoryPostgres(ctx, userID, vehicleID, drives, charges, guard)
+	return s.importHistoryPostgres(ctx, userID, vehicleID, drives, charges, guard, request.Charges)
 }
 
 func archiveImportBindingError(current, expected archiveBinding) error {
@@ -351,7 +351,7 @@ func archiveImportBindingError(current, expected archiveBinding) error {
 
 // The staged store owns separate maps; importSessions copies the selected vehicle's
 // slice before changing it, and leaves all other vehicles untouched.
-func (s *telemetryMemoryStore) importBoundSessions(ctx context.Context, guard archiveImportGuard, drives, charges []telemetrySession) error {
+func (s *telemetryMemoryStore) importBoundSessions(ctx context.Context, guard archiveImportGuard, drives, charges []telemetrySession, rawCharges ...[]historyImportSession) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -377,6 +377,20 @@ func (s *telemetryMemoryStore) importBoundSessions(ctx context.Context, guard ar
 		staged.startedAt[key] = started
 	}
 	staged.importSessions(current.UserID, current.VehicleID, drives, charges)
+	if len(rawCharges) > 0 && len(rawCharges[0]) == len(charges) {
+		for i, incoming := range charges {
+			if incoming.SourceInstanceID != current.SourceInstanceID || incoming.SourceVehicleID != current.SourceVehicleID ||
+				incoming.ID != scopedArchiveSessionID(current.UserID, current.VehicleID, incoming.Kind, incoming.SourceInstanceID, incoming.SourceVehicleID, incoming.SourceRecordID) {
+				continue
+			}
+			for j, cached := range staged.completed[key] {
+				if cached.ID == incoming.ID {
+					staged.completed[key][j] = mergeImportedSession(incoming, cached, rawCharges[0][i].ChargePoints)
+					break
+				}
+			}
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -431,7 +445,7 @@ func requireArchiveImportNotExpired(ctx context.Context, tx pgx.Tx, expires time
 	return nil
 }
 
-func (s *telemetryService) importHistoryPostgres(ctx context.Context, userID string, vehicleID int, drives, charges []telemetrySession, guard *archiveImportGuard) (historyImportResult, error) {
+func (s *telemetryService) importHistoryPostgres(ctx context.Context, userID string, vehicleID int, drives, charges []telemetrySession, guard *archiveImportGuard, rawCharges []historyImportSession) (historyImportResult, error) {
 	if s.store == nil || s.store.pool == nil {
 		return historyImportResult{}, errors.New("telemetry_not_configured")
 	}
@@ -465,8 +479,12 @@ func (s *telemetryService) importHistoryPostgres(ctx context.Context, userID str
 		importedDrives++
 	}
 	importedCharges := 0
-	for _, session := range charges {
-		if err := upsertImportedSessionPostgres(ctx, tx, userID, vehicleID, session); err != nil {
+	for i, session := range charges {
+		var proof []historyImportChargePoint
+		if guard != nil && len(rawCharges) == len(charges) && session.SourceInstanceID == guard.binding.SourceInstanceID && session.SourceVehicleID == guard.binding.SourceVehicleID {
+			proof = rawCharges[i].ChargePoints
+		}
+		if err := upsertImportedSessionPostgres(ctx, tx, userID, vehicleID, session, proof); err != nil {
 			return historyImportResult{}, err
 		}
 		importedCharges++
@@ -482,7 +500,7 @@ func (s *telemetryService) importHistoryPostgres(ctx context.Context, userID str
 	return historyImportResult{ImportedDrives: importedDrives, ImportedCharges: importedCharges}, nil
 }
 
-func upsertImportedSessionPostgres(ctx context.Context, tx pgx.Tx, userID string, vehicleID int, session telemetrySession) error {
+func upsertImportedSessionPostgres(ctx context.Context, tx pgx.Tx, userID string, vehicleID int, session telemetrySession, rawChargePoints ...[]historyImportChargePoint) error {
 	// Serialize even the first insert for this scoped ID. No production deletion.
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, scopedImportedSessionID(userID, vehicleID, session.Kind, session.StartAt.UTC().Format(time.RFC3339Nano))); err != nil {
 		return err
@@ -516,6 +534,25 @@ func upsertImportedSessionPostgres(ctx context.Context, tx pgx.Tx, userID string
 		}
 		if old.Kind != session.Kind || !old.StartAt.Equal(session.StartAt) {
 			return errors.New("history_session_identity_mismatch")
+		}
+		if old.Source == "teslamate_archive" {
+			if len(rawChargePoints) == 0 || session.ID != scopedArchiveSessionID(userID, vehicleID, session.Kind, session.SourceInstanceID, session.SourceVehicleID, session.SourceRecordID) {
+				return nil
+			}
+			if err = json.Unmarshal(oldChargePoints, &old.ChargePoints); err != nil {
+				return err
+			}
+			merged := mergeImportedSession(session, old, rawChargePoints[0])
+			patched, changed := patchArchiveChargeCoordinates(oldChargePoints, old.ChargePoints, merged.ChargePoints)
+			if !changed {
+				return nil
+			}
+			_, err = tx.Exec(ctx, `UPDATE jourvolt_telemetry_sessions SET charge_points_json=$1::jsonb
+WHERE id=$2 AND user_id=$3 AND vehicle_id=$4 AND kind='charge' AND source='teslamate_archive'
+  AND quality_state <> 'quarantined' AND started_at=$5 AND ended_at=$6
+  AND source_instance_id=$7 AND source_vehicle_id=$8 AND source_record_id=$9`,
+				patched, old.ID, userID, vehicleID, old.StartAt, old.EndAt, old.SourceInstanceID, old.SourceVehicleID, old.SourceRecordID)
+			return err
 		}
 		if old.Source == "teslamate_archive" {
 			if err = json.Unmarshal(oldRoute, &old.ArchiveRoute); err != nil {
@@ -627,9 +664,145 @@ func (a *app) historyArchiveImport(w http.ResponseWriter, r *http.Request, userI
 	a.archiveBindingResource(w, r, userID)
 }
 
+// mergeArchiveChargeCoordinates only enriches existing samples with explicitly
+// timestamped coordinates from the same bound archive record and window.
+func matchingArchiveChargeMetrics(stored telemetryChargePoint, incoming historyImportChargePoint) bool {
+	incomingEnergy := incoming.EnergyAdded
+	if incomingEnergy == nil {
+		incomingEnergy = incoming.ChargeEnergyAdded
+	}
+	observed := 0
+	if stored.BatteryLevel != nil || incoming.BatteryLevel != nil {
+		if stored.BatteryLevel == nil || incoming.BatteryLevel == nil || *stored.BatteryLevel < 0 || *stored.BatteryLevel > 100 || *stored.BatteryLevel != *incoming.BatteryLevel {
+			return false
+		}
+		observed++
+	}
+	for _, pair := range [][2]*float64{{stored.EnergyAdded, incomingEnergy}, {stored.ChargerPower, incoming.ChargerPower}} {
+		if pair[0] == nil && pair[1] == nil {
+			continue
+		}
+		if finiteHistorySample(pair[0]) == nil || finiteHistorySample(pair[1]) == nil || *pair[0] != *pair[1] {
+			return false
+		}
+		observed++
+	}
+	return observed > 0
+}
+
+func mergeArchiveChargeCoordinates(incoming, cached telemetrySession, proof []historyImportChargePoint) telemetrySession {
+	result := *cloneTelemetrySession(&cached)
+	if cached.Source != "teslamate_archive" || incoming.Source != "teslamate_archive" || cached.Kind != "charge" || incoming.Kind != "charge" ||
+		cached.QualityState == "quarantined" || incoming.QualityState == "quarantined" || cached.ID == "" || cached.ID != incoming.ID ||
+		strings.TrimSpace(cached.SourceInstanceID) == "" || cached.SourceInstanceID != incoming.SourceInstanceID ||
+		strings.TrimSpace(cached.SourceVehicleID) == "" || cached.SourceVehicleID != incoming.SourceVehicleID ||
+		strings.TrimSpace(cached.SourceRecordID) == "" || cached.SourceRecordID != incoming.SourceRecordID ||
+		cached.StartAt.IsZero() || !cached.StartAt.Equal(incoming.StartAt) || cached.EndAt == nil || incoming.EndAt == nil ||
+		!cached.EndAt.After(cached.StartAt) || !cached.EndAt.Equal(*incoming.EndAt) {
+		return result
+	}
+	type observedPoint struct {
+		count int
+		point historyImportChargePoint
+	}
+	incomingAt := make(map[time.Time]observedPoint, len(proof))
+	for _, point := range proof {
+		at, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(point.Date))
+		if err != nil || at.IsZero() || at.Before(cached.StartAt) || at.After(*cached.EndAt) {
+			continue
+		}
+		at = at.UTC()
+		entry := incomingAt[at]
+		entry.count++
+		entry.point = point
+		incomingAt[at] = entry
+	}
+	storedAt := make(map[time.Time]int, len(cached.ChargePoints))
+	for _, point := range cached.ChargePoints {
+		if !point.ObservedAt.IsZero() {
+			storedAt[point.ObservedAt.UTC()]++
+		}
+	}
+	convertedAt := make(map[time.Time]int, len(incoming.ChargePoints))
+	for _, point := range incoming.ChargePoints {
+		if !point.ObservedAt.IsZero() {
+			convertedAt[point.ObservedAt.UTC()]++
+		}
+	}
+	for i, point := range cached.ChargePoints {
+		if point.Latitude != nil || point.Longitude != nil || point.ObservedAt.IsZero() || point.ObservedAt.Before(cached.StartAt) || point.ObservedAt.After(*cached.EndAt) {
+			continue
+		}
+		at := point.ObservedAt.UTC()
+		entry := incomingAt[at]
+		if storedAt[at] != 1 || convertedAt[at] != 1 || entry.count != 1 || !validFleetCoordinates(entry.point.Latitude, entry.point.Longitude) {
+			continue
+		}
+		// Older imports substituted StartAt for missing dates; require an observed matching fingerprint there.
+		if point.ObservedAt.Equal(cached.StartAt) && !matchingArchiveChargeMetrics(point, entry.point) {
+			continue
+		}
+		result.ChargePoints[i].Latitude = cloneFloat(entry.point.Latitude)
+		result.ChargePoints[i].Longitude = cloneFloat(entry.point.Longitude)
+	}
+	return result
+}
+
+// Preserve unknown persisted fields; archive replay may change only coordinates.
+func patchArchiveChargeCoordinates(raw []byte, before, after []telemetryChargePoint) ([]byte, bool) {
+	if len(before) != len(after) {
+		return nil, false
+	}
+	var points []json.RawMessage
+	if json.Unmarshal(raw, &points) != nil || len(points) != len(before) {
+		return nil, false
+	}
+	changed := false
+	for i := range points {
+		if before[i].Latitude != nil || before[i].Longitude != nil || after[i].Latitude == nil || after[i].Longitude == nil {
+			continue
+		}
+		var point map[string]json.RawMessage
+		if json.Unmarshal(points[i], &point) != nil || point == nil {
+			continue
+		}
+		conflict := false
+		for key, value := range point {
+			if (strings.EqualFold(key, "latitude") || strings.EqualFold(key, "longitude")) && strings.TrimSpace(string(value)) != "null" {
+				conflict = true
+				break
+			}
+		}
+		if conflict {
+			continue
+		}
+		// Replace case variants instead of adding a second spelling of the field.
+		for key := range point {
+			if strings.EqualFold(key, "latitude") || strings.EqualFold(key, "longitude") {
+				delete(point, key)
+			}
+		}
+		point["Latitude"], _ = json.Marshal(after[i].Latitude)
+		point["Longitude"], _ = json.Marshal(after[i].Longitude)
+		encoded, err := json.Marshal(point)
+		if err != nil {
+			continue
+		}
+		points[i], changed = encoded, true
+	}
+	if !changed {
+		return nil, false
+	}
+	encoded, err := json.Marshal(points)
+	return encoded, err == nil
+}
+
 // mergeImportedSession preserves absent fields and all previously received points.
 // A duplicate client ID cannot promote an import or overwrite native/quarantined evidence.
-func mergeImportedSession(incoming, cached telemetrySession) telemetrySession {
+func mergeImportedSession(incoming, cached telemetrySession, proof ...[]historyImportChargePoint) telemetrySession {
+	if cached.Source == "teslamate_archive" && len(proof) > 0 {
+		return mergeArchiveChargeCoordinates(incoming, cached, proof[0])
+	}
 	if cached.Source != "local_import" || cached.QualityState == "quarantined" ||
 		cached.Kind != incoming.Kind || !cached.StartAt.Equal(incoming.StartAt) {
 		return *cloneTelemetrySession(&cached)

@@ -68,12 +68,15 @@ export function historyDayGroups<T>(items: readonly T[], dateOf: (item: T) => st
     .map(([key, rows]) => ({ key, label: key === 'unknown' ? '日期待确认' : key, items: rows }))
 }
 export function dayCaption(key: string, now = new Date()): string {
-  if (key === 'unknown') return '日期待确认'
-  for (let n = 0; n < 3; n++) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(key) || civilDay(key) !== key) return '日期待确认'
+  const date = new Date(`${key}T12:00:00`)
+  if (!Number.isFinite(date.getTime())) return '日期待确认'
+  const weekday = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][date.getDay()]
+  for (let n = -1; n < 3; n++) {
     const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() - n)
-    if (civilDay(day.toISOString()) === key) return `${['今天', '昨天', '前天'][n]} · ${key}`
+    if (civilDay(day.toISOString()) === key) return `${n === -1 ? '明天' : ['今天', '昨天', '前天'][n]} · ${key} · ${weekday}`
   }
-  return key
+  return `${key} · ${weekday}`
 }
 export function activityLevel(value: number | null, max: number): number {
   if (value == null || !Number.isFinite(value) || value <= 0 || !Number.isFinite(max) || max <= 0) return 0

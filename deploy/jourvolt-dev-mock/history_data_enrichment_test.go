@@ -1,6 +1,8 @@
 package main
 
 import (
+	"math"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -116,8 +118,9 @@ func TestEnrichDriveItemAddsRangeSocAndAddress(t *testing.T) {
 			{Latitude: 30.28735, Longitude: 119.977559},
 		},
 	}
-	evidence := map[string]driveBatteryEvidence{
-		"teslamate:drive:496": {
+	key := prepareArchiveDriveTestSession(&session)
+	evidence := map[archiveDriveEvidenceKey]driveBatteryEvidence{
+		key: {
 			StartSOC:        intPointerForTest(75),
 			EndSOC:          intPointerForTest(74),
 			StartRangeKm:    floatPointerForTest(298.9),
@@ -170,8 +173,9 @@ func TestEnrichDriveItemKeepsExistingTemperature(t *testing.T) {
 	service := &telemetryService{}
 	item := map[string]any{"outside_temp_avg": 9.5}
 	session := telemetrySession{Source: "teslamate_archive", SourceRecordID: "teslamate:drive:9"}
-	evidence := map[string]driveBatteryEvidence{
-		"teslamate:drive:9": {OutsideTempAvgC: floatPointerForTest(18.4)},
+	key := prepareArchiveDriveTestSession(&session)
+	evidence := map[archiveDriveEvidenceKey]driveBatteryEvidence{
+		key: {OutsideTempAvgC: floatPointerForTest(18.4)},
 	}
 
 	service.enrichDriveItem(item, session, nil, evidence, nil, 58.545)
@@ -187,9 +191,10 @@ func TestEnrichDriveItemMarksBorrowedTemperature(t *testing.T) {
 	end := start.Add(26 * time.Minute)
 	item := map[string]any{"outside_temp_avg": nil}
 	session := telemetrySession{Source: "telemetry_mqtt", SourceRecordID: "mqtt:drive:7", StartAt: start, EndAt: &end}
-	window := &historyDriveWindow{RecordID: "teslamate:drive:42", StartAt: start.Add(110 * time.Second), EndAt: end.Add(104 * time.Second)}
-	evidence := map[string]driveBatteryEvidence{
-		"teslamate:drive:42": {OutsideTempAvgC: floatPointerForTest(-2.4)},
+	window := &historyDriveWindow{InstanceID: "synthetic-instance", VehicleID: "synthetic-vehicle", RecordID: "teslamate:drive:42", StartAt: start, EndAt: end}
+	key, _ := archiveDriveKey(window.InstanceID, window.VehicleID, window.RecordID, start, &end)
+	evidence := map[archiveDriveEvidenceKey]driveBatteryEvidence{
+		key: {OutsideTempAvgC: floatPointerForTest(-2.4)},
 	}
 
 	service.enrichDriveItem(item, session, window, evidence, nil, 58.545)
@@ -210,11 +215,12 @@ func TestEnrichDriveItemMatchesCrossSourceArchiveWindow(t *testing.T) {
 	}
 	session := telemetrySession{Source: "telemetry_mqtt", SourceRecordID: "mqtt:drive:7", StartAt: start, EndAt: &end}
 	window := &historyDriveWindow{
-		RecordID: "teslamate:drive:42", StartAt: start.Add(110 * time.Second), EndAt: end.Add(104 * time.Second),
+		InstanceID: "synthetic-instance", VehicleID: "synthetic-vehicle", RecordID: "teslamate:drive:42", StartAt: start, EndAt: end,
 		StartAddress: "归档起点", EndAddress: "归档终点",
 	}
-	evidence := map[string]driveBatteryEvidence{
-		"teslamate:drive:42": {
+	key, _ := archiveDriveKey(window.InstanceID, window.VehicleID, window.RecordID, start, &end)
+	evidence := map[archiveDriveEvidenceKey]driveBatteryEvidence{
+		key: {
 			StartSOC: intPointerForTest(80), EndSOC: intPointerForTest(72),
 			StartRangeKm: floatPointerForTest(350), EndRangeKm: floatPointerForTest(330),
 		},
@@ -251,8 +257,9 @@ func TestEnrichDriveItemKeepsExistingAddressesAndSkipsNegativeRange(t *testing.T
 		SourceRecordID: "teslamate:drive:1",
 		Route:          []telemetryRoutePoint{{Latitude: 30.291023, Longitude: 119.975891}},
 	}
-	evidence := map[string]driveBatteryEvidence{
-		"teslamate:drive:1": {
+	key := prepareArchiveDriveTestSession(&session)
+	evidence := map[archiveDriveEvidenceKey]driveBatteryEvidence{
+		key: {
 			StartRangeKm: floatPointerForTest(290),
 			EndRangeKm:   floatPointerForTest(300),
 		},
@@ -291,6 +298,9 @@ func TestEnrichChargeItemBorrowsOverlappingArchiveAddress(t *testing.T) {
 		t.Fatal("inferred charge address must be marked")
 	}
 	contract, _ := item["energy_contract"].(map[string]any)
+	if _, ok := contract["charge_mode"]; ok {
+		t.Fatalf("archive energy must not invent charge mode: %#v", contract)
+	}
 	net, _ := contract["battery_input"].(map[string]any)
 	if net["method"] != "session_counter_delta" || net["measurement_point"] != "battery_input" || net["source"] != "telemetry_mqtt" {
 		t.Fatalf("net = %v", net)
@@ -321,6 +331,44 @@ func TestEnrichChargeItemKeepsNumericContract(t *testing.T) {
 	}
 }
 
+func TestEnrichChargeItemPreservesModeAndIndependentEvidence(t *testing.T) {
+	start := time.Date(2026, 11, 14, 12, 41, 37, 0, time.UTC)
+	end := start.Add(16 * time.Minute)
+	acInput := map[string]any{"value_kwh": 14.0, "measurement_point": "ac_charger_input", "quality": "reported"}
+	original := map[string]any{
+		"version": 1, "charge_mode": "ac", "charge_mode_evidence": "observed_boundary_modes_no_conflict",
+		"battery_input": map[string]any{"value_kwh": nil}, "ac_input": acInput, "independent_evidence": "retained",
+	}
+	item := map[string]any{"charge_type": "ac", "start_date": start.Format(time.RFC3339Nano), "end_date": end.Format(time.RFC3339Nano), "energy_contract": original}
+	session := telemetrySession{Source: "telemetry_mqtt", StartAt: start, EndAt: &end}
+	places := &historyPlaceIndex{Charges: []historyChargePlace{{StartAt: start, EndAt: end, EnergyAdded: floatPointerForTest(12.3)}}}
+
+	(&telemetryService{}).enrichChargeItem(item, session, places)
+	contract, ok := item["energy_contract"].(map[string]any)
+	if !ok || contract["charge_mode"] != "ac" || contract["charge_mode_evidence"] != "observed_boundary_modes_no_conflict" ||
+		contract["independent_evidence"] != "retained" || !reflect.DeepEqual(contract["ac_input"], acInput) {
+		t.Fatalf("independent evidence lost: %#v", item["energy_contract"])
+	}
+	battery, ok := contract["battery_input"].(map[string]any)
+	if !ok || battery["value_kwh"] != 12.3 || battery["source"] != "telemetry_mqtt" {
+		t.Fatalf("archive battery input not admitted: %#v", contract["battery_input"])
+	}
+}
+
+func TestEnrichChargeItemDoesNotUpgradeUnknownContractVersion(t *testing.T) {
+	start := time.Date(2026, 11, 14, 12, 41, 37, 0, time.UTC)
+	end := start.Add(16 * time.Minute)
+	original := map[string]any{"version": 2, "charge_mode": "ac", "battery_input": map[string]any{"value_kwh": nil}}
+	item := map[string]any{"start_date": start.Format(time.RFC3339Nano), "end_date": end.Format(time.RFC3339Nano), "energy_contract": original}
+	session := telemetrySession{Source: "telemetry_mqtt", StartAt: start, EndAt: &end}
+	places := &historyPlaceIndex{Charges: []historyChargePlace{{StartAt: start, EndAt: end, EnergyAdded: floatPointerForTest(12.3)}}}
+
+	(&telemetryService{}).enrichChargeItem(item, session, places)
+	if !reflect.DeepEqual(item["energy_contract"], original) {
+		t.Fatalf("unrecognized contract version was replaced: %#v", item["energy_contract"])
+	}
+}
+
 func TestHistoryRouteCoordinateExpressionReadsBothKeyStyles(t *testing.T) {
 	expression := historyRoutePointLatitude(`s.route_json->0`)
 	if !strings.Contains(expression, `'latitude'`) || !strings.Contains(expression, `'Latitude'`) {
@@ -331,3 +379,62 @@ func TestHistoryRouteCoordinateExpressionReadsBothKeyStyles(t *testing.T) {
 func intPointerForTest(value int) *int { return &value }
 
 func floatPointerForTest(value float64) *float64 { return &value }
+
+// historySessionMap retains pointers in memory before JSON encoding.
+func TestHistoryItemPointerValuesPreserveNilZeroAndFiniteContracts(t *testing.T) {
+	address, zero, negative := "  已有地点  ", 0, -3
+	zeroFloat, finiteFloat, nan, infinity := 0.0, -2.5, math.NaN(), math.Inf(1)
+	var missingText *string
+	var missingInt *int
+	var missingFloat *float64
+	if got := historyItemText(map[string]any{"a": &address}, "a"); got != "已有地点" {
+		t.Fatalf("trimmed pointer text = %q", got)
+	}
+	if got := historyItemText(map[string]any{"a": missingText}, "a"); got != "" {
+		t.Fatalf("nil text = %q", got)
+	}
+	if got := historyItemText(map[string]any{"a": 9}, "a"); got != "" {
+		t.Fatalf("non-string text = %q", got)
+	}
+	for _, c := range []struct {
+		value *int
+		want  int
+		ok    bool
+	}{{&zero, 0, true}, {&negative, -3, true}, {missingInt, 0, false}} {
+		got, ok := historyItemInteger(map[string]any{"i": c.value}, "i")
+		if got != c.want || ok != c.ok {
+			t.Fatalf("int pointer got %d/%t, want %d/%t", got, ok, c.want, c.ok)
+		}
+	}
+	for _, c := range []struct {
+		value *float64
+		want  float64
+		ok    bool
+	}{{&zeroFloat, 0, true}, {&finiteFloat, -2.5, true}, {&nan, 0, false}, {&infinity, 0, false}, {missingFloat, 0, false}} {
+		got, ok := historyItemFloat(map[string]any{"f": c.value}, "f")
+		if got != c.want || ok != c.ok {
+			t.Fatalf("float pointer got %v/%t, want %v/%t", got, ok, c.want, c.ok)
+		}
+	}
+}
+
+func TestHistorySessionPointersPreserveDriveAndChargeAddresses(t *testing.T) {
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	startAddress, endAddress, chargeAddress := "原起点", "原终点", "原充电地点"
+	drive := telemetrySession{Source: "telemetry_mqtt", StartAt: start, EndAt: &end, StartAddress: &startAddress, EndAddress: &endAddress,
+		Route: []telemetryRoutePoint{{Latitude: 30.0, Longitude: 120.0}, {Latitude: 30.0, Longitude: 120.0}}}
+	places := &historyPlaceIndex{Points: []historyPlacePoint{{Address: "其他地点", Latitude: 30.0, Longitude: 120.0}},
+		Charges: []historyChargePlace{{Address: "其他充电地点", StartAt: start, EndAt: end}}}
+	driveItem := historySessionMap(drive, "drive", 0)
+	(&telemetryService{}).enrichDriveItem(driveItem, drive, nil, nil, places, 0)
+	if historyItemText(driveItem, "start_address") != startAddress || historyItemText(driveItem, "end_address") != endAddress {
+		t.Fatalf("drive addresses overwritten: %v / %v", driveItem["start_address"], driveItem["end_address"])
+	}
+	charge := telemetrySession{Source: "telemetry_mqtt", StartAt: start, EndAt: &end, Address: &chargeAddress}
+	chargeItem := historySessionMap(charge, "charge", 0)
+	(&telemetryService{}).enrichChargeItem(chargeItem, charge, places)
+	if historyItemText(chargeItem, "address") != chargeAddress {
+		t.Fatalf("charge address overwritten: %v", chargeItem["address"])
+	}
+}

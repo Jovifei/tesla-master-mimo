@@ -777,6 +777,24 @@ func (a *app) carResource(w http.ResponseWriter, r *http.Request, userID, path s
 		a.archiveBindingResource(w, r, userID)
 		return
 	}
+	if len(parts) >= 2 && parts[1] == "last-observations" {
+		canonical := "/api/v1/cars/" + strconv.Itoa(carID) + "/last-observations"
+		if r.Method != http.MethodGet || carID <= 0 || carID > 1<<31-1 || len(parts) != 2 || r.URL.Path != canonical || r.URL.EscapedPath() != canonical || r.URL.RawQuery != "" {
+			a.json(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+			return
+		}
+		a.lastObservations(w, r, userID, carID)
+		return
+	}
+	if len(parts) >= 2 && parts[1] == "soc-history" {
+		canonical := "/api/v1/cars/" + strconv.Itoa(carID) + "/soc-history"
+		if r.Method != http.MethodGet || carID <= 0 || carID > 1<<31-1 || len(parts) != 2 || r.URL.Path != canonical || r.URL.EscapedPath() != canonical {
+			a.json(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+			return
+		}
+		a.socHistory(w, r, userID, carID)
+		return
+	}
 	if len(parts) >= 2 && parts[1] == "battery-trend" {
 		canonical := "/api/v1/cars/" + strconv.Itoa(carID) + "/battery-trend/evidence"
 		if r.Method != http.MethodGet || carID <= 0 || carID > 1<<31-1 || len(parts) != 3 || parts[2] != "evidence" || r.URL.Path != canonical || r.URL.EscapedPath() != canonical {
@@ -1249,6 +1267,9 @@ func main() {
 	var oauth *teslaOAuth
 	var wechat *wechatService
 	telemetry := newTelemetryService(telemetrySettings, store)
+	if telemetry != nil {
+		telemetry.historyPlaceResolver = newHistoryPlaceNameResolver(os.Getenv("AMAP_WEB_SERVICE_KEY"))
+	}
 	if teslaSettings != nil {
 		cipher, err := newTokenCipher(teslaSettings.TokenKey)
 		if err != nil {

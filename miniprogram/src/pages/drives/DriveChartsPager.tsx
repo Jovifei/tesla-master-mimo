@@ -1,5 +1,6 @@
-import { Text, View } from '@tarojs/components'
-import { useMemo, useRef, useState } from 'react'
+import { Button, Text, View } from '@tarojs/components'
+import Taro from '@tarojs/taro'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Drive } from '../../services/types'
 import type { HistoryQuery } from '../../domain/history_query'
 import VisualIcon, { type VisualIconName } from '../../components/VisualIcon'
@@ -114,20 +115,63 @@ function formatValue(value: number, type: ChartType): string {
   return value.toFixed(1)
 }
 
-export default function DriveChartsPager({ rows, query, partial }: { rows: readonly Drive[]; query: HistoryQuery; partial: boolean }) {
+export function driveChartTicks(count: number, plotWidth: number, labelWidth: number, gap = 8): { index: number; left: number }[] {
+  if (count < 1 || !Number.isFinite(plotWidth) || !Number.isFinite(labelWidth) || plotWidth <= 0 || labelWidth <= 0) return []
+  const leftAt = (index: number) => Math.max(0, Math.min(plotWidth - labelWidth, (index + 0.5) / count * plotWidth - labelWidth / 2))
+  const ticks = [{ index: 0, left: leftAt(0) }]
+  for (let index = 1; index < count - 1; index++) {
+    const left = leftAt(index)
+    if (left - ticks[ticks.length - 1].left >= labelWidth + gap) ticks.push({ index, left })
+  }
+  if (count > 1) {
+    const last = { index: count - 1, left: leftAt(count - 1) }
+    while (ticks.length > 1 && last.left - ticks[ticks.length - 1].left < labelWidth + gap) ticks.pop()
+    if (last.left - ticks[0].left >= labelWidth + gap) ticks.push(last)
+  }
+  return ticks
+}
+
+export default function DriveChartsPager({ rows, query, partial, loading = false }: { rows: readonly Drive[]; query: HistoryQuery; partial: boolean; loading?: boolean }) {
   const granularity = useMemo(() => granularityFor(query, rows), [query, rows])
   const points = useMemo(() => buildPoints(rows, granularity, query), [rows, granularity, query])
   const [page, setPage] = useState(0)
   const [selected, setSelected] = useState<string | null>(null)
+  const [plotWidth, setPlotWidth] = useState(0)
+  const [labelWidth, setLabelWidth] = useState(0)
   const touch = useRef<{ x: number; y: number } | null>(null)
-  if (!points.length) return null
   const type = CHART_ORDER[page]!
   const spec = CHART_SPECS[type]
-  const visible = type === 'count' ? points : points.filter(point => chartValue(point, type) != null)
+  const visible = rows.length === 0 && (loading || partial) ? [] : type === 'count' ? points : points.filter(point => chartValue(point, type) != null)
   const values = visible.map(point => chartValue(point, type)).filter((value): value is number => value != null)
   const max = Math.max(1, ...values)
   const axisMax = type === 'count' ? Math.max(1, Math.ceil(max)) : max >= 100 ? Math.ceil(max / 10) * 10 : Math.ceil(max)
-  const labelStep = visible.length <= 7 ? 1 : visible.length <= 30 ? 3 : Math.ceil(visible.length / 6)
+  const labelKey = visible.map(point => point.label).join('|')
+  useEffect(() => {
+    let active = true
+    if (typeof Taro.createSelectorQuery !== 'function' || !visible.length) return
+    const measure = () => {
+      if (!active) return
+      const query = Taro.createSelectorQuery()
+      query.select('#drive-chart-plot').boundingClientRect(result => {
+        if (active && result && !Array.isArray(result) && result.width > 0) setPlotWidth(result.width)
+      })
+      query.selectAll('.drive-chart-label-measure').boundingClientRect(result => {
+        if (active && Array.isArray(result)) {
+          const width = Math.max(0, ...result.map(rect => rect.width))
+          if (width > 0) setLabelWidth(width)
+        }
+      })
+      query.exec()
+    }
+    measure()
+    if (typeof Taro.onWindowResize === 'function') Taro.onWindowResize(measure)
+    return () => {
+      active = false
+      if (typeof Taro.offWindowResize === 'function') Taro.offWindowResize(measure)
+    }
+  }, [labelKey, type])
+  const ticks = plotWidth && labelWidth ? driveChartTicks(visible.length, plotWidth, labelWidth)
+    : visible.length ? [{ index: 0, left: 0 }, ...(visible.length > 1 ? [{ index: visible.length - 1, left: 0 }] : [])] : []
   const chosen = visible.find(point => point.key === selected)
   const chosenValue = chosen ? chartValue(chosen, type) : null
   const start = (input: unknown) => {
@@ -147,26 +191,29 @@ export default function DriveChartsPager({ rows, query, partial }: { rows: reado
   }
   return <View className="card drive-charts-card">
     <View className="drive-chart-page" onTouchStart={start} onTouchEnd={end}>
-      <View className="drive-chart-heading"><VisualIcon name={spec.icon} /><Text>{spec.title(granularity)}</Text></View>
-      <Text className="drive-chart-unit">单位：{spec.unit}{partial ? ' · 部分数据' : ''}</Text>
+      <View className="drive-chart-heading"><VisualIcon name={spec.icon} /><Text>{spec.title(granularity)}</Text>{partial ? <Button className="drive-info-button" ariaLabel="查看图表汇总说明" onClick={() => { void Taro.showModal({ title: '图表汇总', content: loading ? '正在汇总已读取的行程。' : '部分记录尚未汇总完整，图表展示当前已读取的记录。', showCancel: false }) }}>!</Button> : null}</View>
       {chosen && chosenValue != null ? <Text className="drive-chart-tooltip">{chosen.label} · {formatValue(chosenValue, type)} {spec.unit}</Text> : null}
       {visible.length ? <View className="drive-chart-body">
         <View className="drive-chart-yaxis"><Text>{String(Math.round(axisMax))}</Text><Text>0</Text></View>
-        <View className="drive-chart-plot">
+        <View id="drive-chart-plot" className="drive-chart-plot">
           <View className="drive-chart-gridline drive-chart-gridline-top" />
           <View className="drive-chart-gridline drive-chart-gridline-bottom" />
-          <View className="drive-chart-bars">{visible.map((point, index) => {
+          <View className="drive-chart-bars">{visible.map(point => {
             const value = chartValue(point, type)
             return <View key={`${type}-${point.key}`} className="drive-chart-slot" onClick={() => setSelected(selected === point.key ? null : point.key)}>
               <View className="drive-chart-track">
                 <View className={`drive-chart-bar${selected === point.key ? ' is-selected' : ''}`} style={{ height: `${value == null || value === 0 ? 0 : Math.max(3, value / axisMax * 100)}%` }} />
               </View>
-              {index % labelStep === 0 ? <Text className="drive-chart-label">{point.label}</Text> : <Text className="drive-chart-label" />}
             </View>
           })}</View>
+          <View className="drive-chart-x-axis">{ticks.map(tick => <Text key={visible[tick.index].key} className="drive-chart-label"
+            style={plotWidth && labelWidth ? { left: `${tick.left}px`, width: `${labelWidth}px`, textAlign: 'center' }
+              : tick.index === 0 ? { left: 0 } : { right: 0 }}>{visible[tick.index].label}</Text>)}</View>
+          <View aria-hidden="true">{visible.map(point => <Text key={point.key} className="drive-chart-label-measure">{point.label}</Text>)}</View>
         </View>
-      </View> : <Text className="muted drive-chart-empty">当前范围没有可用数据</Text>}
+      </View> : <Text className="muted drive-chart-empty">{loading ? '正在汇总行程…' : '当前已读取的行程没有可用数据'}</Text>}
     </View>
+    <Text className="drive-chart-unit">横轴：日期 · 纵轴：{spec.title(granularity)}（{spec.unit}）</Text>
     <View className="drive-chart-dots">{CHART_ORDER.map((item, index) =>
       <View key={item} className={`drive-chart-dot${index === page ? ' is-selected' : ''}`} onClick={() => { setSelected(null); setPage(index) }} ariaLabel={`图表 ${index + 1}`} />)}</View>
   </View>

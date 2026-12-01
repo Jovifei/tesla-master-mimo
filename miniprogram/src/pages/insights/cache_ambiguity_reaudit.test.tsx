@@ -1,10 +1,10 @@
 import React from 'react'
 import renderer, { act, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-const platform = vi.hoisted(() => ({ request: vi.fn(), values: new Map<string, unknown>(),
+const platform = vi.hoisted(() => ({ request: vi.fn(), modal: vi.fn(), values: new Map<string, unknown>(),
   show: (() => {}) as () => void, hide: (() => {}) as () => void, unload: (() => {}) as () => void }))
 vi.mock('@tarojs/components', () => ({ Text: 'text', View: 'view', Button: 'button', Picker: 'picker', Input: 'input', Image: 'image' }))
-vi.mock('@tarojs/taro', () => ({ default: { request: platform.request,
+vi.mock('@tarojs/taro', () => ({ default: { request: platform.request, showModal: platform.modal,
   getStorageSync: (key: string) => platform.values.get(key), setStorageSync: (key: string, value: unknown) => platform.values.set(key, structuredClone(value)),
   removeStorageSync: (key: string) => platform.values.delete(key), getStorageInfoSync: () => ({ keys: [...platform.values.keys()] }) },
   useRouter: () => ({ params: { kind: 'range' } }), useDidShow: (callback: () => void) => { platform.show = callback },
@@ -42,7 +42,7 @@ it('preserves an ambiguous old archive when the real Insights consumer writes on
   expect(cached).toHaveLength(2)
   expect(cached.some(row => isHistoryIdentityAmbiguous(row))).toBe(true)
   expect(aggregateDriveHistory(cached).distance.value).toBe(10)
-  expect(tree!.root.findByProps({ className: 'insight-coverage' }).children.join('')).toBe('数据读取完成')
+  expect(tree!.root.findAllByProps({ ariaLabel: '查看统计范围说明' })).toHaveLength(0)
   const warning = '来源身份未确认的历史记录已保留，但未计入当前展示或统计'
   const shown = () => tree!.root.findAllByType('text').map(node => node.children.join('')).join('\n')
   // The current online result has no ambiguity; only the preserved archive does.
@@ -51,6 +51,9 @@ it('preserves an ambiguous old archive when the real Insights consumer writes on
   platform.request.mockRejectedValue(new Error('offline'))
   await act(async () => { platform.show(); await new Promise(resolve => setTimeout(resolve, 0)) })
   expect(shown()).toContain(warning)
-  expect(tree!.root.findByProps({ className: 'insight-coverage' }).children.join('')).toBe('本机缓存')
+  const tips = tree!.root.findAllByProps({ ariaLabel: '查看统计范围说明' })
+  expect(tips.length).toBeGreaterThan(0)
+  await act(async () => { tips[0].props.onClick({ stopPropagation() {} }) })
+  expect(platform.modal.mock.lastCall?.[0].content).toContain('本机缓存')
   expect(readHistoryCache<ReturnType<typeof normalizeDrive>>(storage, key)).toHaveLength(2)
 })

@@ -1,4 +1,5 @@
 import { historyCacheKey } from '../../services/history_cache'
+import { historyDetailDateTime } from '../../domain/history_query'
 import React from 'react'
 import renderer, { act, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -10,6 +11,7 @@ vi.mock('@tarojs/taro', () => ({ default: {
   setStorageSync: (key: string, value: unknown) => { platform.values.set(key, JSON.parse(JSON.stringify(value))) },
   showModal: platform.showModal, showToast: platform.showToast,
   removeStorageSync: (key: string) => { platform.values.delete(key) }, getStorageInfoSync: () => ({ keys: [...platform.values.keys()] }), navigateTo: platform.navigateTo,
+  createSelectorQuery: () => { const query = { select: () => query, fields: (_options: unknown, callback: (value: null) => void) => { callback(null); return query }, boundingClientRect: (callback: (value: { left: number; width: number }) => void) => { callback({ left: 0, width: 280 }); return query }, exec: () => {} }; return query },
 }, useDidShow: (callback: () => void) => { platform.show = callback }, useDidHide: (callback: () => void) => { platform.hide = callback }, useUnload: (callback: () => void) => { platform.unload = callback }, usePageScroll: () => {} }))
 let tree: ReactTestRenderer | null = null
 const start = '2026-10-14T00:00:00Z', end = '2026-10-14T00:30:00Z', origin = 'https://api.example.test'
@@ -52,6 +54,276 @@ async function click(label: string) {
   expect(button, label).toBeDefined(); await act(async () => { button!.props.onClick() }); await flush()
 }
 const shown = () => tree!.root.findAllByType('text').map(node => node.children.join('')).join('\n')
+async function expectDataNotes(expected: string) {
+  const detail = tree!.root.findByProps({ className: 'history-detail-overlay' })
+  expect(detail.findAllByProps({ className: 'detail-notes-panel' })).toHaveLength(0)
+  const target = expected.replace('费用来源：', '')
+  const text = detail.findAllByType('text').map(node => node.children.join('')).join('\n')
+  if (text.includes(target)) return
+  for (const button of detail.findAllByType('button').filter(node => /^查看.*说明$/.test(node.props.ariaLabel || ''))) {
+    platform.showModal.mockClear()
+    await act(async () => { button.props.onClick({ stopPropagation() {} }) })
+    if (String(platform.showModal.mock.lastCall?.[0].content).includes(target)) return
+  }
+  throw new Error(`Explanation not found: ${target}`)
+}
+
+it('keeps authenticated summary, disabled filters and unknown heatmap mounted before cars and history resolve', async () => {
+  let finishCars!: (value: unknown) => void, finishHistory!: (value: unknown) => void
+  platform.request.mockImplementation(({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return new Promise(resolve => { finishCars = resolve })
+    if (url.includes('/charges?')) return new Promise(resolve => { finishHistory = resolve })
+    return Promise.resolve(response({ charge: null }))
+  })
+  const Page = (await import('./index')).default
+  await act(async () => { tree = renderer.create(<Page />) })
+  const summary = tree!.root.findByProps({ className: 'card history-interval' })
+  const chart = tree!.root.findByProps({ className: 'card charge-month-chart' })
+  expect(summary.props.ariaLabel).toBe('正在加载汇总')
+  expect(summary.findAll(node => node.type === 'text' && String(node.props.className).split(' ').includes('metric-value')).map(node => node.children.join(''))).toEqual(['—', '—', '—', '—'])
+  const filters = tree!.root.findByProps({ className: 'history-charge-filter-row' })
+  expect(filters.findAllByType('picker' as React.ElementType).every(node => node.props.disabled)).toBe(true)
+  expect(filters.findAllByType('button').every(node => node.props.disabled)).toBe(true)
+  expect(summary.findAllByType('picker' as React.ElementType)).toHaveLength(0)
+  expect(chart.findAll(node => Array.isArray(node.props.cells))[0].props.cells.every((cell: any) => cell.value === null && cell.display === '正在读取')).toBe(true)
+  await act(async () => { platform.show() }); await flush()
+  expect(tree!.root.findByProps({ className: 'card history-interval' })).toBe(summary)
+  await act(async () => { finishCars(response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }] })) }); await flush()
+  expect(tree!.root.findByProps({ className: 'card charge-month-chart' })).toBe(chart)
+  expect(summary.findAll(node => node.type === 'text' && String(node.props.className).split(' ').includes('metric-value')).map(node => node.children.join(''))).toEqual(['—', '—', '—', '—'])
+  await act(async () => { finishHistory(response({ charges: [], meta: { page: 1, show: 20, total_pages: 1 } })) }); await flush()
+  expect(tree!.root.findByProps({ className: 'card history-interval' })).toBe(summary)
+  expect(summary.findByProps({ ariaLabel: '充电次数 0 次' })).toBeDefined()
+  const cells = chart.findAll(node => Array.isArray(node.props.cells))[0].props.cells
+  expect(cells.every((cell: any) => cell.value === null && cell.display === '无记录')).toBe(true)
+})
+it('does not display authenticated history shells for a logged-out visitor', async () => {
+  platform.values.clear()
+  const Page = (await import('./index')).default
+  await act(async () => { tree = renderer.create(<Page />) })
+  expect(tree!.root.findAllByProps({ className: 'card history-interval' })).toHaveLength(0)
+  expect(tree!.root.findAllByProps({ className: 'card charge-month-chart' })).toHaveLength(0)
+})
+it('retains cached summary and heatmap values while refreshed history is pending', async () => {
+  await mount()
+  const previous = platform.request.getMockImplementation()!
+  let finish!: (value: unknown) => void, finishCars!: (value: unknown) => void
+  platform.request.mockImplementation((options: { url: string }) => options.url.endsWith('/cars') ? new Promise(resolve => { finishCars = resolve }) :
+    options.url.includes('/charges?') ? new Promise(resolve => { finish = resolve }) : previous(options))
+  await click('刷新')
+  expect(tree!.root.findByProps({ className: 'card history-interval' }).findByProps({ ariaLabel: '充电量 8 kWh' })).toBeDefined()
+  const chart = tree!.root.findByProps({ className: 'card charge-month-chart' })
+  expect(chart.findAll(node => Array.isArray(node.props.cells))[0].props.cells.some((cell: any) => cell.value === 8)).toBe(true)
+  await detail()
+  expect(platform.request.mock.calls.some(([options]) => options.url.endsWith('/charges/1'))).toBe(false)
+  await act(async () => { finishCars(response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }] })) }); await flush()
+  expect(tree!.root.findByProps({ className: 'card history-interval' }).findByProps({ ariaLabel: '充电量 8 kWh' })).toBeDefined()
+  await act(async () => { finish(response({ charges: [charge], meta: { page: 1, show: 20, total_pages: 1 } })) }); await flush()
+})
+it('shows peak and mean in ended-charge summary while retaining the terminal zero report', async () => {
+  const ended = { ...charge, charge_details: [
+    { date: start, battery_level: 20, charger_details: { charger_power: 10 } },
+    { date: end, battery_level: 80, charger_details: { charger_power: 0 } },
+  ] }
+  const previous = platform.request.getMockImplementation()!
+  platform.request.mockImplementation((options: { url: string }) => options.url.endsWith('/charges/1') ? Promise.resolve(response({ charge: ended })) : previous(options))
+  await mount(); await detail()
+  const summary = tree!.root.findByProps({ className: 'telemetry-metric-strip charge-detail-summary' })
+  expect(summary.findAll(node => node.props.icon != null)).toHaveLength(0)
+  expect(summary.findByProps({ ariaLabel: '充电费用 0 EUR' })).toBeDefined()
+  expect(summary.findAllByProps({ ariaLabel: '末次功率 0 kW' })).toHaveLength(0)
+  expect(summary.findByProps({ ariaLabel: '样本峰值功率 10 kW' })).toBeDefined()
+  expect(summary.findByProps({ ariaLabel: '样本平均功率 5 kW' })).toBeDefined()
+  await click('功率')
+  await expectDataNotes('末次报告功率 0 kW')
+  await click('曲线')
+  const powerCurve = tree!.root.findAllByProps({ id: 'charge-detail-power' }).find(node => node.props.points)!
+  expect(powerCurve.props.unit).toBe('kW')
+  expect(powerCurve.props.points.map((point: { powerKw: number | null }) => point.powerKw)).toEqual([10, 0])
+  const plot = tree!.root.findByProps({ id: 'charge-detail-power-plot' })
+  await act(async () => { plot.props.onTouchStart({ touches: [{ clientX: 270 }] }) })
+  const curveCard = plot.parent!
+  expect(curveCard.findByProps({ className: 'analysis-cursor' }).children.join('')).toContain('0 kW')
+  expect(tree!.root.findAllByType('button').some(node => node.children.join('') === '编辑本机费用')).toBe(true)
+})
+it('aligns the power KPIs without removing the paired battery metrics icons', async () => {
+  await mount(); await detail()
+  const battery = tree!.root.findByProps({ className: 'detail-tab-panel detail-tab-panel-battery' })
+  expect(battery.findAll(node => node.props.icon != null)).toHaveLength(2)
+  await click('功率')
+  const power = tree!.root.findByProps({ className: 'detail-tab-panel detail-tab-panel-power' })
+  expect(power.findAll(node => node.props.icon != null)).toHaveLength(0)
+  expect(power.findByProps({ ariaLabel: '报告功率 0 kW' })).toBeDefined()
+  expect(power.findByProps({ ariaLabel: '样本平均功率 5 kW' })).toBeDefined()
+})
+it.each([0, 11])('initializes mixed raw charge samples on the first reported SOC %s and preserves a later selection', async soc => {
+  const mixed = { ...charge, charge_details: [
+    { date: start, dc_energy_in_kwh: 0.1 },
+    { date: '2026-10-14T00:00:01Z', battery_level: null },
+    { date: '2026-10-14T00:00:02Z', battery_level: soc },
+    { date: '2026-10-14T00:00:03Z', battery_level: 12 },
+  ] }
+  const previous = platform.request.getMockImplementation()!
+  platform.request.mockImplementation((options: { url: string }) => options.url.endsWith('/charges/1') ? Promise.resolve(response({ charge: mixed })) : previous(options))
+  await mount(); await detail(); await click('曲线')
+  const curve = () => tree!.root.findAllByProps({ id: 'charge-detail-soc' }).find(node => node.props.points)!
+  expect(curve().props.points).toHaveLength(4)
+  expect(curve().props.points[0].fieldState.batteryLevel).toBe('absent')
+  expect(curve().props.points[1].fieldState.batteryLevel).toBe('invalid')
+  expect(curve().props.selected).toBe(2)
+  expect(tree!.root.findByProps({ className: 'analysis-cursor' }).children.join('')).toContain(`${soc} %`)
+  await act(async () => { curve().props.onSelect(3) })
+  await click('电量'); await click('曲线')
+  expect(curve().props.selected).toBe(3)
+})
+
+it('keeps the charge heading to back and places relevant explanations beside metrics', async () => {
+  await mount()
+  expect(tree!.root.findAllByProps({ ariaLabel: '查看充电数据来源' })).toHaveLength(0)
+  await detail()
+  const panel = tree!.root.findByProps({ className: 'history-detail-overlay' })
+  const heading = panel.findByProps({ className: 'history-detail-heading' })
+  expect(heading.findAllByProps({ ariaLabel: '展开数据说明' })).toHaveLength(0)
+  expect(heading.findAllByProps({ className: 'section-title' })).toHaveLength(0)
+  expect(heading.findAll(node => node.props.className === 'detail-back' || node.props.className === 'detail-back history-back-space')).toHaveLength(1)
+  expect(panel.findAllByProps({ ariaLabel: '查看费用说明' })).toHaveLength(1)
+  expect(panel.findAllByProps({ className: 'detail-notes-panel' })).toHaveLength(0)
+  await expectDataNotes('费用来源：服务端报告0费用')
+  await click('功率')
+  await expectDataNotes('本次充电有效采样：功率 2 点')
+  expect(shown()).not.toContain('来源：车辆遥测')
+})
+
+it('uses a short missing metric value while preserving the precise accessible reason', async () => {
+  const missing = { ...charge, charge_type: undefined, energy_contract: undefined, charge_energy_used: null, charge_details: [] }
+  platform.request.mockImplementation(async ({ url }: { url: string }) => url.endsWith('/cars') ? response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }] }) :
+    url.endsWith('/current') ? response({ charge: null }) : url.endsWith('/charges/1') ? response({ charge: missing }) : response({ charges: [missing], meta: { page: 1, show: 20, total_pages: 1 } }))
+  await mount(); await detail()
+  const input = tree!.root.findByProps({ ariaLabel: '输入电量（历史报告） 本次未取得记录' })
+  expect(input.findByProps({ className: 'metric-value' }).children.join('')).toBe('—')
+  await expectDataNotes('本次未取得输入电量记录，不能推断充电模式或补造数值。')
+})
+async function selectChargeFilter(option: string, value: number) {
+  const picker = tree!.root.findAllByType('picker' as React.ElementType).find(node => node.props.range?.includes(option))
+  expect(picker, option).toBeDefined()
+  await act(async () => { picker!.props.onChange({ detail: { value } }) }); await flush()
+}
+
+it('keeps confirmed charge modes consistent between labels and filters without inventing AC', async () => {
+  const known = { ...charge, address: '合成站甲' }
+  const unknown = { ...charge, charge_id: 2, session_id: 'unknown-mode', address: '合成站乙',
+    source: 'teslamate_archive', charge_type: undefined, energy_contract: undefined, charge_energy_added: 8 }
+  platform.request.mockImplementation(async ({ url }: { url: string }) => url.endsWith('/cars')
+    ? response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }] }) : url.endsWith('/current') ? response({ charge: null })
+      : response({ charges: [known, unknown], meta: { page: 1, show: 20, total_pages: 1 } }))
+  await mount()
+  expect(tree!.root.findAllByProps({ className: 'history-record' })).toHaveLength(2)
+  expect(shown()).toContain('AC 充电')
+  expect(shown()).toContain('模式未确认')
+  await selectChargeFilter('AC', 1)
+  expect(tree!.root.findAllByProps({ className: 'history-record' })).toHaveLength(1)
+  expect(shown()).toContain('合成站甲')
+  expect(shown()).not.toContain('合成站乙')
+  await selectChargeFilter('AC', 0)
+  expect(tree!.root.findAllByProps({ className: 'history-record' })).toHaveLength(2)
+})
+
+it('classifies a visible partial estimate as an amount without adding it to the whole-bill total', async () => {
+  const partial = { charge_id: 5, session_id: 'partial-charge', source: 'telemetry_mqtt', source_instance_id: 'source-a',
+    source_vehicle_id: 'vehicle-a', source_record_id: 'record-a', quality_state: 'incomplete',
+    start_date: start, end_date: end, cost: null, currency_code: 'CNY', duration_min: 30,
+    energy_contract: { version: 1, battery_input: { method: 'session_counter_delta', measurement_point: 'battery_input',
+      source: 'telemetry_mqtt', source_field: 'DCChargingEnergyIn', quality: 'unknown', reason: 'partial_counter_window',
+      start_date: start, end_date: end, observed_start_at: '2026-10-14T00:05:00Z', observed_end_at: '2026-10-14T00:25:00Z',
+      time_basis: 'collector_received_at', coverage_kind: 'endpoints', coverage_ratio: 2 / 3, covered_energy_kwh: 10 } } }
+  platform.request.mockImplementation(async ({ url }: { url: string }) => url.endsWith('/cars')
+    ? response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }] }) : url.endsWith('/current') ? response({ charge: null })
+      : response({ charges: [partial], meta: { page: 1, show: 20, total_pages: 1 } }))
+  await mount()
+  expect(tree!.root.findByProps({ ariaLabel: '充电费用 ≈¥11.40' })).toBeDefined()
+  expect(tree!.root.findByProps({ ariaLabel: '充电次数 1 次' })).toBeDefined()
+  expect(tree!.root.findByProps({ ariaLabel: '充电量 暂无数据' })).toBeDefined()
+  expect(tree!.root.findByProps({ ariaLabel: '费用 暂无数据' })).toBeDefined()
+  await selectChargeFilter('金额未知', 1)
+  expect(tree!.root.findAllByProps({ className: 'history-record' })).toHaveLength(1)
+  expect(tree!.root.findByProps({ ariaLabel: '费用 暂无数据' })).toBeDefined()
+  await selectChargeFilter('金额未知', 2)
+  expect(tree!.root.findAllByProps({ className: 'history-record' })).toHaveLength(0)
+})
+
+it.each([{ covered: 46.7, valid: true }, { covered: 0, valid: true }, { covered: 46.7, valid: false }])('renders only qualified partial battery energy (covered=$covered, valid=$valid)', async ({ covered, valid }) => {
+  const partial = { charge_id: 5, session_id: 'partial-charge', source: 'telemetry_mqtt', source_instance_id: 'source-a', source_vehicle_id: 'vehicle-a', source_record_id: 'record-a', quality_state: 'incomplete',
+    start_date: start, end_date: end, cost: null, currency_code: 'CNY', duration_min: 30,
+    energy_contract: { version: 1, battery_input: { method: 'session_counter_delta', measurement_point: 'battery_input', source: 'telemetry_mqtt',
+      source_field: valid ? 'DCChargingEnergyIn' : 'untrusted_field', quality: 'unknown', reason: 'partial_counter_window', start_date: start, end_date: end,
+      observed_start_at: '2026-10-14T00:05:00Z', observed_end_at: '2026-10-14T00:25:00Z', time_basis: 'collector_received_at', coverage_kind: 'endpoints', coverage_ratio: 2 / 3, covered_energy_kwh: covered } } }
+  platform.request.mockImplementation(async ({ url }: { url: string }) => url.endsWith('/cars') ? response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }] })
+    : url.endsWith('/current') ? response({ charge: null }) : url.endsWith('/charges/5') ? response({ charge: partial })
+      : response({ charges: [partial], meta: { page: 1, show: 20, total_pages: 1 } }))
+  await mount()
+  const row = tree!.root.findByProps({ className: 'history-record' })
+  expect(row.findAllByProps({ ariaLabel: `已采集电量 ${covered.toFixed(1)} kWh` })).toHaveLength(valid ? 1 : 0)
+  const cached = platform.values.get(historyCacheKey('charges', 'owner', 'uid7', origin)) as { items: { energyAddedKwh: number | null }[] }
+  expect(cached.items[0].energyAddedKwh).toBeNull()
+  expect(tree!.root.findByProps({ ariaLabel: '充电量 暂无数据' })).toBeDefined()
+  await detail()
+  const panel = tree!.root.findByProps({ className: 'history-detail-overlay' })
+  if (valid) {
+    expect(panel.findByProps({ ariaLabel: `电池充入（已采集） ${covered} kWh` })).toBeDefined()
+    await expectDataNotes('全程电量未知')
+    await expectDataNotes(historyDetailDateTime('2026-10-14T00:05:00Z'))
+  } else expect(panel.findByProps({ ariaLabel: '电池充入 未取得详情' })).toBeDefined()
+})
+
+it('clears charge type, amount, location and date filters together', async () => {
+  const known = { ...charge, address: '合成站甲' }
+  const other = { ...charge, charge_id: 2, session_id: 'other-mode', address: '合成站乙',
+    source: 'teslamate_archive', charge_type: undefined, energy_contract: undefined, charge_energy_added: 8 }
+  platform.request.mockImplementation(async ({ url }: { url: string }) => url.endsWith('/cars')
+    ? response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }] }) : url.endsWith('/current') ? response({ charge: null })
+      : response({ charges: [known, other], meta: { page: 1, show: 20, total_pages: 1 } }))
+  await mount()
+  await selectChargeFilter('AC', 1)
+  await selectChargeFilter('金额未知', 1)
+  await selectChargeFilter('合成站甲', 1)
+  await click('筛选')
+  const dates = tree!.root.findAllByType('picker' as React.ElementType).filter(node => node.props.mode === 'date')
+  await act(async () => { dates[0].props.onChange({ detail: { value: '2026-10-13' } }) }); await flush()
+  expect(tree!.root.findAllByProps({ className: 'history-record' })).toHaveLength(0)
+  await click('清除筛选')
+  expect(tree!.root.findAllByProps({ className: 'history-record' })).toHaveLength(2)
+  expect(dates.map(node => node.props.value)).toEqual(['', ''])
+  for (const option of ['AC', '金额未知', '合成站甲']) {
+    const picker = tree!.root.findAllByType('picker' as React.ElementType).find(node => node.props.range?.includes(option))
+    expect(picker?.props.value, option).toBe(0)
+  }
+})
+it('keeps today visible when selecting the last 30 days just after local midnight', async () => {
+  vi.stubEnv('TZ', 'Asia/Shanghai')
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date('2026-11-25T16:30:00.000Z'))
+  try {
+    expect(new Date().getTimezoneOffset()).toBe(-480)
+    const todayCharge = {
+      charge_id: 26, session_id: 'qa-date-boundary', source: 'teslamate_archive', quality_state: 'observed',
+      start_date: '2026-11-25T16:05:00.000Z', end_date: '2026-11-25T16:20:00.000Z',
+      duration_min: 15, charge_energy_added: 10, address: '合成日期测试地点',
+    }
+    platform.request.mockImplementation(async ({ url }: { url: string }) => {
+      if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'uid7', name: '合成车辆' }] })
+      if (url.endsWith('/current')) return response({ charge: null })
+      return response({ charges: [todayCharge], meta: { page: 1, show: 20, total_pages: 1 } })
+    })
+    await mount()
+    expect(tree!.root.findAllByProps({ className: 'history-record' })).toHaveLength(1)
+    await click('最近30天')
+    const query = platform.values.get(`${historyCacheKey('charges', 'owner', 'uid7', origin)}.query`)
+    expect(query).toMatchObject({ startDate: '2026-10-28', endDate: '2026-11-26', relativeDays: 30 })
+    expect(tree!.root.findAllByProps({ className: 'history-record' })).toHaveLength(1)
+  } finally {
+    vi.useRealTimers()
+  }
+})
 it('keeps an ambiguous cached charge out of the list and totals without inline chrome', async () => {
   const warning = '来源身份未确认的历史记录已保留，但未计入当前展示或统计'
   await mount()
@@ -119,6 +391,7 @@ it('does not call a failed current-charge request an unmaterialized session', as
   await mount(); await flush()
   expect(shown()).not.toContain('充电即将开始')
   expect(shown()).toContain('网络暂时不可用')
+  expect(tree!.root.findAllByProps({ ariaLabel: '查看充电数据来源' })).toHaveLength(0)
 })
 it('renders a qualified live current-charge snapshot without inventing its start time', async () => {
   const live = { charge_id: 7, source: 'fleet_api', quality_state: 'observed', quality_reason: 'live_provider_snapshot',
@@ -206,7 +479,10 @@ it.each(['missing-mode', 'dc-mode', 'uppercase-mode', 'mismatched-basis', 'blank
   const panel = tree!.root.findByProps({ className: 'history-detail-overlay' })
   expect(panel.findByProps({ ariaLabel: '电池充入 8 kWh' })).toBeDefined()
   expect(panel.findByProps({ ariaLabel: `${reason === 'dc-mode' ? '输入电量（模式未确认）' : 'AC 输入'} 10 kWh` })).toBeDefined()
-  expect(panel.findByProps({ ariaLabel: 'AC输入效率 暂无数据' })).toBeDefined()
+  expect(panel.findAllByProps({ ariaLabel: 'AC输入效率 本次未取得记录' }).filter(node => node.type === 'view')).toHaveLength(reason === 'dc-mode' ? 0 : 1)
+  if (reason === 'mismatched-basis') {
+    await expectDataNotes('缺少合格的同窗')
+  }
 })
 it('shows a normalized AC/fast-charge conflict as unknown without losing reported energy or bill', async () => {
   const conflicting = { ...charge, fast_charger_present: true }
@@ -224,9 +500,35 @@ it('shows a normalized AC/fast-charge conflict as unknown without losing reporte
   expect(panel.findByProps({ ariaLabel: '电池充入 8 kWh' })).toBeDefined()
   expect(panel.findByProps({ ariaLabel: '输入电量（模式未确认） 10 kWh' })).toBeDefined()
   expect(panel.findByProps({ ariaLabel: '充电费用 0 EUR' })).toBeDefined()
-  expect(panel.findByProps({ ariaLabel: 'AC输入效率 暂无数据' })).toBeDefined()
-  expect(panel.findAllByProps({ className: 'section-title' }).map(node => node.children.join(''))).not.toContain('电压与电流')
+  expect(panel.findAllByProps({ ariaLabel: 'AC输入效率 本次未取得记录' }).filter(node => node.type === 'view')).toHaveLength(0)
+  await expectDataNotes('模式未确认')
+  await click('功率')
+  expect(panel.findAllByProps({ className: 'section-title' }).map(node => node.children.join(''))).toContain('电压与电流')
 })
+it.each(['dc', 'unknown'])('shows only identity- and time-qualified voltage/current samples for %s mode without granting AC efficiency', async mode => {
+  const variant = { ...charge, source: 'teslamate_archive', charge_type: mode === 'dc' ? 'dc' : undefined,
+    energy_contract: null, charge_energy_added: 8,
+    charge_details: [
+      { date: start, charger_details: { charger_voltage: 230, charger_actual_current: 0 } },
+      { date: end, charger_details: { charger_voltage: 240, charger_actual_current: 16 } },
+      { date: start, source: 'other', charger_details: { charger_voltage: 999, charger_actual_current: 999 } },
+      { date: '2026-10-14T01:00:00Z', charger_details: { charger_voltage: 999, charger_actual_current: 999 } },
+    ] }
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }] })
+    if (url.endsWith('/current')) return response({ charge: null })
+    if (url.endsWith('/charges/1')) return response({ charge: variant })
+    return response({ charges: [variant], meta: { page: 1, show: 20, total_pages: 1 } })
+  })
+  await mount(); await detail(); await click('功率')
+  const panel = tree!.root.findByProps({ className: 'history-detail-overlay' })
+  expect(panel.findByProps({ ariaLabel: '样本平均电压 235 V' })).toBeDefined()
+  expect(panel.findByProps({ ariaLabel: '样本平均电流 8 A' })).toBeDefined()
+  expect(panel.findAllByProps({ ariaLabel: 'AC输入效率 本次未取得记录' }).filter(node => node.type === 'view')).toHaveLength(0)
+  expect(shown()).not.toContain('999')
+  await expectDataNotes('电压 2 点、电流 2 点')
+})
+
 it('treats a malformed conflict marker in the reopened offline cache as unknown mode', async () => {
   await mount()
   await act(async () => { platform.hide() })
@@ -242,7 +544,7 @@ it('treats a malformed conflict marker in the reopened offline cache as unknown 
   expect(shown()).toContain('模式未确认')
   expect(panel.findByProps({ ariaLabel: '输入电量（模式未确认） 10 kWh' })).toBeDefined()
   expect(panel.findByProps({ ariaLabel: '充电费用 0 EUR' })).toBeDefined()
-  expect(panel.findByProps({ ariaLabel: 'AC输入效率 暂无数据' })).toBeDefined()
+  expect(panel.findAllByProps({ ariaLabel: 'AC输入效率 本次未取得记录' }).filter(node => node.type === 'view')).toHaveLength(0)
 })
 it('preserves qualified zero battery input as zero percent efficiency', async () => {
   const altered = { ...charge, energy_contract: { ...charge.energy_contract, battery_input: metric(0, 'battery_input') } }
@@ -252,8 +554,8 @@ it('preserves qualified zero battery input as zero percent efficiency', async ()
   expect(tree!.root.findByProps({ ariaLabel: 'AC输入效率 0%' })).toBeDefined()
 })
 it.each([{ change: 'power', resumeOffline: false }, { change: 'window', resumeOffline: true }, { change: 'weak', resumeOffline: false }, { change: 'cost', resumeOffline: false }])('reconciles $change cached charge evidence and invalidates only superseded summary/samples (offline=$resumeOffline)', async ({ change, resumeOffline }) => {
-  await mount(); await detail()
-  expect(tree!.root.findByProps({ ariaLabel: '样本平均功率 5 kW' })).toBeDefined()
+  await mount(); await detail(); await click('功率')
+  expect(tree!.root.findByProps({ className: 'detail-tab-panel detail-tab-panel-power' }).findByProps({ ariaLabel: '样本平均功率 5 kW' })).toBeDefined()
   await act(async () => { platform.hide() })
   const updated = { ...charge, charge_details: undefined,
     ...(change === 'power' ? { charger_power: 225 } : change === 'window' ? { end_date: '2026-10-14T01:00:00Z' } : change === 'weak' ? { energy_contract: undefined, charger_power: undefined } : { cost: 42 }) }
@@ -273,20 +575,86 @@ it.each([{ change: 'power', resumeOffline: false }, { change: 'window', resumeOf
   await act(async () => { platform.show() }); await flush()
   const panel = tree!.root.findByProps({ className: 'history-detail-overlay' })
   if (change === 'power') expect(panel.findByProps({ ariaLabel: '报告功率 225 kW' })).toBeDefined()
-  if (change === 'power' || change === 'window') expect(panel.findByProps({ ariaLabel: '样本平均功率 暂无数据' })).toBeDefined()
+  const powerPanel = panel.findByProps({ className: 'detail-tab-panel detail-tab-panel-power' })
+  if (change === 'power' || change === 'window') expect(powerPanel.findByProps({ ariaLabel: '样本平均功率 未取得详情' })).toBeDefined()
   else {
-    expect(panel.findByProps({ ariaLabel: '样本平均功率 5 kW' })).toBeDefined()
+    expect(powerPanel.findByProps({ ariaLabel: '样本平均功率 5 kW' })).toBeDefined()
+    await click('电量')
     expect(panel.findByProps({ ariaLabel: '电池充入 8 kWh' })).toBeDefined()
   }
   if (change === 'cost') expect(panel.findByProps({ ariaLabel: '充电费用 42 EUR' })).toBeDefined()
 })
+it('shows only the chosen charge detail panel after each tab click', async () => {
+  await mount(); await detail()
+  const panel = tree!.root.findByProps({ className: 'history-detail-overlay' })
+  const assertActive = (key: string, title: string) => {
+    const panels = panel.findAllByType('view').filter(node => String(node.props.className ?? '').split(' ').includes('detail-tab-panel'))
+    expect(panels).toHaveLength(1)
+    const visible = panels.filter(node => !String(node.props.className).split(' ').includes('is-panel-hidden'))
+    expect(visible).toHaveLength(1)
+    expect(visible[0].props.className).toContain(`detail-tab-panel-${key}`)
+    expect(visible[0].findAllByType('text').some(node => node.children.join('') === title)).toBe(true)
+  }
+  assertActive('battery', '电量')
+  for (const [label, key, title] of [['功率', 'power', '功率'], ['曲线', 'curves', '充电电量变化'], ['电量', 'battery', '电量']]) {
+    const tab = panel.findAllByType('button').find(node => node.children.join('') === label)
+    expect(tab).toBeDefined()
+    await act(async () => { tab!.props.onClick() })
+    assertActive(key, title)
+  }
+})
+it('remounts the active charge panels and all eight canvases without resetting the shared raw cursor', async () => {
+  const measured = { ...charge, charge_details: [
+    charge.charge_details[0],
+    { date: '2026-10-14T00:01:00Z', ac_input_current: 0, sample_provenance: { field: 'ChargeAmps', unit: 'A', source: 'telemetry_mqtt', time_basis: 'collector_received_at' } },
+    { date: '2026-10-14T00:02:00Z', pack_voltage: 398, sample_provenance: { field: 'PackVoltage', unit: 'V', source: 'telemetry_mqtt', time_basis: 'collector_received_at' } },
+    { date: '2026-10-14T00:03:00Z', pack_current: -12, sample_provenance: { field: 'PackCurrent', unit: 'A', source: 'telemetry_mqtt', time_basis: 'collector_received_at' } },
+    charge.charge_details[1],
+  ] }
+  const previous = platform.request.getMockImplementation()!
+  platform.request.mockImplementation((options: { url: string }) => options.url.endsWith('/charges/1') ? Promise.resolve(response({ charge: measured })) : previous(options))
+  await mount(); await detail()
+  const battery = tree!.root.findByProps({ className: 'detail-tab-panel detail-tab-panel-battery' })
+  expect(tree!.root.findAllByType('canvas' as React.ElementType)).toHaveLength(0)
+  await click('功率')
+  expect(tree!.root.findAllByProps({ className: 'detail-tab-panel detail-tab-panel-battery' })).toHaveLength(0)
+  await click('曲线')
+  const firstPanel = tree!.root.findByProps({ className: 'detail-tab-panel detail-tab-panel-curves' })
+  const firstCanvases = tree!.root.findAllByType('canvas' as React.ElementType)
+  expect(firstCanvases).toHaveLength(8)
+  const soc = () => tree!.root.findAllByProps({ id: 'charge-detail-soc' }).find(node => node.props.points)!
+  const points = soc().props.points
+  expect(points[1].acInputCurrentA).toBe(0)
+  expect(points[3].packCurrentA).toBe(-12)
+  await act(async () => { soc().props.onSelect(4) })
+  expect(soc().props.selected).toBe(4)
+  await click('功率')
+  expect(tree!.root.findAllByType('canvas' as React.ElementType)).toHaveLength(0)
+  expect(tree!.root.findAllByProps({ className: 'detail-tab-panel detail-tab-panel-curves' })).toHaveLength(0)
+  await click('电量')
+  expect(tree!.root.findByProps({ className: 'detail-tab-panel detail-tab-panel-battery' })).not.toBe(battery)
+  await click('曲线')
+  expect(tree!.root.findByProps({ className: 'detail-tab-panel detail-tab-panel-curves' })).not.toBe(firstPanel)
+  const canvases = tree!.root.findAllByType('canvas' as React.ElementType)
+  expect(canvases).toHaveLength(8)
+  canvases.forEach((canvas, index) => expect(canvas).not.toBe(firstCanvases[index]))
+  expect(soc().props.points).toBe(points)
+  expect(soc().props.selected).toBe(4)
+  expect(platform.request.mock.calls.filter(([request]) => request.url.endsWith('/charges/1'))).toHaveLength(1)
+})
 it('renders actual parsed charge detail in App section order, real sample extrema/zero and inline five curves', async () => {
   await mount(); await detail()
-  const titles = tree!.root.findAllByProps({ className: 'section-title' }).map(node => node.children.join(''))
-  const startIndex = titles.indexOf('充电详情')
-  expect(titles.slice(startIndex)).toEqual(['充电详情', '位置与费用', '电量', '电池', '功率', '电压与电流', '温度', '充电电量变化', '充电功率', '充电电压', '充电电流', '环境温度'])
-  for (const label of ['AC输入效率 80%', '起始SOC 20%', '结束SOC 80%', '样本最高功率 10 kW', '样本最低功率 0 kW', '样本平均功率 5 kW', '样本平均电压 235 V', '样本平均电流 8 A', '样本平均温度 21 °C']) expect(tree!.root.findAllByProps({ ariaLabel: label }), label).toHaveLength(1)
-  expect(shown()).toContain('功率 2 / 电压 2 / 电流 2 / 温度 2 点')
+  const activeTitles = () => {
+    return tree!.root.findByProps({ className: 'history-detail-overlay' }).findAllByProps({ className: 'section-title' }).map(node => node.children.join(''))
+  }
+  expect(activeTitles()).toEqual(['位置与费用', '电量', '电池'])
+  for (const label of ['AC输入效率 80%', '起始SOC 20%', '结束SOC 80%']) expect(tree!.root.findAllByProps({ ariaLabel: label }), label).toHaveLength(1)
+  await click('功率')
+  expect(activeTitles()).toEqual(['位置与费用', '功率', '电压与电流', '温度'])
+  for (const label of ['样本最高功率 10 kW', '样本最低功率 0 kW', '样本平均功率 5 kW', '样本平均电压 235 V', '样本平均电流 8 A', '样本平均温度 21 °C']) expect(tree!.root.findByProps({ className: 'detail-tab-panel detail-tab-panel-power' }).findAllByProps({ ariaLabel: label }), label).toHaveLength(1)
+  await expectDataNotes('功率 2 点、电压 2 点、电流 2 点、温度 2 点')
+  await click('曲线')
+  expect(activeTitles()).toEqual(['位置与费用', '充电电量变化', '充电功率', '充电电压', '充电电流', '环境温度'])
   // App parity: the five curves are inline in the detail; there is no
   // jump-to-analysis entry anymore.
   expect(tree!.root.findAllByType('button').some(node => node.children.join('') === '查看SOC、功率、电压、电流、温度曲线')).toBe(false)
@@ -302,7 +670,7 @@ it('saves and restores a local charge cost without fetching or modifying remote 
   platform.showModal.mockResolvedValueOnce({ confirm: true, content: '15.75' })
   await click('编辑本机费用')
   expect(tree!.root.findByProps({ ariaLabel: '充电详情' }).findByProps({ ariaLabel: '充电费用 15.75 EUR' })).toBeDefined()
-  expect(shown()).toContain('费用来源：本机手动设置')
+  await expectDataNotes('费用来源：本机手动设置')
   platform.showModal.mockResolvedValueOnce({ confirm: false, cancel: true })
   await click('使用原始记录')
   expect(tree!.root.findByProps({ ariaLabel: '充电详情' }).findByProps({ ariaLabel: '充电费用 15.75 EUR' })).toBeDefined()
@@ -328,7 +696,7 @@ it('keeps the original timeline when the same charge identity returns a differen
   platform.request.mockImplementation(async (options: { url: string }) => options.url.endsWith('/charges/1')
     ? response({ charge: { ...charge, end_date: '2026-10-14T00:30:00.000000001Z' } }) : original(options))
   await detail()
-  expect(shown()).toContain('充电详情时间与列表不一致')
+  await expectDataNotes('充电详情时间与列表不一致')
   expect(tree!.root.findAllByProps({ id: 'charge-detail-power' })).toHaveLength(0)
 })
 
@@ -360,7 +728,7 @@ it('shows an App-style short address, marked default-price estimate and only ret
   await detail()
   const panel = tree!.root.findByProps({ className: 'history-detail-overlay' })
   expect(panel.findByProps({ ariaLabel: '充电费用 ≈¥27.38' })).toBeDefined()
-  expect(shown()).toContain('费用来源：按 App 默认 ¥1.14/kWh 与合格电池充入量估算')
+  await expectDataNotes('费用来源：按 App 默认 ¥1.14/kWh 与合格电池充入量估算')
   expect(panel.findAllByType('map' as React.ElementType)).toHaveLength(0)
   expect(panel.findAllByProps({ className: 'section-title' }).map(node => node.children.join(''))).not.toContain('电压与电流')
 })
@@ -384,7 +752,18 @@ it('shows a map only for a valid online detail coordinate', async () => {
   const map = tree!.root.findByType('map' as React.ElementType)
   expect(map.props.latitude).not.toBe(31.2)
   expect(map.props.longitude).not.toBe(121.5)
-  expect(JSON.stringify([...platform.values.values()])).not.toContain('31.2')
+  const containsOriginalCoordinate = (value: unknown): boolean => {
+    if (typeof value === 'number') return value === 31.2 || value === 121.5
+    if (typeof value === 'string') {
+      if (value.trim() === '31.2' || value.trim() === '121.5') return true
+      if (value.startsWith('{') || value.startsWith('[')) {
+        try { return containsOriginalCoordinate(JSON.parse(value)) } catch { return false }
+      }
+      return false
+    }
+    return value != null && typeof value === 'object' && Object.values(value).some(containsOriginalCoordinate)
+  }
+  expect([...platform.values.values()].some(containsOriginalCoordinate)).toBe(false)
 })
 it('keeps a missing CNY bill estimate separate from an actual foreign-currency zero in the summary', async () => {
   const legacy = { ...charge, charge_id: 1, session_id: 'legacy-1', source: 'teslamate_archive', cost: null, currency_code: null,
@@ -430,7 +809,7 @@ it.each([
   expect(cell.props.ariaLabel).toContain('10.00 kWh')
   expect(tree!.root.findAllByProps({ className: 'charge-chart-tabs' })).toHaveLength(0)
   await detail()
-  expect(shown()).toContain(`费用来源：按 ${source} 与合格电池充入量估算`)
+  await expectDataNotes(`费用来源：按 ${source} 与合格电池充入量估算`)
   const { historyCacheKey, readHistoryCache } = await import('../../services/history_cache')
   const storage = { getStorageSync: (key: string) => platform.values.get(key), setStorageSync: (key: string, value: unknown) => { platform.values.set(key, value) } }
   expect(readHistoryCache<{ cost: number | null }>(storage, historyCacheKey('charges', 'owner', 'uid7', origin))[0].cost).toBeNull()
@@ -464,7 +843,101 @@ it('shows TeslaMate unfilled raw zero as an estimate until the owner explicitly 
   expect(tree!.root.findByProps({ className: 'history-record' }).findByProps({ ariaLabel: '充电费用 ≈¥11.40' })).toBeDefined()
   expect(shown()).toContain('App 默认 ¥1.14/kWh')
   await detail()
-  expect(shown()).toContain('费用来源：按 App 默认 ¥1.14/kWh 与合格电池充入量估算')
+  await expectDataNotes('费用来源：按 App 默认 ¥1.14/kWh 与合格电池充入量估算')
   expect(tree!.root.findAllByType('button').some(node => node.children.join('') === '编辑本机费用')).toBe(true)
   expect(shown()).not.toContain('本机手动设置')
+})
+
+it('shows separately timed battery pack and AC input current observations with independent curves', async () => {
+  const measured = { ...charge, charge_details: [
+    { date: start, ac_input_current: 0, sample_provenance: { field: 'ChargeAmps', unit: 'A', source: 'telemetry_mqtt', time_basis: 'collector_received_at' } },
+    { date: '2026-10-14T00:10:00Z', pack_voltage: 398, sample_provenance: { field: 'PackVoltage', unit: 'V', source: 'telemetry_mqtt', time_basis: 'collector_received_at' } },
+    { date: '2026-10-14T00:20:00Z', pack_current: -12, sample_provenance: { field: 'PackCurrent', unit: 'A', source: 'telemetry_mqtt', time_basis: 'collector_received_at' } },
+    { date: end, source: 'other', ac_input_current: 999, pack_voltage: 999, pack_current: 999, sample_provenance: { field: 'PackCurrent', unit: 'A', source: 'telemetry_mqtt', time_basis: 'collector_received_at' } },
+  ] }
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }] })
+    if (url.endsWith('/current')) return response({ charge: null })
+    if (url.endsWith('/charges/1')) return response({ charge: measured })
+    return response({ charges: [measured], meta: { page: 1, show: 20, total_pages: 1 } })
+  })
+  await mount(); await detail(); await click('功率')
+  const panel = tree!.root.findByProps({ className: 'history-detail-overlay' })
+  expect(panel.findByProps({ ariaLabel: 'AC输入电流均值 0 A' })).toBeDefined()
+  expect(panel.findByProps({ ariaLabel: '电池包电压均值 398 V' })).toBeDefined()
+  expect(panel.findByProps({ ariaLabel: '电池包电流均值 -12 A' })).toBeDefined()
+  expect(shown()).not.toContain('999')
+  await click('曲线')
+  expect(shown()).toContain('AC输入电流')
+  expect(shown()).toContain('电池包电压')
+  expect(shown()).toContain('电池包电流')
+  await expectDataNotes('部分采样存在来源或数值冲突，已排除并断开曲线。')
+})
+
+
+it.each(['unknown', 'dc', 'conflict'] as const)('does not label an unconfirmed %s session as AC input current', async mode => {
+  const measured = { ...charge, charge_type: mode === 'dc' ? 'dc' : undefined, energy_contract: undefined,
+    charge_mode_conflict: mode === 'conflict' ? true : undefined, charge_details: [
+      { date: start, ac_input_current: 3, sample_provenance: { field: 'ChargeAmps', unit: 'A', source: 'telemetry_mqtt', time_basis: 'collector_received_at' } },
+      { date: end, pack_current: -2, sample_provenance: { field: 'PackCurrent', unit: 'A', source: 'telemetry_mqtt', time_basis: 'collector_received_at' } },
+    ] }
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }] })
+    if (url.endsWith('/current')) return response({ charge: null })
+    if (url.endsWith('/charges/1')) return response({ charge: measured })
+    return response({ charges: [measured], meta: { page: 1, show: 20, total_pages: 1 } })
+  })
+  await mount(); await detail(); await click('功率')
+  expect(shown()).not.toContain('AC输入电流')
+  expect(shown()).toContain('电池包电流均值')
+  await click('曲线')
+  expect(shown()).not.toContain('AC输入电流')
+  expect(shown()).toContain('电池包电流')
+})
+
+
+it('identifies missing input energy and temperature without inventing values', async () => {
+  const missing = { ...charge, charge_type: undefined, energy_contract: undefined, outside_temp_avg: null, charge_details: [] }
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }] })
+    if (url.endsWith('/current')) return response({ charge: null })
+    if (url.endsWith('/charges/1')) return response({ charge: missing })
+    return response({ charges: [missing], meta: { page: 1, show: 20, total_pages: 1 } })
+  })
+  await mount(); await detail()
+  expect(tree!.root.findByProps({ ariaLabel: '输入电量（历史报告） 本次未取得记录' })).toBeDefined()
+  await click('功率')
+  expect(tree!.root.findByProps({ ariaLabel: '样本平均温度 本次未取得采样' })).toBeDefined()
+  for (const label of ['报告环境温度', '样本平均温度', '样本最高温度', '样本最低温度']) {
+    const field = tree!.root.findByProps({ ariaLabel: `${label} 本次未取得采样` })
+    expect(field.findByProps({ className: 'metric-value' }).children.join('')).toBe('—')
+  }
+  await expectDataNotes('本次详情没有返回有效环境温度采样')
+})
+
+it('distinguishes detail request failure from an empty successful sample response', async () => {
+  const missing = { ...charge, charge_type: undefined, energy_contract: undefined, charge_energy_used: null }
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }] })
+    if (url.endsWith('/current')) return response({ charge: null })
+    if (url.endsWith('/charges/1')) throw Error('offline')
+    return response({ charges: [missing], meta: { page: 1, show: 20, total_pages: 1 } })
+  })
+  await mount(); await detail(); await click('功率')
+  expect(tree!.root.findByProps({ ariaLabel: '样本平均温度 详情读取失败' })).toBeDefined()
+  await click('电量')
+  await expectDataNotes('详情读取失败')
+})
+
+
+it('keeps a real zero temperature visible rather than showing the missing marker', async () => {
+  const zero = { ...charge, outside_temp_avg: 0, charge_details: [] }
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }] })
+    if (url.endsWith('/current')) return response({ charge: null })
+    if (url.endsWith('/charges/1')) return response({ charge: zero })
+    return response({ charges: [zero], meta: { page: 1, show: 20, total_pages: 1 } })
+  })
+  await mount(); await detail(); await click('功率')
+  expect(tree!.root.findByProps({ ariaLabel: '报告环境温度 0 °C' })).toBeDefined()
 })

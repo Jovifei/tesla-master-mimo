@@ -3,18 +3,19 @@ import TestRenderer, { act, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 const platform = vi.hoisted(() => ({ request: vi.fn(), values: new Map<string, unknown>(), params: { kind: 'report' } as Record<string, string>,
   show: (() => {}) as () => void, hide: (() => {}) as () => void, unload: (() => {}) as () => void,
-  write: vi.fn(), share: vi.fn(), open: vi.fn(), toast: vi.fn() }))
+  write: vi.fn(), share: vi.fn(), open: vi.fn(), toast: vi.fn(), navigate: vi.fn(), clipboard: vi.fn(), modal: vi.fn() }))
 vi.mock('@tarojs/components', () => ({ View: 'view', Text: 'text', Button: 'button', Input: 'input', Picker: 'picker', Map: 'map', Slider: 'slider', Switch: 'switch', Image: 'image' }))
 vi.mock('@tarojs/taro', () => ({ default: {
   request: platform.request, getStorageSync: (key: string) => platform.values.get(key), setStorageSync: (key: string, value: unknown) => platform.values.set(key, value),
   getStorageInfoSync: () => ({ keys: [...platform.values.keys()] }), env: { USER_DATA_PATH: '/synthetic' },
-  getFileSystemManager: () => ({ writeFileSync: platform.write }), openDocument: platform.open, shareFileMessage: platform.share, showToast: platform.toast,
+  getFileSystemManager: () => ({ writeFileSync: platform.write }), openDocument: platform.open, shareFileMessage: platform.share, showToast: platform.toast, navigateTo: platform.navigate, setClipboardData: platform.clipboard, showModal: platform.modal,
 }, useRouter: () => ({ params: platform.params }), useDidShow: (fn: () => void) => { platform.show = fn }, useDidHide: (fn: () => void) => { platform.hide = fn }, useUnload: (fn: () => void) => { platform.unload = fn } }))
+vi.mock('../../components/EvidenceCurve', () => ({ default: (props: { title: string; points: unknown[] }) => React.createElement('view', { 'data-title': props.title, 'data-points': props.points.length }, props.title) }))
 let renderer: ReactTestRenderer | null = null
 const start = '2026-01-01T00:00:00Z', end = '2026-01-01T00:30:00Z'
 const response = (data: unknown) => ({ statusCode: 200, data: { data }, header: {} })
 beforeEach(() => {
-  vi.resetModules(); vi.stubEnv('TARO_APP_API_BASE_URL', 'https://api.example.test'); platform.values.clear(); platform.request.mockReset(); platform.write.mockReset(); platform.share.mockReset(); platform.open.mockReset()
+  vi.resetModules(); vi.stubEnv('TARO_APP_API_BASE_URL', 'https://api.example.test'); platform.values.clear(); platform.request.mockReset(); platform.write.mockReset(); platform.share.mockReset(); platform.open.mockReset(); platform.navigate.mockReset(); platform.clipboard.mockReset(); platform.modal.mockReset()
   platform.values.set('matelink.wechat.session.v1', { apiOrigin: 'https://api.example.test', accessToken: 'synthetic', userId: 'a', refreshToken: null, expiresAt: null, linkRequired: false })
   platform.request.mockImplementation(async ({ url }: { url: string }) => {
     if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] })
@@ -34,6 +35,52 @@ async function mount(kind: string, extra: Record<string, string> = {}) {
 }
 const text = () => JSON.stringify(renderer?.toJSON())
 async function click(label: string) { const button = renderer!.root.findAllByType('button').find(node => node.children.join('') === label)!; expect(button).toBeDefined(); await act(async () => { await button.props.onClick(); await new Promise(resolve => setTimeout(resolve, 0)) }) }
+it('keeps version history collapsed until requested and retains all version entries', async () => {
+  vi.stubEnv('TARO_APP_MINIPROGRAM_VERSION', '0.7.27')
+  await mount('about')
+  expect(text()).toContain('小程序 ')
+  expect(text()).toContain('0.7.27')
+  expect(renderer!.root.findAllByProps({ className: 'about-history-row' })).toHaveLength(0)
+  expect(text()).not.toContain('1213 测试通过')
+  await click('展开版本历史')
+  const rows = renderer!.root.findAllByProps({ className: 'about-history-row' })
+  expect(rows).toHaveLength(27)
+  expect(rows[0].findAllByType('text')[0].children.join('')).toBe('0.7.27')
+  expect(rows[1].findAllByType('text')[0].children.join('')).toBe('0.7.26')
+  expect(rows[2].findAllByType('text')[0].children.join('')).toBe('0.7.25')
+  expect(rows[3].findAllByType('text')[0].children.join('')).toBe('0.7.24')
+  expect(rows[4].findAllByType('text')[0].children.join('')).toBe('0.7.23')
+  expect(rows[5].findAllByType('text')[0].children.join('')).toBe('0.7.22')
+  expect(rows[26].findAllByType('text')[0].children.join('')).toBe('0.6.7')
+  expect(text()).not.toContain('1213 测试通过')
+  await click('收起版本历史')
+  expect(renderer!.root.findAllByProps({ className: 'about-history-row' })).toHaveLength(0)
+  await click('隐私指引')
+  await click('服务条款')
+  await click('复制问题反馈地址')
+  expect(platform.navigate).toHaveBeenCalledWith({ url: '/pages/legal/index?kind=privacy' })
+  expect(platform.navigate).toHaveBeenCalledWith({ url: '/pages/legal/index?kind=terms' })
+  expect(platform.clipboard).toHaveBeenCalledWith({ data: 'https://github.com/Jovifei/tesla-master-mimo/issues' })
+})
+it.each(['0123456789abcdef'.repeat(4), '0123456789ABCDEF'.repeat(4)])('shows only the first twelve hex characters of a valid build identity after the original version', async identity => {
+  vi.stubEnv('TARO_APP_MINIPROGRAM_VERSION', '0.7.22')
+  vi.stubEnv('TARO_APP_BUILD_ID', identity)
+  await mount('about')
+  const card = renderer!.root.findByProps({ className: 'card about-card' })
+  const labels = card.findAllByType('text').map(node => node.children.join(''))
+  expect(labels.indexOf(`构建 ${identity.slice(0, 12)}`)).toBe(labels.indexOf('小程序 0.7.22') + 1)
+  expect(card.findAllByProps({ className: 'muted' }).some(node => node.children.join('') === `构建 ${identity.slice(0, 12)}`)).toBe(true)
+  expect(text()).not.toContain(identity)
+  expect(renderer!.root.findAllByProps({ className: 'about-history-row' })).toHaveLength(0)
+})
+it.each([undefined, '', 'a'.repeat(63), 'a'.repeat(65), 'g'.repeat(64), ' ' + 'a'.repeat(64), 'a'.repeat(64) + '\n'])('omits an absent or invalid build identity %s', async identity => {
+  vi.stubEnv('TARO_APP_MINIPROGRAM_VERSION', '0.7.22')
+  vi.stubEnv('TARO_APP_BUILD_ID', identity)
+  await mount('about')
+  expect(renderer!.root.findByProps({ className: 'about-version' }).children.join('')).toBe('小程序 0.7.22')
+  expect(text()).not.toContain('构建 ')
+})
+
 it('applies TPMS rules only to the current account and stable vehicle', async () => {
   const { tpmsProfileKey } = await import('../../services/tpms_profile')
   const key = tpmsProfileKey({ origin: 'https://api.example.test', userId: 'a', stableId: 'tools-car' })!
@@ -136,4 +183,93 @@ it('does not display historical positions from a different source instance', asy
   await mount('whereWasI', { timestamp: '2026-01-01T00:10:00Z' }); await click('查询这个时刻')
   expect(renderer!.root.findAllByType('map' as React.ElementType)).toHaveLength(0)
   expect(text()).toContain('来源信息不一致')
+})
+
+
+it('temperature histories load independently while status is pending or fails, with retryable status details', async () => {
+  let finishStatus!: (value: unknown) => void
+  let statusCalls = 0
+  platform.request.mockImplementation(({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return Promise.resolve(response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] }))
+    if (url.endsWith('/status')) { statusCalls++; return new Promise(resolve => { finishStatus = resolve }) }
+    if (url.includes('/climate-history')) return Promise.resolve(response({ samples: [{ observed_at: new Date().toISOString(), inside_temp_c: 0, outside_temp_c: -2 }], meta: { source: 'telemetry_mqtt' } }))
+    if (url.includes('/drives')) return Promise.resolve(response({ drives: [], meta: { page: 1, show: 20, total_pages: 1 } }))
+    return Promise.resolve(response({}))
+  })
+  await mount('temperature')
+  expect(platform.request.mock.calls.filter(([r]) => r.url.includes('/climate-history'))).toHaveLength(2)
+  expect(text()).toContain('车内温度历史（持续采样）')
+  expect(text()).toContain('车外温度历史（持续采样）')
+  await act(async () => { finishStatus({ statusCode: 408, data: { error: 'timeout' }, header: {} }); await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(renderer!.root.findAllByProps({ className: 'error' })).toHaveLength(0)
+  const info = renderer!.root.findByProps({ 'ariaLabel': '查看温度数据说明' })
+  await act(async () => { info.props.onClick() })
+  expect(platform.modal).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining('当前状态读取失败') }))
+  await click('刷新数据')
+  expect(statusCalls).toBe(2)
+})
+
+it('temperature climate histories remain available when drive history fails', async () => {
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] })
+    if (url.endsWith('/status')) return response({ status: { inside_temp: 21 } })
+    if (url.includes('/climate-history')) return response({ samples: [{ observed_at: new Date().toISOString(), inside_temp_c: 12, outside_temp_c: 8 }] })
+    if (url.includes('/drives')) return { statusCode: 503, data: { error: 'unavailable' }, header: {} }
+    return response({})
+  })
+  await mount('temperature')
+  expect(text()).toContain('车内温度历史（持续采样）')
+  expect(text()).toContain('车外温度历史（持续采样）')
+  expect(renderer!.root.findByProps({ 'ariaLabel': '查看温度数据说明' })).toBeDefined()
+})
+
+
+it('temperature late responses do not cross account', async () => {
+  let finishClimate!: (value: unknown) => void
+  platform.request.mockImplementation(({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return Promise.resolve(response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] }))
+    if (url.endsWith('/status')) return Promise.resolve(response({ status: {} }))
+    if (url.includes('/climate-history')) return new Promise(resolve => { finishClimate = resolve })
+    if (url.includes('/drives')) return Promise.resolve(response({ drives: [], meta: { page: 1, show: 20, total_pages: 1 } }))
+    return Promise.resolve(response({}))
+  })
+  await mount('temperature')
+  platform.values.set('matelink.wechat.session.v1', { apiOrigin: 'https://api.example.test', accessToken: 'new', userId: 'b' })
+  await act(async () => { finishClimate(response({ samples: [{ observed_at: new Date().toISOString(), inside_temp_c: 38, outside_temp_c: 37 }] })); await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(text()).not.toContain('车内温度历史（持续采样）')
+})
+
+it('temperature window-specific climate failures are reported independently', async () => {
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] })
+    if (url.endsWith('/status')) return response({ status: {} })
+    if (url.includes('climate-history?days=7')) return { statusCode: 503, data: { error: 'unavailable' }, header: {} }
+    if (url.includes('climate-history?days=30')) return response({ samples: [{ observed_at: new Date().toISOString(), inside_temp_c: 12, outside_temp_c: 8 }] })
+    if (url.includes('/drives')) return response({ drives: [], meta: { page: 1, show: 20, total_pages: 1 } })
+    return response({})
+  })
+  await mount('temperature')
+  expect(text()).toContain('车内温度历史（持续采样）')
+  await click('近7天')
+  expect(text()).toContain('车内温度历史读取失败')
+  await act(async () => { renderer!.root.findByProps({ 'ariaLabel': '查看温度数据说明' }).props.onClick() })
+  expect(platform.modal).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining('近7天气候历史读取失败') }))
+})
+
+
+it('temperature late climate responses do not cross selected vehicles', async () => {
+  const pending: Array<(value: unknown) => void> = []
+  platform.values.set('matelink.selected.car.v1.a', 'tools-car')
+  platform.request.mockImplementation(({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return Promise.resolve(response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] }))
+    if (url.endsWith('/status')) return Promise.resolve(response({ status: {} }))
+    if (url.includes('/climate-history')) return new Promise(resolve => { pending.push(resolve) })
+    if (url.includes('/drives')) return Promise.resolve(response({ drives: [], meta: { page: 1, show: 20, total_pages: 1 } }))
+    return Promise.resolve(response({}))
+  })
+  await mount('temperature')
+  expect(pending).toHaveLength(2)
+  platform.values.set('matelink.selected.car.v1.a', 'another-car')
+  await act(async () => { pending.forEach(resolve => resolve(response({ samples: [{ observed_at: new Date().toISOString(), inside_temp_c: 38, outside_temp_c: 37 }] }))); await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(text()).not.toContain('车内温度历史（持续采样）')
 })

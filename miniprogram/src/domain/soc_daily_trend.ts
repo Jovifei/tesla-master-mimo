@@ -4,11 +4,11 @@ import { isHistoryQuarantined } from './history'
  * Daily battery-level curve for the dashboard, aligned with the Android App's
  * inline history entry. The App shows the recorded battery history without
  * sending the user to the statistics screen, so the miniprogram takes one
- * honest point per day: the last completed drive's ending SOC. Days without a
+ * honest point per day: the last available drive-boundary SOC. Days without a
  * recorded drive stay empty; a curve is never invented from the live status.
  *
  * A drive qualifies when it is not quarantined, its reported SOC is finite and
- * inside 0..100, and its end (or start) instant falls inside the window.
+ * inside 0..100, and its corresponding boundary instant falls inside the window.
  */
 
 export type SocTrendDrive = {
@@ -29,6 +29,7 @@ export type SocTrendPoint = {
 
 export type SocDailyTrendResult = {
   points: SocTrendPoint[]
+  resolution?: 'day' | 'hour'
   drivesInWindow: number
   /** Last point minus first point in percentage points; null with <2 points. */
   change: number | null
@@ -37,6 +38,14 @@ export type SocDailyTrendResult = {
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000
+
+export function consecutiveSocDays(previous: string, current: string): boolean {
+  return Date.parse(`${current}T00:00:00Z`) - Date.parse(`${previous}T00:00:00Z`) === DAY_MS
+}
+
+export function consecutiveSocHours(previous: string, current: string): boolean {
+  return Math.floor(Date.parse(current) / 3600000) - Math.floor(Date.parse(previous) / 3600000) === 1
+}
 
 function socValue(value: number | null | undefined): number | null {
   return value != null && Number.isFinite(value) && value >= 0 && value <= 100 ? value : null
@@ -64,17 +73,17 @@ export function socDailyTrend(
     const at = Number.isFinite(end) ? end : start
     if (!Number.isFinite(at) || at < from || at > nowMs) continue
     drivesInWindow++
-    const observed = civilDayOf(new Date(at))
-    // Ending SOC is the day's last known level; start SOC is a weaker
-    // fallback only when the endpoint did not carry a level.
     const endSoc = socValue(drive.endBatteryLevel)
     const startSoc = socValue(drive.startBatteryLevel)
-    const soc = endSoc ?? startSoc
-    if (soc == null) continue
+    const useEnd = endSoc != null && Number.isFinite(end)
+    const soc = useEnd ? endSoc : startSoc
+    const observedAt = useEnd ? end : start
+    if (soc == null || !Number.isFinite(observedAt) || observedAt < from || observedAt > nowMs) continue
+    const observed = civilDayOf(new Date(observedAt))
     const previous = latestByDay.get(observed)
-    if (!previous || Date.parse(previous.date) < at) {
+    if (!previous || Date.parse(previous.date) < observedAt) {
       latestByDay.set(observed, {
-        date: new Date(at).toISOString(),
+        date: new Date(observedAt).toISOString(),
         day: observed,
         soc,
       })

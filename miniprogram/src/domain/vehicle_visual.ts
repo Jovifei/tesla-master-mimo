@@ -64,7 +64,8 @@ export function resolveVehicleVisual(config: VehicleVisualConfig): VehicleVisual
   const color = clean(config.exteriorColor)
   if (!color) return unknown('paint_unknown')
   const rawCode = color.toUpperCase(), alias = normalize(color)
-  const paint = Object.prototype.hasOwnProperty.call(paintLabels, rawCode) ? rawCode : Object.prototype.hasOwnProperty.call(paintNames, alias) ? paintNames[alias] : undefined
+  const labelledPaint = Object.entries(paintLabels).find(([, label]) => label === color)?.[0]
+  const paint = Object.prototype.hasOwnProperty.call(paintLabels, rawCode) ? rawCode : Object.prototype.hasOwnProperty.call(paintNames, alias) ? paintNames[alias] : labelledPaint
   if (!paint) return unknown('paint_unknown')
   const wheel = normalize(config.wheelType), trim = normalize(config.trim)
   const requestedVariant = clean(config.variant)?.toLowerCase()
