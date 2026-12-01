@@ -47,9 +47,9 @@ internal fun DriveSummary.canEnrichPower(proof: VerifiedHistoryReadContext): Boo
     val scalar = raw.energyConsumedNet
     val hasScalar = scalar != null && scalar.isFinite() && scalar > 0.0
     return raw.energyContract.forDriveEnergyResolution(raw.source, raw.startDate, raw.endDate) == null && (
-        raw.source == "teslamate_archive" ||
+        raw.source == "teslamate_archive" || raw.source == "telemetry_mqtt" ||
             (raw.source == null && proof.context.connectionSource == HistoryConnectionSource.SELF_HOSTED) ||
-            ((raw.source == "telemetry_mqtt" || raw.source == "fleet_api") && (endpoints || hasScalar))
+            (raw.source == "fleet_api" && (endpoints || hasScalar))
         )
 }
 

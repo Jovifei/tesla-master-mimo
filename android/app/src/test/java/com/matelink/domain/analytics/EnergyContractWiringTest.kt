@@ -26,6 +26,43 @@ class EnergyContractWiringTest {
             assertEquals("reported", resolved.evidence.quality)
         }
     }
+    @Test fun signedCalibratedPackEstimateSurvivesCachingAndKeepsItsProvenance() {
+        val measured = EnergyMetric(method = "pack_power_integral", measurementPoint = "battery_terminal",
+            source = "telemetry_mqtt", sourceField = "PackVoltage*PackCurrent", quality = "estimated",
+            reason = "calibrated_pack_power_estimate", startDate = start, endDate = end,
+            timeBasis = "collector_received_at", coverageKind = "time", coverageSeconds = 8.96105436614449,
+            coverageRatio = 0.896105436614449, calibrationBasis = "same_vehicle_charge_counter_soc",
+            calibrationSampleCount = 4, currentPolarity = "positive_current_charging")
+
+        listOf(0.31, 0.0, -0.5).forEach { value ->
+            val input = drive(EnergyContract(netEnergy = measured.copy(valueKwh = value))).copy(source = "telemetry_mqtt")
+            val cached = HistorySummaryEvidenceCodec.decodeDrive(HistorySummaryEvidenceCodec.encode(input))!!
+            assertEquals(input.energyContract, cached.energyContract)
+            assertEquals(value, cached.netEnergyKwh!!, 0.0)
+            assertEquals(value * 100, cached.efficiencyWhKm!!, 1e-9)
+            val detail = cached.asCachedDetail().resolveDriveEnergy()
+            assertEquals(DriveEnergySource.POWER_SAMPLES, detail.estimate.source)
+            assertEquals("estimated", detail.evidence.quality)
+            assertEquals("battery_terminal", detail.evidence.measurementPoint)
+        }
+
+        val signed = measured.copy(valueKwh = 0.31)
+        listOf(signed.copy(sourceField = "Current"),
+            signed.copy(calibrationBasis = null),
+            signed.copy(calibrationSampleCount = 0),
+            signed.copy(currentPolarity = null),
+            signed.copy(coverageRatio = 0.84, coverageSeconds = 8.4),
+            signed.copy(coverageRatio = 1.0000001, coverageSeconds = 10.0),
+            signed.copy(coverageSeconds = 3.0),
+            signed.copy(quality = "reported"),
+            signed.copy(source = "teslamate_archive"),
+            signed.copy(endDate = "2026-10-08T01:00:11Z")).forEach { bad ->
+            val input = drive(EnergyContract(netEnergy = bad)).copy(source = "telemetry_mqtt")
+            assertNull(input.netEnergyKwh)
+            assertNull(input.asCachedDetail().resolveDriveEnergy().estimate.energyKwh)
+        }
+    }
+
     @Test fun explicitUnknownOrNewVersionCannotResurrectAnOldNumericScalar() {
         listOf(EnergyContract(netEnergy = metric(null)), EnergyContract(version = 2, netEnergy = metric(1.0)),
             EnergyContract(netEnergy = metric(1.0).copy(quality = "legacy_unverified"))).forEach { contract ->

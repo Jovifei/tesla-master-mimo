@@ -24,7 +24,8 @@ internal fun DriveDetail.safeEnergyInputDiagnostic(): String {
 
 }
 
-private val driveEnergyMethods = setOf("api_reported_net", "drive_power_integral", "energy_remaining_delta", "soc_capacity_estimate")
+private val driveEnergyMethods = setOf("api_reported_net", "drive_power_integral", "pack_power_integral",
+    "energy_remaining_delta", "soc_capacity_estimate")
 private val driveEnergyQualities = setOf("estimated", "reported", "unknown", "partial")
 
 internal fun safeEnergyResolutionDiagnostic(proposed: ResolvedDriveEnergy, resolved: ResolvedDriveEnergy): String {
@@ -32,7 +33,7 @@ internal fun safeEnergyResolutionDiagnostic(proposed: ResolvedDriveEnergy, resol
         "no_covered_interval", "incomplete_power_coverage", "complete_power_window", "api_reported_net_energy",
         "energy_remaining_delta", "power_integral_short_trip", "soc_unchanged_resolution_limit",
         "soc_capacity_estimate", "rated_range_delta_estimate", "rated_range_nominal_short_trip",
-        "no_verified_driving_net_energy", "unqualified_energy_contract")
+        "no_verified_driving_net_energy", "unqualified_energy_contract", "calibrated_pack_power_estimate")
     val reason = resolved.estimate.qualityReason?.takeIf { it in reasons } ?: "other"
     val ratio = resolved.estimate.coverageRatio?.takeIf { it.isFinite() && it in 0.0..1.0 }
     return "proposed_energy=${proposed.estimate.energyKwh != null} resolved_energy=${resolved.estimate.energyKwh != null}" +

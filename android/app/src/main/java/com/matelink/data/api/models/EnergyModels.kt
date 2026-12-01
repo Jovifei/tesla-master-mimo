@@ -49,7 +49,10 @@ data class EnergyMetric(
     @Json(name = "capacity_trim") val capacityTrim: String? = null,
     @Json(name = "calculation_version") val calculationVersion: Int? = null,
     @Json(name = "start_soc") val startSoc: Int? = null,
-    @Json(name = "end_soc") val endSoc: Int? = null
+    @Json(name = "end_soc") val endSoc: Int? = null,
+    @Json(name = "current_polarity") val currentPolarity: String? = null,
+    @Json(name = "calibration_basis") val calibrationBasis: String? = null,
+    @Json(name = "calibration_sample_count") val calibrationSampleCount: Int? = null
 ) {
     val isEstimated: Boolean get() = quality == "estimated"
 
@@ -60,6 +63,7 @@ data class EnergyMetric(
         val validMethod = when (method) {
             "api_reported_net" -> quality == "reported" && measurementPoint == "reported_net"
             "drive_power_integral" -> isEstimated && measurementPoint == "drive_power" && coverageKind == "time" && validPowerCoverage()
+            "pack_power_integral" -> validPackPowerWindow(start, end)
             "energy_remaining_delta" -> isEstimated && measurementPoint in setOf("nominal_battery_remaining", "battery_energy_remaining") && coverageKind == "endpoints" && fullCoverage()
             "soc_capacity_estimate" -> isEstimated && measurementPoint == "battery_soc" && coverageKind == "endpoints" && fullCoverage() && validCapacityEstimate(value)
             "session_counter_delta" -> quality == "reported" && measurementPoint in setOf("battery_input", "ac_charger_input") && coverageKind == "endpoints" && fullCoverage()
@@ -77,6 +81,24 @@ data class EnergyMetric(
 
     internal fun fullCoverage() = coverageRatio?.takeIf(Double::isFinite)?.let { it >= 1.0 - 1e-9 && it <= 1.0 } == true
     internal fun validPowerCoverage() = coverageRatio?.takeIf(Double::isFinite)?.let { it >= 0.85 && it <= 1.0 + 1e-6 } == true
+
+    private fun validPackPowerWindow(start: String?, end: String?): Boolean {
+        if (!isEstimated || measurementPoint != "battery_terminal" || source != "telemetry_mqtt" ||
+            sourceField != "PackVoltage*PackCurrent" || coverageKind != "time" || timeBasis != "collector_received_at" ||
+            reason != "calibrated_pack_power_estimate" || calibrationBasis != "same_vehicle_charge_counter_soc" ||
+            (calibrationSampleCount ?: 0) <= 0 || currentPolarity !in setOf("positive_current_charging", "negative_current_charging") ||
+            !validPowerCoverage()) return false
+        val ratio = checkNotNull(coverageRatio)
+        if (ratio > 1.0) return false
+
+        val from = energyInstant(start) ?: return false
+        val to = energyInstant(end) ?: return false
+        val duration = Duration.between(from, to)
+        val windowSeconds = duration.seconds + duration.nano / 1e9
+        val covered = coverageSeconds?.takeIf { it.isFinite() && it > 0.0 } ?: return false
+        return covered <= windowSeconds + 1e-3 &&
+            abs(covered / windowSeconds - ratio) <= 1e-5
+    }
 
     /** Returns observed battery input only for its proven subwindow, never as a full-session reading. */
     internal fun partialBatteryInputForWindow(start: String?, end: String?): Double? {
@@ -122,7 +144,7 @@ data class EnergyMetric(
 /** One method/quality mapping for persisted summaries, details and history cards. */
 fun EnergyMetric?.driveEnergySource(): String? = when {
     this == null -> "api" // Legacy scalar compatibility is qualified by the caller.
-    quality == "estimated" && method == "drive_power_integral" -> "power_samples"
+    quality == "estimated" && method in setOf("drive_power_integral", "pack_power_integral") -> "power_samples"
     quality == "estimated" && method == "energy_remaining_delta" -> "energy_remaining_delta"
     quality == "estimated" && method == "soc_capacity_estimate" -> "soc_capacity_estimate"
     quality == "reported" && method == "api_reported_net" -> "api"
@@ -157,6 +179,7 @@ fun EnergyContract?.netValueForWindow(start: String?, end: String?): Double? =
     this?.takeIf { it.version == 1 }?.netEnergy?.takeIf { metric ->
         (metric.method == "api_reported_net" && metric.measurementPoint == "reported_net") ||
             (metric.method == "drive_power_integral" && metric.measurementPoint == "drive_power") ||
+            (metric.method == "pack_power_integral" && metric.measurementPoint == "battery_terminal") ||
             (metric.method == "energy_remaining_delta" && metric.measurementPoint == "nominal_battery_remaining" &&
                 metric.hasDrivingNominalEndpoints(start, end)) ||
             (metric.method == "soc_capacity_estimate" && metric.measurementPoint == "battery_soc")
@@ -205,7 +228,8 @@ internal fun DriveDetail.driveEnergyIssue(): DriveEnergyIssue? {
         metric.drivingNominalEndpointIssue(startDate, endDate)?.let { return it }
         if (!metric.fullCoverage()) return DriveEnergyIssue.COVERAGE
     }
-    if (metric.method == "drive_power_integral" && metric.measurementPoint == "drive_power" &&
+    if (((metric.method == "drive_power_integral" && metric.measurementPoint == "drive_power") ||
+            (metric.method == "pack_power_integral" && metric.measurementPoint == "battery_terminal")) &&
         metric.coverageKind == "time" && !metric.validPowerCoverage()) return DriveEnergyIssue.COVERAGE
     return DriveEnergyIssue.UNVERIFIED
 }

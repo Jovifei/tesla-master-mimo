@@ -1206,7 +1206,7 @@ private fun SyncProgressCard(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Text(
-                    text = stringResource(R.string.stats_sync_complete, (progress * 100).toInt()),
+                    text = stringResource(R.string.stats_sync_percent, (progress * 100).toInt()),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSecondaryContainer
                 )

@@ -15,6 +15,11 @@ data class PersistedHistoryDetail<T>(val summary: T, val receipt: HistoryDetailR
 
 class HistoryDetailPointSaveRejected(val reason: String) : IllegalStateException(reason)
 
+private fun rejectChargePersistence(reason: String): Nothing? {
+    android.util.Log.w("HistorySync", "stage=charge_detail_persist reason=$reason")
+    return null
+}
+
 /** A detail must match the current saved list receipt before either projection or points are written. */
 suspend fun persistVerifiedChargeDetail(
     database: StatsDatabase,
@@ -28,12 +33,16 @@ suspend fun persistVerifiedChargeDetail(
         return database.withTransaction {
     ensureCurrent()
     val dao = database.chargeSummaryDao()
-    val before = dao.get(context.localHistoryCarId, detail.chargeId) ?: return@withTransaction null
-    val identity = before.verifiedDetailIdentity(context) ?: return@withTransaction null
+    val before = dao.get(context.localHistoryCarId, detail.chargeId)
+        ?: return@withTransaction rejectChargePersistence("summary_missing")
+    val identity = before.verifiedDetailIdentity(context)
+        ?: return@withTransaction rejectChargePersistence("summary_identity_unverified")
     rejectedIdentity = identity
     if (!identity.matches(detail.chargeId, detail.source, detail.sourceInstanceId,
-            detail.startDate, detail.endDate, detail.sourceId, detail.sourceRecordId)) return@withTransaction null
-    if (!dao.mergeDetail(context.localHistoryCarId, detail, ensureCurrent)) return@withTransaction null
+            detail.startDate, detail.endDate, detail.sourceId, detail.sourceRecordId))
+        return@withTransaction rejectChargePersistence("detail_scope_mismatch")
+    if (!dao.mergeDetail(context.localHistoryCarId, detail, ensureCurrent))
+        return@withTransaction rejectChargePersistence("summary_merge_rejected")
     if (detail.chargePoints == null) {
         // A qualified session scalar does NOT imply that individual points were supplied.
         // Preserve the scalar and an explicit missing-point reason independently.
@@ -51,6 +60,9 @@ suspend fun persistVerifiedChargeDetail(
     PersistedHistoryDetail(saved, (points as HistoryDetailWriteResult.Stored).receipt)
         }
     } catch (e: HistoryDetailPointSaveRejected) {
+        rejectChargePersistence(e.reason.takeIf { it in setOf("detail_identity_mismatch", "storage_limit",
+            "charge_points_missing", "provider_point_count_mismatch", "detail_cache_corrupt", "total_storage_limit") }
+            ?: "points_rejected")
         // The outer transaction rolled back both the summary merge and point write.
         // Record only a bounded reason after rollback; an older complete receipt survives.
         rejectedIdentity?.let { identity ->
