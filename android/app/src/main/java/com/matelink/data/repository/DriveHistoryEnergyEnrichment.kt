@@ -53,22 +53,24 @@ internal fun DriveSummary.canEnrichPower(proof: VerifiedHistoryReadContext): Boo
         )
 }
 
-/** Power integrals require full coverage; SOC/capacity and energy deltas require observed endpoints. */
-private suspend fun fullPowerEstimate(detail: DriveDetail) = withContext(Dispatchers.Default) {
+/** Adopt qualified detail contracts or compute from verified local inputs. */
+private suspend fun qualifiedSummaryEnergy(detail: DriveDetail) = withContext(Dispatchers.Default) {
     val contract = detail.energyContract.forDriveEnergyResolution(detail.source, detail.startDate, detail.endDate)
     val cleanDetail = detail.copy(energyContract = contract?.takeUnless {
         it.netEnergy?.quality == "unknown" && it.netEnergy?.reason == "local_detail_scope_or_window_mismatch"
     })
-    if (cleanDetail.energyContract != null) return@withContext null
-    val resolved = cleanDetail.resolveDriveEnergy()
-    val powerComplete = if (resolved.estimate.source == DriveEnergySource.POWER_SAMPLES) {
+    val resolved = cleanDetail.resolveDriveEnergy().takeIf {
+        it.estimate.energyKwh != null && it.estimate.source != DriveEnergySource.UNAVAILABLE
+    } ?: return@withContext null
+    // The resolver has validated a supplied contract. A new local integral in
+    // the background still requires the complete power window.
+    if (cleanDetail.energyContract == null && resolved.estimate.source == DriveEnergySource.POWER_SAMPLES) {
         val positions = detail.positions ?: return@withContext null
-        DriveEnergyCalculator.calculate(
+        if (!DriveEnergyCalculator.calculate(
             positions.map { DrivePowerSample(it.date, it.power) }, detail.startDate, detail.endDate).complete
-    } else true
-    resolved.takeIf {
-        powerComplete && it.estimate.energyKwh != null && it.estimate.source != DriveEnergySource.UNAVAILABLE
+        ) return@withContext null
     }
+    resolved
 }
 
 /** One frozen window, no automatic continuation, and no more than 20 network requests. */
@@ -123,7 +125,7 @@ internal suspend fun enrichDriveHistoryEnergy(
 
         ensureCandidate()
         val summaryDetail = row.toAnalysisDriveData().asCachedDetail()
-        val summaryEnergy = fullPowerEstimate(summaryDetail)
+        val summaryEnergy = qualifiedSummaryEnergy(summaryDetail)
         ensureCandidate()
         if (summaryEnergy != null && mergeEnergySummary(summaryDetail, summaryEnergy)) {
             synchronized(attempted) { attempted[key] = Any() }
@@ -134,7 +136,7 @@ internal suspend fun enrichDriveHistoryEnergy(
         val detail = cached.detail?.takeIf {
             cached.receipt?.responseComplete == true && cached.reason != "detail_partial_newer"
         }
-        val cachedEnergy = detail?.let { fullPowerEstimate(it) }
+        val cachedEnergy = detail?.let { qualifiedSummaryEnergy(it) }
         ensureCandidate()
         if (detail != null && cachedEnergy != null) {
             val accepted = mergeEnergySummary(detail, cachedEnergy)
@@ -163,7 +165,7 @@ internal suspend fun enrichDriveHistoryEnergy(
                 budget.stop()
                 return
             }
-            val energy = fullPowerEstimate(received) ?: continue
+            val energy = qualifiedSummaryEnergy(received) ?: continue
             ensureCandidate()
             val accepted = mergeEnergySummary(received, energy)
             if (!accepted) return
