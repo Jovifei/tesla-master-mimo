@@ -1,6 +1,7 @@
 package com.matelink.domain.analytics
 
 import com.matelink.data.api.models.DriveDetail
+import com.matelink.data.api.models.driveEnergyIssue
 import com.matelink.data.api.models.legacyScalarEnergyAllowed
 
 /** Fixed vocabulary only: no record IDs, coordinates, response strings, tokens or URLs. */
@@ -16,8 +17,15 @@ internal fun DriveDetail.safeEnergyInputDiagnostic(): String {
         " power_samples=${positions.orEmpty().count { it.power?.isFinite() == true }}" +
         " soc_endpoints=${startBatteryLevel != null && endBatteryLevel != null}" +
         " source_category=$sourceCategory identity_conflict=${sourceRecordIdentity.conflicted}" +
-        " source_instance_present=${!sourceInstanceId.isNullOrBlank()} source_record_present=${!sourceRecordId.isNullOrBlank()}"
+        " source_instance_present=${!sourceInstanceId.isNullOrBlank()} source_record_present=${!sourceRecordId.isNullOrBlank()}" +
+        " contract_method=${metric?.method?.takeIf { it in driveEnergyMethods } ?: "other"}" +
+        " contract_quality=${metric?.quality?.takeIf { it in driveEnergyQualities } ?: "other"}" +
+        " contract_issue=${driveEnergyIssue()?.name?.lowercase() ?: "none"}"
+
 }
+
+private val driveEnergyMethods = setOf("api_reported_net", "drive_power_integral", "energy_remaining_delta", "soc_capacity_estimate")
+private val driveEnergyQualities = setOf("estimated", "reported", "unknown", "partial")
 
 internal fun safeEnergyResolutionDiagnostic(proposed: ResolvedDriveEnergy, resolved: ResolvedDriveEnergy): String {
     val reasons = setOf("invalid_window", "non_finite_integral", "invalid_sample_timestamp", "missing_window",

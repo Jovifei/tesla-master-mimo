@@ -36,4 +36,26 @@ class DriveEnergyDiagnosticTest {
         assertFalse(text.contains(secret))
         assertTrue(text.contains("coverage_available=false coverage_ratio=none reason=other"))
     }
+    @Test fun partialNominalReadingHasAReasonWithoutBecomingWholeTripEnergy() {
+        val start = "2026-12-01T00:00:00Z"
+        val end = "2026-12-01T00:03:00Z"
+        val metric = EnergyMetric(valueKwh = 0.2, source = "telemetry_mqtt", method = "energy_remaining_delta",
+            quality = "estimated", measurementPoint = "nominal_battery_remaining", sourceField = "EnergyRemaining",
+            timeBasis = "collector_received_at", coverageKind = "endpoints", coverageRatio = 0.896105436614449,
+            startDate = start, endDate = end, observedStartAt = "2026-12-01T00:00:10Z",
+            observedEndAt = "2026-12-01T00:02:51.299Z",
+            activityEvidence = "continuous_drive_no_charging_with_valid_endpoints")
+        val partial = DriveDetail(driveId = 1, source = "telemetry_mqtt", startDate = start, endDate = end,
+            energyContract = EnergyContract(netEnergy = metric))
+        assertNull(partial.resolveDriveEnergy().estimate.energyKwh)
+        assertTrue(partial.safeEnergyInputDiagnostic().contains(
+            "contract_method=energy_remaining_delta contract_quality=estimated contract_issue=coverage"))
+        val inconsistent = partial.copy(energyContract = EnergyContract(netEnergy = metric.copy(coverageRatio = 0.99)))
+        assertNull(inconsistent.resolveDriveEnergy().estimate.energyKwh)
+        assertTrue(inconsistent.safeEnergyInputDiagnostic().contains("contract_issue=coverage"))
+        assertTrue(partial.copy(endDate = "2026-12-01T00:04:00Z").safeEnergyInputDiagnostic()
+            .contains("contract_issue=window"))
+        assertTrue(partial.copy(energyContract = null).safeEnergyInputDiagnostic()
+            .contains("contract_issue=missing_samples"))
+    }
 }

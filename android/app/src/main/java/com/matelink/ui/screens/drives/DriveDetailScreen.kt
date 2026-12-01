@@ -82,6 +82,8 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import kotlin.math.roundToInt
 import com.matelink.R
 import com.matelink.data.api.models.DriveDetail
+import com.matelink.data.api.models.DriveEnergyIssue
+import com.matelink.data.api.models.driveEnergyIssue
 import com.matelink.data.api.models.DrivePosition
 import com.matelink.data.api.models.Units
 import com.matelink.data.repository.WeatherPoint
@@ -376,6 +378,15 @@ private fun DriveDetailContent(
 
                             Text("• 能量来源: $energySourceText", style = MaterialTheme.typography.bodyMedium)
                             Text("• 采样覆盖: $coverageText", style = MaterialTheme.typography.bodyMedium)
+                            if (s.energy.energyKwh == null) {
+                                val issue = detail.driveEnergyIssue()
+                                val explanation = when (issue) {
+                                    DriveEnergyIssue.MISSING_SAMPLES -> stringResource(R.string.drive_energy_missing_samples)
+                                    DriveEnergyIssue.COVERAGE -> stringResource(R.string.drive_energy_insufficient_coverage)
+                                    else -> stringResource(R.string.drive_energy_unverified_evidence)
+                                }
+                                Text(explanation, style = MaterialTheme.typography.bodyMedium)
+                            }
                             s.batteryUsed?.let {
                                 Text("• 电池差值: 已用 $it%", style = MaterialTheme.typography.bodyMedium)
                             }

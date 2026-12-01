@@ -40,6 +40,9 @@
     <string name="energy_source_energy_remaining_delta">Remaining Energy Delta</string>
     <string name="energy_source_soc_estimate">Capacity Estimate</string>
     <string name="energy_source_power_samples">Power integral</string>
+    <string name="drive_energy_missing_samples">This trip has no verified energy reading or usable power or battery endpoints.</string>
+    <string name="drive_energy_insufficient_coverage">The available samples do not cover enough of the trip to calculate its total energy.</string>
+    <string name="drive_energy_unverified_evidence">The available energy data could not be verified for this trip.</string>
     <string name="energy_regenerated">Regenerated %.1f kWh</string>
     <string name="vehicle_setup_later">Confirm later</string>
     <string name="trip_notification_metrics">%1$.1f km · %2$d min</string>

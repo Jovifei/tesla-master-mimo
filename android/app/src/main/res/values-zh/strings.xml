@@ -40,6 +40,9 @@
     <string name="energy_source_energy_remaining_delta">剩余电量端点差</string>
     <string name="energy_source_soc_estimate">容量估算</string>
     <string name="energy_source_power_samples">功率积分</string>
+    <string name="drive_energy_missing_samples">这条行程没有已核实的能量读数，也缺少可用功率或起止电量。</string>
+    <string name="drive_energy_insufficient_coverage">可用数据的采样覆盖不足，无法计算整段行程能耗。</string>
+    <string name="drive_energy_unverified_evidence">当前能量数据未通过这条行程的校验。</string>
     <string name="energy_regenerated">反充 %.1f kWh</string>
     <string name="vehicle_setup_later">稍后确认</string>
     <string name="trip_notification_metrics">%1$.1f 公里 · %2$d 分钟</string>
