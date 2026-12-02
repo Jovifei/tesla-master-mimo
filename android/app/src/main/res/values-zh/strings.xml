@@ -28,6 +28,7 @@
     <string name="energy_endpoint_coverage">起止端点观测；不代表连续功率覆盖</string>
     <string name="energy_nominal_estimate">剩余电量变化估算</string>
     <string name="history_energy_cache_failed">能耗保存失败，请下拉刷新重试。</string>
+    <string name="drive_detail_saved_measurements">本次缺测的指标保留该行程上次已核实的值。</string>
     <string name="history_detail_waiting_for_summary">该详情暂时无法与已保存的同一会话匹配，请刷新历史列表后重试。</string>
     <string name="history_detail_legacy_unverified">此充电记录来自旧版自建归档，缺少来源标识，完整详情无法校验或离线保存；列表数据仍可正常显示。</string>
     <string name="history_detail_points_missing">详情采样点未能保存，离线时曲线可能不可用。</string>

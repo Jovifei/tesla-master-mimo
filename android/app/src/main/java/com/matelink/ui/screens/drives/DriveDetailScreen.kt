@@ -174,6 +174,7 @@ fun DriveDetailScreen(
                 localArchiveLinkPending = uiState.localArchiveLinkPending &&
                     uiState.historyNoticeLocalCarId?.let { it < 0 } != true,
                 historySyncWarning = uiState.historySyncWarning,
+                showsSavedMeasurements = uiState.showsSavedMeasurements,
                 detail = detail,
                 stats = uiState.stats,
                 units = drivePresentationUnits(detail.lengthUnit, uiState.units),
@@ -199,6 +200,7 @@ fun DriveDetailScreen(
 private fun DriveDetailContent(
     localArchiveLinkPending: Boolean,
     historySyncWarning: String?,
+    showsSavedMeasurements: Boolean,
     detail: DriveDetail,
     stats: DriveDetailStats?,
     units: Units?,
@@ -239,6 +241,10 @@ private fun DriveDetailContent(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         HistoryReadNotices(localArchiveLinkPending, historySyncWarning)
+        if (showsSavedMeasurements) {
+            Text(stringResource(R.string.drive_detail_saved_measurements),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
 
         // Map showing the route
         DriveMapCard(

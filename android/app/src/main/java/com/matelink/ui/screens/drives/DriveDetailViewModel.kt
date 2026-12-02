@@ -29,6 +29,7 @@ import com.matelink.domain.LegRef
 import com.matelink.domain.TripRepository
 import com.matelink.domain.analytics.asCachedDetail
 import com.matelink.domain.analytics.resolveDriveEnergy
+import com.matelink.domain.analytics.retainVerifiedDriveDistance
 import com.matelink.domain.analytics.safeEnergyResolutionDiagnostic
 import com.matelink.domain.analytics.toAnalysisDriveData
 import com.matelink.domain.model.Trip
@@ -75,6 +76,7 @@ data class DriveDetailUiState(
     val localArchiveLinkPending: Boolean = false,
     val historyNoticeLocalCarId: Int? = null,
     val historySyncWarning: String? = null,
+    val showsSavedMeasurements: Boolean = false,
     val error: String? = null,
     val driveDetail: DriveDetail? = null,
     val units: Units? = null,
@@ -215,6 +217,7 @@ class DriveDetailViewModel @Inject constructor(
                     }
                 }
                 require(detail.driveId == driveId) { "history_detail_id_mismatch" }
+                var displayDetail = detail
                 val proposedEnergy = detail.resolveDriveEnergy()
                 val resolvedEnergy = if (remote is ApiResult.Success) {
                     var pointWriteFailed = false
@@ -240,20 +243,27 @@ class DriveDetailViewModel @Inject constructor(
                         receipt?.providerTotalVerified != true -> "history_detail_total_unverified"
                         else -> null
                     }) }
-                    if (pointWriteFailed) proposedEnergy else persisted!!.summary.toAnalysisDriveData()
-                        .asCachedDetail().copy(positions = detail.positions).resolveDriveEnergy()
+                    if (pointWriteFailed) proposedEnergy else {
+                        val saved = persisted!!.summary.toAnalysisDriveData().asCachedDetail()
+                        displayDetail = detail.copy(odometerDetails = saved.odometerDetails)
+                        saved.copy(positions = detail.positions).resolveDriveEnergy()
+                    }
                 } else proposedEnergy
                 android.util.Log.i("HistorySync", "stage=drive_energy " + safeEnergyResolutionDiagnostic(proposedEnergy, resolvedEnergy))
                 val energy = resolvedEnergy.estimate
-                val stats = calculateDriveDetailStats(detail, presentDriveDetailEnergy(
+                val stats = calculateDriveDetailStats(displayDetail, presentDriveDetailEnergy(
                     energy.energyKwh, energy.efficiencyWhKm, energy.source.name.lowercase(),
                     energy.coverageSeconds, energy.coverageRatio, resolvedEnergy.evidence))
                 checkContext()
-                _uiState.update { it.copy(isLoading = false, isRefreshing = false, driveDetail = detail, stats = stats, error = null) }
+                val showsSavedMeasurements = remote is ApiResult.Success &&
+                    ((detail.distance == null && displayDetail.distance != null) ||
+                        (proposedEnergy.estimate.energyKwh == null && energy.energyKwh != null))
+                _uiState.update { it.copy(isLoading = false, isRefreshing = false, driveDetail = displayDetail,
+                    stats = stats, showsSavedMeasurements = showsSavedMeasurements, error = null) }
                 // Optional metadata, units, addresses and weather cannot delay energy publication.
-                loadOptionalMetadata(detail, resolved)
-                loadAddressLabels(detail, resolved)
-                loadWeatherData(detail, resolved)
+                loadOptionalMetadata(displayDetail, resolved)
+                loadAddressLabels(displayDetail, resolved)
+                loadWeatherData(displayDetail, resolved)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -315,7 +325,9 @@ class DriveDetailViewModel @Inject constructor(
             endLongitude = header.endLongitude ?: summary.endLongitude,
             durationMin = summary.durationMin ?: header.durationMin,
             durationStr = summary.durationStr ?: header.durationStr,
-            odometerDetails = if (sameLength) summary.odometerDetails ?: header.odometerDetails else header.odometerDetails,
+            odometerDetails = if (sameLength && header.hasKnownLengthUnit) {
+                retainVerifiedDriveDistance(summary.odometerDetails, header.odometerDetails, true)
+            } else header.odometerDetails,
             speedMax = if (sameLength) summary.speedMax ?: header.speedMax else header.speedMax,
             speedAvg = if (sameLength) summary.speedAvg ?: header.speedAvg else header.speedAvg,
             speedMetricsSource = if (sameLength && summary.speedAvg != null) summary.speedMetricsSource else header.speedMetricsSource,
@@ -341,7 +353,7 @@ class DriveDetailViewModel @Inject constructor(
         val stats = calculateDriveDetailStats(detail, presentDriveDetailEnergy(energy.energyKwh,
             energy.efficiencyWhKm, energy.source.name.lowercase(), energy.coverageSeconds, energy.coverageRatio, resolved.evidence))
         _uiState.update { it.copy(isLoading = false, isRefreshing = true, driveDetail = detail,
-            stats = stats, historySyncWarning = warning, error = null) }
+            stats = stats, historySyncWarning = warning, showsSavedMeasurements = false, error = null) }
     }
 
     private fun loadOptionalMetadata(detail: DriveDetail, proof: VerifiedHistoryReadContext) {
