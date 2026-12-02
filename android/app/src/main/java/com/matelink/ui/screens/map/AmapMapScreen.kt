@@ -46,6 +46,9 @@ fun AmapMapScreen(
         }
     ) { padding ->
         when {
+            uiState.setupState == AmapSetupState.LOADING -> Box(
+                Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center
+            ) { MateLinkLoadingMark(size = 72.dp) }
             uiState.setupState == AmapSetupState.UNCONFIGURED -> AmapMessage(padding, R.string.amap_not_configured, onNavigateToSetup)
             uiState.setupState == AmapSetupState.PRIVACY_NOT_AGREED -> AmapMessage(padding, R.string.amap_not_agreed, onNavigateToSetup)
             uiState.setupState == AmapSetupState.VERIFICATION_REQUIRED -> AmapMessage(padding, R.string.amap_not_verified, onNavigateToSetup)

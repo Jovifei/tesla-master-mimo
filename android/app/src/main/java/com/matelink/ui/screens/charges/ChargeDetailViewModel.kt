@@ -429,14 +429,6 @@ class ChargeDetailViewModel @Inject constructor(
                         isExplicitlyFree, isDcCharge == true)
                     val correlatedAddr = if (detail.address.needsChineseChargeAddress()) {
                         coords?.let { AmapReverseGeocoder.getCached(it.first, it.second)?.address }
-                            ?: detail.startDate?.let { start ->
-                                statsDatabase.driveSummaryDao().getDriveEndingBefore(localHistoryCarId, start)
-                                    ?.endAddress?.takeIf { !it.contains("未知") && it.isNotBlank() }
-                            }
-                            ?: detail.endDate?.let { end ->
-                                statsDatabase.driveSummaryDao().getDriveStartingAfter(localHistoryCarId, end)
-                                    ?.startAddress?.takeIf { !it.contains("未知") && it.isNotBlank() }
-                            }
                     } else null
                     val effectiveDetail = if (correlatedAddr != null) detail.copy(address = correlatedAddr) else detail
                     checkContext()
@@ -480,14 +472,6 @@ class ChargeDetailViewModel @Inject constructor(
                                 val coords = resolveChargeCoordinates(detail, localHistoryCarId)
                                 val correlatedAddr = if (detail.address.needsChineseChargeAddress()) {
                                     coords?.let { AmapReverseGeocoder.getCached(it.first, it.second)?.address }
-                                        ?: detail.startDate?.let { start ->
-                                            statsDatabase.driveSummaryDao().getDriveEndingBefore(localHistoryCarId, start)
-                                                ?.endAddress?.takeIf { !it.contains("未知") && it.isNotBlank() }
-                                        }
-                                        ?: detail.endDate?.let { end ->
-                                            statsDatabase.driveSummaryDao().getDriveStartingAfter(localHistoryCarId, end)
-                                                ?.startAddress?.takeIf { !it.contains("未知") && it.isNotBlank() }
-                                        }
                                 } else null
                                 detail.copy(
                                     latitude = coords?.first ?: detail.latitude,

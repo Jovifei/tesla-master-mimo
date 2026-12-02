@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.matelink.data.api.models.ChargeData
+import com.matelink.data.api.models.DriveData
 import com.matelink.data.local.ChargeCostOverrideStore
 import com.matelink.data.repository.HistoryDetailRepository
 import com.matelink.data.repository.UnifiedHistoryRepository
@@ -64,6 +65,42 @@ class ChargeAddressLookupConsumerTest {
         f.vehicleContexts, Clock.fixed(Instant.parse("2026-10-25T08:00:00Z"), ZoneId.of("Asia/Shanghai")),
         savedState, f.geocodingRepository
     )
+
+    @Test fun anotherVehiclesNearbyDriveCannotFillMissingHistoricalChargeLocation() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val f = HistoryResourceFixture(File(temp.root, "address-other-vehicle.db"))
+        var vm: ChargesViewModel? = null
+        try {
+            f.initialize(cloud = true); f.status = { 503 }
+            val local = f.localId(1)
+            f.db.chargeSummaryDao().upsert(charge(71, null, null, null).toSyncSummary(local)!!)
+            f.db.driveSummaryDao().upsert(DriveData(
+                driveId = 901, startDate = "2026-10-20T08:00:00Z", endDate = "2026-10-20T09:59:00Z",
+                startAddress = "其它车辆起点", endAddress = "其它车辆充电站",
+                startLatitude = 30.1, startLongitude = 120.1, endLatitude = 31.2, endLongitude = 121.2,
+                source = "teslamate_archive"
+            ).toSyncSummary(local + 500)!!)
+            val lookups = AtomicInteger()
+            val page = list(f).also { vm = it }
+            page.addressLookup = { _, _ -> lookups.incrementAndGet(); "误用其它车辆坐标" }
+            page.setCarId(1)
+            val state = withTimeout(10_000) { page.uiState.first { it.charges.any { row -> row.chargeId == 71 } } }
+            assertNull(state.charges.single().address)
+            assertNull(state.charges.single().latitude)
+            assertNull(state.charges.single().longitude)
+            assertEquals(0, lookups.get())
+        } finally { vm?.viewModelScope?.cancel(); f.close(); Dispatchers.resetMain() }
+    }
+
+    @Test fun sameNumericIdFromAnotherSessionCannotSupplyChargeCoordinates() {
+        val current = charge(72, null, null, null)
+        val other = charge(72, "另一充电会话", 32.2, 122.2).copy(
+            startDate = "2026-10-19T10:00:00Z", endDate = "2026-10-19T11:00:00Z"
+        ).toSyncSummary(1)!!
+        assertNull(effectiveChargeCoordinates(current, mapOf(72 to other)))
+        val same = charge(72, null, 30.2, 120.2).toSyncSummary(1)!!
+        assertEquals(30.2 to 120.2, effectiveChargeCoordinates(current, mapOf(72 to same)))
+    }
 
     @Test fun listUsesChineseLookupOnlyInPresentationAndKeepsCostIdentity() = runBlocking {
         Dispatchers.setMain(UnconfinedTestDispatcher())
@@ -317,6 +354,35 @@ class ChargeAddressLookupConsumerTest {
             assertEquals(10, lookups.get())
             assertEquals(2, state.charges.count { it.address == null })
         } finally { releaseHistory.complete(Unit); vm?.viewModelScope?.cancel(); f.close(); Dispatchers.resetMain() }
+    }
+
+    @Test fun detailDoesNotGuessChargeLocationFromAnotherDriveOfTheSameVehicle() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val f = HistoryResourceFixture(File(temp.root, "address-detail-adjacent-drive.db"))
+        var vm: ChargeDetailViewModel? = null
+        try {
+            f.initialize(cloud = true); f.status = { 503 }
+            val local = f.localId(1)
+            f.db.chargeSummaryDao().upsert(charge(73, null, null, null).toSyncSummary(local)!!)
+            f.db.driveSummaryDao().upsert(DriveData(
+                driveId = 902, startDate = "2026-10-20T08:00:00Z", endDate = "2026-10-20T09:00:00Z",
+                endAddress = "未经确认的上一行程地点", source = "teslamate_archive"
+            ).toSyncSummary(local)!!)
+            val trips = TripRepository(f.db.driveSummaryDao(), f.db.chargeSummaryDao(),
+                f.db.aggregateDao(), f.db.savedTripDao(), TripDetector())
+            val page = ChargeDetailViewModel(f.context, f.apiRepo, f.settings,
+                ChargeCostOverrideStore(f.db.chargeCostOverrideDao(), f.settings), trips, history(f),
+                f.db.chargeSummaryDao(), f.db, HistoryDetailRepository(f.db.historyDetailDao()),
+                f.vehicleContexts, f.geocodingRepository).also { vm = it }
+            val lookups = AtomicInteger()
+            page.addressLookup = { _, _ -> lookups.incrementAndGet(); "不能借用的地点" }
+            page.loadChargeDetail(1, 73)
+            val state = withTimeout(10_000) { page.uiState.first { it.chargeDetail != null && !it.isLoading } }
+            assertNull(state.chargeDetail!!.address)
+            assertNull(state.chargeDetail!!.latitude)
+            assertNull(state.chargeDetail!!.longitude)
+            assertEquals(0, lookups.get())
+        } finally { vm?.viewModelScope?.cancel(); f.close(); Dispatchers.resetMain() }
     }
 
     @Test fun detailUsesSameRecordCoordinatesWithoutChangingRoom() = runBlocking {
