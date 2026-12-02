@@ -847,6 +847,47 @@ fun DashboardScreen(
         // quota) and named places.
 
 
+        // Battery history expands the local hourly curve instead of leaving the page.
+        var socExpanded by rememberSaveable { mutableStateOf(false) }
+        TelemetryPanel(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { socExpanded = !socExpanded },
+            accent = MaterialTheme.colorScheme.primary
+        ) {
+            Row(
+                modifier = Modifier.padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Bolt,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        stringResource(R.string.battery_trend),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = stringResource(R.string.battery_history_expand_note),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Icon(
+                    imageVector = if (socExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        if (socExpanded) {
+            SocTrendCard(samples = socSamples, palette = socPalette)
+        }
+
         // Recent drive card (Apple HIG style)
         uiState.recentDrive?.let { recent ->
             DashboardRecentDriveCard(
@@ -984,47 +1025,6 @@ fun DashboardScreen(
         // Surrounding charging network and saved places
         NearbyChargingSection(carId = carId, status = status, viewModel = remoteViewModel)
         VehiclePlacesSection(carId = carId, status = status, viewModel = remoteViewModel)
-
-        // Battery history expands the local hourly curve instead of leaving the page.
-        var socExpanded by rememberSaveable { mutableStateOf(false) }
-        TelemetryPanel(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { socExpanded = !socExpanded },
-            accent = MaterialTheme.colorScheme.primary
-        ) {
-            Row(
-                modifier = Modifier.padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Bolt,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        stringResource(R.string.battery_trend),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = stringResource(R.string.battery_history_expand_note),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Icon(
-                    imageVector = if (socExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-        if (socExpanded) {
-            SocTrendCard(samples = socSamples, palette = socPalette)
-        }
 
         // Charging card
         if (status.isCharging) {
