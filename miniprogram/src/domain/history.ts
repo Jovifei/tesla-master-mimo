@@ -1,6 +1,7 @@
 import type { Charge, Drive, HistoryPage } from '../services/types'
-import { mergeChargeEnergyRecord, mergeDriveEnergyRecord, sameEnergyInstant } from './drive_energy'
+import { mergeChargeEnergyRecord, mergeDriveEnergyRecord, projectCoveredDrive, sameEnergyInstant } from './drive_energy'
 import { civilDay } from './ui_presentation'
+import { isOlderHistoryRequest } from './history_request_order'
 
 export type HistoryLoadState = 'loading' | 'partial' | 'ready' | 'cached' | 'failed'
 export type HistoryMergeResult<T> = { items: T[]; retainedLocalCount: number; addedRemoteCount: number }
@@ -120,6 +121,7 @@ function missingKnownEndpoint(previous: Row, incoming: Row): boolean {
 export function mergeHistoryEvidence<T>(local: T, incoming: T): T {
   const old = asRow(local), next = asRow(incoming)
   if (!old || !next) return incoming
+  if (!quarantined(next) && isOlderHistoryRequest(old.historyRequestOrder, next.historyRequestOrder)) return local
   let merged: Row
   let mergeFields = false
   if (quarantined(next)) merged = { ...next }
@@ -172,7 +174,8 @@ export function mergeHistoryEvidence<T>(local: T, incoming: T): T {
   const admitted = conservativeEvidence(merged as T)
   // Whole-record admission also owns its proof. Rejected or displaced records
   // cannot contribute energy beneath the chosen record's source/quality.
-  if (!mergeFields) return admitted
+  if (!mergeFields) return merged.coveredEnergy
+    ? projectCoveredDrive(admitted as unknown as Drive) as unknown as T : admitted
   if ('energyConsumedKwh' in old || 'energyReceipt' in old || 'energyConsumedKwh' in next || 'energyReceipt' in next) {
     return mergeDriveEnergyRecord(local as unknown as Drive, incoming as unknown as Drive, admitted as unknown as Drive) as unknown as T
   }

@@ -297,6 +297,7 @@ export type TeslaAuthorizationStatus = {
 }
 
 export type Drive = {
+  historyRequestOrder?: import('../domain/history_request_order').HistoryRequestOrder
   startRatedRangeKm?: number | null
   endRatedRangeKm?: number | null
   speedAvgKmh?: number | null
@@ -491,7 +492,7 @@ export type DrivePowerIntegral = {
 
 /** Bounded parsed input plus labeled integral; never original HTTP bytes or a stored route. */
 export type DriveEnergyReceipt = Omit<RawDrive, 'drive_details'> & {
-  parsedEnergyVersion?: 1; power_integral?: DrivePowerIntegral; fleetMissingNetContract?: boolean
+  parsedEnergyVersion?: 1; power_integral?: DrivePowerIntegral; fleetMissingNetContract?: boolean; neutralNetContract?: boolean
   /** Response unit for the unchanged provider odometer value, not vehicle provenance. */
   distance_unit?: string | null
 }

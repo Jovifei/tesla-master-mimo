@@ -66,8 +66,9 @@ export function readCoveredDriveEnergy(raw: RawDrive): NonNullable<Drive['covere
   const archive = raw.source === 'teslamate_archive' && evidence.method === 'drive_power_integral' && evidence.measurement_point === 'drive_power'
   const pack = raw.source === 'telemetry_mqtt' && evidence.method === 'pack_power_integral' && evidence.measurement_point === 'battery_terminal'
   if (!(archive || pack) || evidence.source !== raw.source || evidence.unit !== 'kWh' || raw.quality_state === 'quarantined' ||
+      conflictingPowerSample(evidence, raw) || (raw.energy_contract != null && !neutralNetContract(raw.energy_contract, raw)) ||
       value === null || Math.abs(value) > 200 || ratio === null || ratio <= 0 || ratio >= 0.85 ||
-      seconds === null || seconds <= 0 || window === null || window <= 0 || Math.abs(seconds - ratio * window) > 0.05 ||
+      seconds === null || seconds <= 0 || window === null || seconds >= window || Math.abs(seconds - ratio * window) > 0.05 ||
       !sameEnergyInstant(evidence.start_date, raw.start_date) || !sameEnergyInstant(evidence.end_date, raw.end_date)) return null
   return { energyKwh: value, coverageRatio: ratio }
 }
@@ -211,16 +212,24 @@ function powerIntegral(raw: RawDrive): DrivePowerIntegral {
   return result
 }
 
-function exactFleetMissingNetContract(value: unknown, source: unknown): boolean {
+function neutralNetContract(value: unknown, raw: RawDrive): boolean {
   const proof = row(value), net = row(proof.net_energy)
   const required = new Set(['value_kwh', 'unit', 'source', 'quality', 'reason'])
   const optional = new Set(['method', 'measurement_point', 'source_field', 'start_date', 'end_date', 'observed_start_at',
     'observed_end_at', 'time_basis', 'coverage_kind', 'coverage_seconds', 'coverage_ratio', 'covered_energy_kwh',
     'activity_evidence', 'capacity_kwh', 'capacity_basis', 'capacity_source_field', 'capacity_model', 'capacity_trim',
     'calculation_version', 'start_soc', 'end_soc', 'max_pair_skew_seconds', 'integration_max_gap_seconds', 'calibration_sample_count', 'calibration_agreement_ratio', 'calibration_counter_kwh', 'calibration_integral_ratio', 'calibration_coverage_seconds'])
-  return source === 'telemetry_mqtt' && proof.version === 1 && Object.keys(proof).every(key => key === 'version' || key === 'net_energy') &&
-    net.value_kwh === null && net.unit === 'kWh' && net.source === source && net.quality === 'unknown' &&
-    net.reason === 'no_verified_driving_net_energy' && Object.keys(net).every(key => required.has(key) || optional.has(key) && net[key] === null)
+  return (raw.source === 'telemetry_mqtt' || raw.source === 'teslamate_archive') && proof.version === 1 &&
+    Object.keys(proof).every(key => key === 'version' || key === 'net_energy') &&
+    net.value_kwh == null && net.unit === 'kWh' && net.source === raw.source && net.quality === 'unknown' &&
+    net.reason === 'no_verified_driving_net_energy' && Object.keys(net).every(key => required.has(key) ||
+      optional.has(key) && net[key] === null ||
+      (key === 'start_date' || key === 'end_date') && sameEnergyInstant(net[key], raw[key]))
+}
+
+function hasNeutralNetReceipt(proof: DriveEnergyReceipt): boolean {
+  return (proof.neutralNetContract === true || proof.fleetMissingNetContract === true) &&
+    neutralNetContract(proof.energy_contract, proof)
 }
 
 /** Keeps only parsed energy input; addresses, coordinates, credentials and route arrays are excluded. */
@@ -228,6 +237,11 @@ export function driveEnergyReceipt(raw: RawDrive, distanceUnit?: string | null):
   const input = row(raw), result: Row = { parsedEnergyVersion: 1, distance_unit: distanceUnit === undefined ? 'km' : distanceUnit }
   for (const key of ['start_date', 'end_date', 'source']) if (own(input, key)) result[key] = text(input[key])
   if (own(input, 'drive_id')) result.drive_id = typeof input.drive_id === 'number' ? number(input.drive_id) : text(input.drive_id)
+  const identifier = (value: unknown) => typeof value === 'string' && value.length <= 256 && !/[\u0000-\u001f\u007f]/.test(value) ? value.trim() || null : null
+  for (const key of ['session_id', 'source_instance_id', 'source_vehicle_id'] as const)
+    if (own(input, key)) result[key] = identifier(raw[key])
+  if (own(input, 'source_record_id') || own(input, 'source_id'))
+    result.source_record_id = identifier(raw.source_record_id) ?? identifier(raw.source_id)
   for (const key of ['duration_min', 'energy_consumed_net', 'consumption_net']) if (own(input, key)) result[key] = number(input[key])
   if (own(input, 'odometer_details')) {
     const odometer = row(input.odometer_details)
@@ -241,7 +255,12 @@ export function driveEnergyReceipt(raw: RawDrive, distanceUnit?: string | null):
   if (own(input, 'energy_contract')) {
     result.energy_contract = input.energy_contract != null ? contract(input.energy_contract) : null
     // Keep whether the original wire shape was exact; normalization may turn malformed fields into null.
-    result.fleetMissingNetContract = exactFleetMissingNetContract(input.energy_contract, input.source)
+    result.neutralNetContract = neutralNetContract(input.energy_contract, raw)
+    result.fleetMissingNetContract = raw.source === 'telemetry_mqtt' && result.neutralNetContract
+  }
+  // An absent or null subset is sparse. A supplied invalid subset explicitly replaces old proof.
+  if (input.covered_net_energy != null) {
+    result.covered_net_energy = readCoveredDriveEnergy(raw) ? metric(input.covered_net_energy) : null
   }
   if (own(input, 'drive_details')) result.power_integral = powerIntegral(raw)
   return result as DriveEnergyReceipt
@@ -287,7 +306,7 @@ export function resolveDriveEnergy(raw: RawDrive | DriveEnergyReceipt, car?: Car
   let fleetMissingNet = false
   if (input.energy_contract != null) {
     const proof = contract(input.energy_contract), m = proof.net_energy ?? null
-    fleetMissingNet = input.fleetMissingNetContract === true && exactFleetMissingNetContract(input.energy_contract, input.source)
+    fleetMissingNet = input.source === 'telemetry_mqtt' && hasNeutralNetReceipt(input)
     if (!fleetMissingNet) {
       const value = validVersion(proof) && (!input.source || m?.source === input.source) &&
         (m?.method !== 'pack_power_integral' || proof.version === 1 && input.source === 'telemetry_mqtt') &&
@@ -352,6 +371,39 @@ function retainedDriveEnergy(prior: Drive, shown: Drive, receipt: DriveEnergyRec
   return projection(qualified(proof, shown.startDate, shown.endDate), shown.distanceKm, proof, reason(proof.reason))
 }
 
+function receiptMatchesDrive(drive: Drive, proof: DriveEnergyReceipt): boolean {
+  if ((proof.source ?? null) !== drive.source || !sameEnergyInstant(proof.start_date, drive.startDate) ||
+      !sameEnergyInstant(proof.end_date, drive.endDate)) return false
+  if ((proof.session_id != null && proof.session_id !== drive.sessionId) ||
+      (proof.source_instance_id != null && proof.source_instance_id !== drive.sourceInstanceId) ||
+      (proof.source_vehicle_id != null && proof.source_vehicle_id !== drive.sourceVehicleId) ||
+      (proof.source_record_id != null && proof.source_record_id !== drive.sourceRecordId)) return false
+  const id = proof.drive_id ?? proof.session_id
+  return id != null && String(id) === drive.id || Boolean(proof.session_id && proof.session_id === drive.sessionId)
+}
+
+/** Reopen only a bounded receipt bound to this displayed record. Older caches refetch missing proof. */
+export function projectCoveredDrive(drive: Drive): Drive {
+  const proof = drive.energyReceipt
+  const matches = proof && proof.covered_net_energy && !('identityAmbiguous' in drive && drive.identityAmbiguous) && drive.qualityState !== 'quarantined' &&
+    drive.energy?.energyKwh == null && receiptMatchesDrive(drive, proof) &&
+    (proof.energy_contract == null || hasNeutralNetReceipt(proof))
+  return { ...drive, coveredEnergy: matches ? readCoveredDriveEnergy(proof) : null }
+}
+
+export function restoreDriveEnergy(drive: Drive): Drive {
+  const proof = drive.energyReceipt
+  if (!drive.energy) return projectCoveredDrive(drive)
+  const distance = proof ? driveDistanceKm(proof) : null
+  let energy = projection(null, distance, null, 'history_energy_evidence_mismatch')
+  if (proof?.parsedEnergyVersion === 1 && receiptMatchesDrive(drive, proof)) {
+    energy = resolveDriveEnergy(proof)
+    if (energy.energyKwh === null && (proof.energy_contract == null || hasNeutralNetReceipt(proof)))
+      energy = retainedDriveEnergy(drive, { ...drive, distanceKm: distance }, proof)
+  }
+  return projectCoveredDrive({ ...drive, energy, energyConsumedKwh: energy.energyKwh, efficiencyWhKm: energy.efficiencyWhKm })
+}
+
 /** Generic admission remains authoritative; a missing summary is not a fresh detail proof. */
 export function mergeDriveEnergyRecord(prior: Drive, incoming: Drive, admittedBase: Drive): Drive {
   const sameShownWindow = prior.id === admittedBase.id && prior.source === admittedBase.source &&
@@ -360,13 +412,14 @@ export function mergeDriveEnergyRecord(prior: Drive, incoming: Drive, admittedBa
     const retained = sameShownWindow && prior.energyReceipt ? prior.energyReceipt : undefined
     const energy = retained ? retainedDriveEnergy(prior, admittedBase, retained)
       : projection(null, admittedBase.distanceKm, null, 'legacy_cache_without_energy_receipt')
-    return { ...admittedBase, energy, energyReceipt: retained, energyConsumedKwh: energy.energyKwh, efficiencyWhKm: energy.efficiencyWhKm }
+    return projectCoveredDrive({ ...admittedBase, energy, energyReceipt: retained, energyConsumedKwh: energy.energyKwh, efficiencyWhKm: energy.efficiencyWhKm })
   }
   const old = prior.energyReceipt ?? {}, fresh = incoming.energyReceipt
+  const neutral = hasNeutralNetReceipt(fresh)
   if (incoming.source !== admittedBase.source && incoming.source !== null) {
     const retained = sameShownWindow ? prior.energyReceipt : undefined
     const energy = retained ? retainedDriveEnergy(prior, admittedBase, retained) : projection(null, admittedBase.distanceKm, null, 'history_source_window_changed')
-    return { ...admittedBase, energy, energyReceipt: retained, energyConsumedKwh: energy.energyKwh, efficiencyWhKm: energy.efficiencyWhKm }
+    return projectCoveredDrive({ ...admittedBase, energy, energyReceipt: retained, energyConsumedKwh: energy.energyKwh, efficiencyWhKm: energy.efficiencyWhKm })
   }
   const sameSource = prior.energyReceipt !== undefined && prior.id === incoming.id && (prior.source === incoming.source || !own(fresh, 'source'))
   let input: DriveEnergyReceipt = sameSource ? { ...old, ...fresh, parsedEnergyVersion: 1 } : { ...fresh, parsedEnergyVersion: 1 }
@@ -380,9 +433,12 @@ export function mergeDriveEnergyRecord(prior: Drive, incoming: Drive, admittedBa
     // A sparse list row may retain a detail odometer only with that odometer's unit.
     if (fresh.odometer_details?.odometer_distance == null && (fresh.distance_unit === 'km' || fresh.distance_unit === 'mi'))
       input.distance_unit = old.distance_unit
-    if (fresh.energy_contract == null && old.energy_contract != null) {
+    const oldRejected = old.energy_contract != null && !hasNeutralNetReceipt(old) &&
+      prior.energy?.energyKwh == null && resolveDriveEnergy(old).energyKwh === null
+    if (old.energy_contract != null && (fresh.energy_contract == null || neutral && oldRejected && fresh.covered_net_energy == null)) {
       input.energy_contract = old.energy_contract
       input.fleetMissingNetContract = old.fleetMissingNetContract
+      input.neutralNetContract = old.neutralNetContract
     }
     input.odometer_details = { ...input.odometer_details,
       odometer_distance: input.odometer_details?.odometer_distance ?? old.odometer_details?.odometer_distance }
@@ -395,7 +451,7 @@ export function mergeDriveEnergyRecord(prior: Drive, incoming: Drive, admittedBa
     source: own(input, 'source') ? input.source ?? null : compatible ? admittedBase.source : incoming.source,
     distanceKm: driveDistanceKm(input),
     startBatteryLevel: input.battery_details?.start_battery_level ?? null, endBatteryLevel: input.battery_details?.end_battery_level ?? null }
-  const explicit = fresh.energy_contract != null
+  const explicit = fresh.energy_contract != null && !neutral
   const unchangedInputs = old.odometer_details?.odometer_distance === input.odometer_details?.odometer_distance &&
     old.battery_details?.start_battery_level === input.battery_details?.start_battery_level &&
     old.battery_details?.end_battery_level === input.battery_details?.end_battery_level
@@ -418,15 +474,17 @@ export function mergeDriveEnergyRecord(prior: Drive, incoming: Drive, admittedBa
     capacityKwh: chosen.capacity_kwh, capacityBasis: chosen.capacity_basis, capacitySourceField: chosen.capacity_source_field, capacityCalculationVersion: chosen.calculation_version,
   } : undefined
   let energy = resolveDriveEnergy(input, car)
-  if (!explicit && compatible && retained && retained.method !== 'soc_capacity_estimate' && energy.source === 'unavailable') {
+  if (!explicit && compatible && retained && retained.method !== 'soc_capacity_estimate' &&
+      (energy.source === 'unavailable' || neutral && energy.source === 'soc_capacity_estimate')) {
     const value = retained.source === (input.source ?? 'legacy_api') ? qualified(retained, input.start_date, input.end_date) : null
     energy = projection(value, shown.distanceKm, retained, reason(retained.reason))
   }
   const validLengthUnit = input.distance_unit === undefined || input.distance_unit === 'km' || input.distance_unit === 'mi'
-  return { ...shown, speedMaxKmh: validLengthUnit ? incoming.speedMaxKmh ?? shown.speedMaxKmh : null,
+  if (energy.energyKwh !== null || explicit) delete input.covered_net_energy
+  return projectCoveredDrive({ ...shown, speedMaxKmh: validLengthUnit ? incoming.speedMaxKmh ?? shown.speedMaxKmh : null,
     ...(incoming.speedMaxKmh != null ? { speedUnit: incoming.speedUnit, speedSampleCount: incoming.speedSampleCount,
       speedMetricsSource: incoming.speedMetricsSource } : {}),
-    energy, energyReceipt: input, energyConsumedKwh: energy.energyKwh, efficiencyWhKm: energy.efficiencyWhKm }
+    energy, energyReceipt: input, energyConsumedKwh: energy.energyKwh, efficiencyWhKm: energy.efficiencyWhKm })
 }
 
 /** Same App partial-counter proof; this is deliberately not a whole-session energy value. */
