@@ -15,8 +15,9 @@ data class PersistedHistoryDetail<T>(val summary: T, val receipt: HistoryDetailR
 
 class HistoryDetailPointSaveRejected(val reason: String) : IllegalStateException(reason)
 
-private fun rejectChargePersistence(reason: String): Nothing? {
-    android.util.Log.w("HistorySync", "stage=charge_detail_persist reason=$reason")
+private fun rejectChargePersistence(reason: String, mismatch: String? = null): Nothing? {
+    val field = mismatch?.let { " mismatch=$it" }.orEmpty()
+    android.util.Log.w("HistorySync", "stage=charge_detail_persist reason=$reason$field")
     return null
 }
 
@@ -38,9 +39,9 @@ suspend fun persistVerifiedChargeDetail(
     val identity = before.verifiedDetailIdentity(context)
         ?: return@withTransaction rejectChargePersistence("summary_identity_unverified")
     rejectedIdentity = identity
-    if (!identity.matches(detail.chargeId, detail.source, detail.sourceInstanceId,
-            detail.startDate, detail.endDate, detail.sourceId, detail.sourceRecordId))
-        return@withTransaction rejectChargePersistence("detail_scope_mismatch")
+    val mismatch = identity.scopeMismatch(detail.chargeId, detail.source, detail.sourceInstanceId,
+        detail.startDate, detail.endDate, detail.sourceId, detail.sourceRecordId)
+    if (mismatch != null) return@withTransaction rejectChargePersistence("detail_scope_mismatch", mismatch)
     if (!dao.mergeDetail(context.localHistoryCarId, detail, ensureCurrent))
         return@withTransaction rejectChargePersistence("summary_merge_rejected")
     if (detail.chargePoints == null) {
