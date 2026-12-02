@@ -146,11 +146,12 @@ fun DashboardScreen(
         onResult = { uri ->
             if (uri != null) {
                 try {
-                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                        viewModel.saveCustomPhoto(stream)
-                    }
+                    context.contentResolver.openInputStream(uri)?.let(viewModel::saveCustomPhoto)
                 } catch (_: Exception) {
+                    viewModel.cancelCustomPhotoSelection()
                 }
+            } else {
+                viewModel.cancelCustomPhotoSelection()
             }
         }
     )
@@ -212,6 +213,15 @@ fun DashboardScreen(
             car = car,
             error = uiState.error,
             errorKind = uiState.errorKind,
+            customPhotoFile = uiState.customPhotoFile,
+            showroomVariant = uiState.showroomVariant,
+            canSelectShowroom = uiState.canSelectShowroom,
+            onShowroomVariantSelected = viewModel::selectShowroomVariant,
+            onPickPhotoRequested = {
+                viewModel.beginCustomPhotoSelection()
+                photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            },
+            onResetPhotoRequested = viewModel::clearCustomPhoto,
             onRefresh = { viewModel.refresh() },
             onNavigateToSettings = onNavigateToSettings
         )
@@ -531,7 +541,12 @@ fun DashboardScreen(
                     wheelType = car?.carExterior?.wheelType,
                     trimBadging = car?.carDetails?.trimBadging,
                     customPhotoFile = uiState.customPhotoFile,
+                    vehicleKey = car?.vehicleUid ?: car?.carId?.toString(),
+                    showroomVariant = uiState.showroomVariant,
+                    canSelectShowroom = uiState.canSelectShowroom,
+                    onShowroomVariantSelected = viewModel::selectShowroomVariant,
                     onPickPhotoRequested = {
+                        viewModel.beginCustomPhotoSelection()
                         photoPickerLauncher.launch(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                         )
@@ -1147,6 +1162,12 @@ private fun PartialVehicleDashboard(
     car: CarData?,
     error: String?,
     errorKind: ApiErrorKind?,
+    customPhotoFile: java.io.File?,
+    showroomVariant: String?,
+    canSelectShowroom: Boolean,
+    onShowroomVariantSelected: (String?) -> Unit,
+    onPickPhotoRequested: () -> Unit,
+    onResetPhotoRequested: () -> Unit,
     onRefresh: () -> Unit,
     onNavigateToSettings: () -> Unit
 ) {
@@ -1205,7 +1226,14 @@ private fun PartialVehicleDashboard(
                     model = car?.carDetails?.model,
                     exteriorColor = exterior?.exteriorColor,
                     wheelType = exterior?.wheelType,
-                    trimBadging = details?.trimBadging
+                    trimBadging = details?.trimBadging,
+                    customPhotoFile = customPhotoFile,
+                    vehicleKey = car?.vehicleUid ?: car?.carId?.toString(),
+                    showroomVariant = showroomVariant,
+                    canSelectShowroom = canSelectShowroom,
+                    onShowroomVariantSelected = onShowroomVariantSelected,
+                    onPickPhotoRequested = onPickPhotoRequested,
+                    onResetPhotoRequested = onResetPhotoRequested
                 )
                 Text(
                     text = stringResource(

@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 import { readFileSync } from 'node:fs'
 import { vehicleAssetPackages } from '../vehicle-assets.config'
+import { showroomAssetPackages } from '../showroom-assets.config'
 
 const apiBaseUrl = process.env.TARO_APP_API_BASE_URL || 'https://api.teslalink.joviluma.com/'
 // Compile-time constant: mini-program runtime has no process global; a bare
@@ -39,7 +40,7 @@ export default defineConfig({
   outputRoot: 'dist',
   copy: {
     patterns: [
-      ...vehicleAssetPackages.map(packageInfo => ({ from: resolve(__dirname, '../vehicle-assets', packageInfo.root), to: resolve(__dirname, '../dist', packageInfo.root) })),
+      ...[...vehicleAssetPackages, ...showroomAssetPackages].map(packageInfo => ({ from: resolve(__dirname, '../vehicle-assets', packageInfo.root), to: resolve(__dirname, '../dist', packageInfo.root) })),
       { from: resolve(__dirname, '../vehicle-assets/native'), to: resolve(__dirname, '../dist/native') },
       { from: resolve(__dirname, '../src/theme.json'), to: resolve(__dirname, '../dist/theme.json') },
     ],

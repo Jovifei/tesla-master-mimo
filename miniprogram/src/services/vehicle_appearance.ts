@@ -30,7 +30,13 @@ function project(config: unknown): VehicleVisualConfig | null {
   const trim = raw.trim == null ? null : text(raw.trim)
   if (raw.trim != null && !trim) return null
   const plan = resolveVehicleVisual({ model, variant, exteriorColor: paint, wheelType: wheel, ...(trim ? { trim } : {}) })
-  if (!plan.assetKey || plan.quality !== 'matched') return null
+  if (!plan.assetKey || !['matched', 'illustrative'].includes(plan.quality)) return null
+  if (plan.quality === 'illustrative') {
+    if (!['myl', 'ct', 'msr', 'mxr'].includes(plan.assetKey)) return null
+    const canonicalModel = plan.assetKey === 'myl' ? 'Y' : plan.assetKey === 'ct' ? 'CT' : plan.assetKey === 'msr' ? 'S' : 'X'
+    return { model: canonicalModel, variant: plan.assetKey, exteriorColor: 'SHOW', wheelType: 'SHOW',
+      ...(trim ? { trim } : {}), ...(raw.modelYear != null ? { modelYear: raw.modelYear } : {}) }
+  }
   const [canonicalVariant, exteriorColor, wheelType] = plan.assetKey.split('_')
   const canonicalModel = canonicalVariant.startsWith('m3') ? '3' : canonicalVariant.startsWith('my') ? 'Y' : canonicalVariant === 'ms' ? 'S' : canonicalVariant === 'mx' ? 'X' : null
   if (!canonicalModel) return null

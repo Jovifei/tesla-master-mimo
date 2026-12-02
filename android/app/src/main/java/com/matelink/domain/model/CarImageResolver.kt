@@ -299,6 +299,57 @@ object CarImageResolver {
         return "car_images/${modelVariant}_${validatedColorCode}_${wheelCode}.png"
     }
 
+    fun normalizeShowroomModel(model: String?): String? = model
+        ?.trim()
+        ?.uppercase(Locale.ROOT)
+        ?.filterNot { it.isWhitespace() || it == '-' || it == '_' }
+        ?.removePrefix("MODEL")
+
+    /** Showroom images are representative colors and wheels for each model variant. */
+    fun getShowroomAssetPath(
+        model: String?,
+        exteriorColor: String?,
+        wheelType: String?,
+        trimBadging: String?,
+        selectedVariant: String?
+    ): String {
+        val variants = setOf("m3", "m3h", "m3hp", "my", "myjs", "myj", "myjp",
+            "myl", "ms", "msr", "mx", "mxr", "ct")
+        val normalizedModel = normalizeShowroomModel(model)
+        val normalizedWheel = wheelType?.lowercase(Locale.ROOT)?.filter { it.isLetterOrDigit() }.orEmpty()
+        val legacyModel3Wheels = listOf("w38b", "w39b", "w32d", "w32p", "aero18", "pinwheel18", "sport19", "stiletto19", "uberturbine20")
+        val legacyModelYWheels = listOf("wy19b", "wy18b", "wy20p", "gemini19", "induction20", "pinwheel18", "aero18")
+        val modernModel3Wheels = HIGHLAND_M3_WHEEL_TYPES + "w30p"
+        val modernModelYWheels = JUNIPER_MY_WHEEL_TYPES + "wy21a"
+        val normalizedTrim = trimBadging?.lowercase(Locale.ROOT)?.filter { it.isLetterOrDigit() }.orEmpty()
+        val variant = when {
+            selectedVariant == "original" -> return ""
+            selectedVariant != null -> selectedVariant
+            normalizedModel in setOf("CT", "CYBERTRUCK") -> "ct"
+            normalizedModel == "YL" -> "myl"
+            normalizedModel in setOf("S", "X") -> return ""
+            !isKnownModel(normalizedModel) -> return ""
+            normalizedModel == "3" && legacyModel3Wheels.any { normalizedWheel.startsWith(it) } -> "m3"
+            normalizedModel == "Y" && legacyModelYWheels.any { normalizedWheel.startsWith(it) } -> "my"
+            normalizedModel == "3" && normalizedWheel.startsWith("w30p") -> "m3hp"
+            normalizedModel == "Y" && normalizedWheel.startsWith("wy21a") -> "myjp"
+            normalizedModel == "3" && normalizedTrim.contains("highland") ->
+                if (normalizedTrim.contains("performance")) "m3hp" else "m3h"
+            normalizedModel == "Y" && normalizedTrim.contains("juniper") -> when {
+                normalizedTrim.contains("performance") -> "myjp"
+                normalizedTrim.contains("standard") -> "myjs"
+                else -> "myj"
+            }
+            normalizedModel == "Y" && normalizedTrim == "50" -> "myjs"
+            normalizedModel == "3" && modernModel3Wheels.any { normalizedWheel.startsWith(it) } ->
+                getDetectedDefault(normalizedModel, exteriorColor, wheelType, trimBadging).variant
+            normalizedModel == "Y" && modernModelYWheels.any { normalizedWheel.startsWith(it) } ->
+                getDetectedDefault(normalizedModel, exteriorColor, wheelType, trimBadging).variant
+            else -> return ""
+        }
+        return if (variant in variants) "showroom/$variant.webp" else ""
+    }
+
     /**
      * Get the scale factor for a model variant to ensure consistent display size.
      * Some models (Highland, Juniper, Model X) are rendered smaller by Tesla's compositor.

@@ -170,7 +170,9 @@
     position:relative;
     display:flex;
     justify-content:center;
-    align-items:center
+    align-items:center;
+    box-sizing:border-box;
+    padding-bottom:60rpx
   }
   // Hero height is the App logical-pixel contract, supplied at runtime.
   .dashboard-vehicle-image {
@@ -943,7 +945,14 @@
   width: 48rpx;
   height: 48rpx;
 }
-.vehicle-page .dashboard-appearance-label { position:absolute;left:0;top:0;font-size:20rpx;color:#6b7280;max-width:90%; }
+.vehicle-page .dashboard-vehicle-art { height:auto;display:flex;flex-direction:column;align-items:stretch;padding:0; }
+.vehicle-page .dashboard-vehicle-frame { position:relative;width:100%;height:0;padding-top:66.6667%; }
+.vehicle-page .dashboard-vehicle-frame .dashboard-vehicle-image { position:absolute;left:0;top:0;width:100%;height:100%; }
+.vehicle-page .dashboard-vehicle-placeholder { position:absolute;inset:0; }
+.vehicle-page .dashboard-appearance-label { display:block;font-size:22rpx;line-height:1.5;color:#454b52;margin:8rpx 0; }
+.vehicle-page .dashboard-image-actions { display:flex;flex-wrap:wrap;align-items:center;gap:8rpx; }
+.vehicle-page .dashboard-image-actions button:not(.dashboard-camera-button) { margin:0;padding:4rpx 14rpx;font-size:22rpx;line-height:1.8;border-radius:12rpx; }
+.vehicle-page .dashboard-image-actions .dashboard-camera-button { position:static;margin:0 0 0 auto;flex-shrink:0; }
 .vehicle-page .empty-state .dashboard-vehicle-art { width:100%; }
 .vehicle-page .appearance-overlay { position:fixed;inset:0;z-index:1000;background:#0008;display:flex;align-items:center;justify-content:center;padding:32rpx; }
 .vehicle-page .appearance-dialog { width:100%;height:85vh;border-radius:32rpx;padding:32rpx;box-sizing:border-box;background:#f9f9fa;box-shadow:0 8rpx 32rpx #0002; }
@@ -955,7 +964,8 @@
 .vehicle-page .appearance-field>picker>view { display:flex;justify-content:space-between;gap:16rpx;border:1rpx solid #d5d9dd;border-radius:12rpx;padding:16rpx; }
 @media (prefers-color-scheme:dark) {
  .vehicle-page .appearance-dialog { background:#191d22; }
- .vehicle-page .appearance-description,.vehicle-page .dashboard-appearance-label { color:#b7bdc6; }
+ .vehicle-page .appearance-description { color:#b7bdc6; }
+ .vehicle-page .dashboard-appearance-label { color:#e5e7eb; }
  .vehicle-page .appearance-field>picker>view { border-color:#42474f; }
 }
 
