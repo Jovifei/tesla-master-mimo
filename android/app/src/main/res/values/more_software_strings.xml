@@ -1,0 +1,17 @@
+<resources>
+    <string name="more_software_app_title">MateLink app</string>
+    <string name="more_software_app_version">Installed version %1$s (build %2$d)</string>
+    <string name="more_software_app_release_unknown">Release availability has not been checked.</string>
+    <string name="more_software_vehicle_title">Vehicle firmware · saved observation</string>
+    <string name="more_software_vehicle_update_reported">An update was reported in this observation.</string>
+    <string name="more_software_vehicle_no_update_reported">No update was reported in this observation.</string>
+    <string name="more_software_vehicle_update_unknown">Update availability is unknown.</string>
+    <string name="more_software_saved_observation">Saved observation: %1$s</string>
+    <string name="more_software_saved_time_unknown">Observation time is unknown; current firmware is unconfirmed.</string>
+    <string name="more_software_vehicle_history">Vehicle update history</string>
+    <string name="more_software_history_loading">Loading vehicle update history…</string>
+    <string name="more_software_history_unavailable">Vehicle update history could not be read. Pull to refresh.</string>
+    <string name="more_software_history_empty">No vehicle updates recorded in this period. This does not confirm current firmware or update availability.</string>
+    <string name="more_software_newest_recorded">Newest recorded</string>
+    <string name="more_software_latest_recorded">Latest recorded update</string>
+</resources>

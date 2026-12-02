@@ -1,0 +1,17 @@
+<resources>
+    <string name="more_software_app_title">MateLink 应用</string>
+    <string name="more_software_app_version">已安装版本 %1$s（构建 %2$d）</string>
+    <string name="more_software_app_release_unknown">尚未查验应用新版本是否可用。</string>
+    <string name="more_software_vehicle_title">车辆固件 · 已保存的观测</string>
+    <string name="more_software_vehicle_update_reported">这次观测中，车辆报告有可用更新。</string>
+    <string name="more_software_vehicle_no_update_reported">这次观测中，车辆未报告可用更新。</string>
+    <string name="more_software_vehicle_update_unknown">更新可用性未知。</string>
+    <string name="more_software_saved_observation">观测时间：%1$s</string>
+    <string name="more_software_saved_time_unknown">观测时间未知，尚不能确认当前固件。</string>
+    <string name="more_software_vehicle_history">车辆更新历史</string>
+    <string name="more_software_history_loading">正在读取车辆更新历史…</string>
+    <string name="more_software_history_unavailable">未能读取车辆更新历史，可下拉重试。</string>
+    <string name="more_software_history_empty">此时段暂无车辆更新记录，尚不能据此判断当前固件或更新可用性。</string>
+    <string name="more_software_newest_recorded">最新记录</string>
+    <string name="more_software_latest_recorded">最近一次更新记录</string>
+</resources>

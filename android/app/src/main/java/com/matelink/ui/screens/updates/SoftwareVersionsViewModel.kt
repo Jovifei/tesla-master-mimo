@@ -4,6 +4,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.matelink.data.api.models.UpdateData
 import com.matelink.data.local.HistoryReadScope
+import com.matelink.data.local.HistoryConnectionSource
+import com.matelink.data.local.VehicleContext
+import com.matelink.data.local.VehicleStatusStore
 import com.matelink.data.local.VehicleContextRepository
 import com.matelink.data.repository.ApiResult
 import com.matelink.data.repository.TeslamateRepository
@@ -37,9 +40,35 @@ data class MonthlyUpdateCount(
     val count: Int
 )
 
+enum class SoftwareHistoryAvailability { LOADING, AVAILABLE, UNAVAILABLE }
+
+data class VehicleSoftwareObservation(
+    val version: String?,
+    val updateAvailable: Boolean?,
+    val observedAt: Instant?
+)
+
+/** Reuse only the existing scoped receipt; an unverified cloud binding stays unknown. */
+internal fun readCachedSoftwareObservation(
+    scope: HistoryReadScope,
+    vehicle: VehicleContext,
+    verifiedIdentityDigest: String?,
+    statusStore: VehicleStatusStore
+): VehicleSoftwareObservation? {
+    val receipt = if (scope.source == HistoryConnectionSource.CLOUD) {
+        verifiedIdentityDigest?.let { statusStore.getCachedReceiptForVerifiedIdentity(scope, vehicle, it) }
+    } else statusStore.getCachedReceipt(scope, vehicle)
+    return receipt?.let {
+        VehicleSoftwareObservation(cleanVersion(it.status.version), it.status.updateAvailable,
+            parseIsoInstant(it.observedAt))
+    }
+}
+
 data class SoftwareVersionsUiState(
     val isLoading: Boolean = true,
     val isRefreshing: Boolean = false,
+    val historyAvailability: SoftwareHistoryAvailability = SoftwareHistoryAvailability.LOADING,
+    val vehicleSoftware: VehicleSoftwareObservation? = null,
     val updates: List<SoftwareVersionItem> = emptyList(),
     val stats: UpdatesStats = UpdatesStats(),
     val monthlyData: List<MonthlyUpdateCount> = emptyList(),
@@ -48,30 +77,42 @@ data class SoftwareVersionsUiState(
     val filterMonths: Int? = null  // null = All time, 6 = Last 6 months, 12 = Last year
 )
 
-internal fun SoftwareVersionsUiState.withProjection(projection: SoftwareVersionsProjection) = copy(
-    isLoading = false,
-    isRefreshing = false,
+internal fun SoftwareVersionsUiState.withProjection(
+    projection: SoftwareVersionsProjection,
+    historyReadSucceeded: Boolean = true
+) = copy(
+    isLoading = if (historyReadSucceeded) false else isLoading,
+    isRefreshing = if (historyReadSucceeded) false else isRefreshing,
+    historyAvailability = if (historyReadSucceeded) SoftwareHistoryAvailability.AVAILABLE else historyAvailability,
     updates = projection.items,
     stats = projection.stats,
     monthlyData = projection.monthlyData,
     longestInstalledId = projection.longestInstalledId,
-    error = null
+    error = if (historyReadSucceeded) null else error
+)
+
+internal fun SoftwareVersionsUiState.withHistoryFailure(message: String?) = copy(
+    isLoading = false,
+    isRefreshing = false,
+    historyAvailability = SoftwareHistoryAvailability.UNAVAILABLE,
+    error = message
 )
 
 data class SoftwareVersionItem(
     val id: Int,
-    val version: String,
+    val version: String?,
     val installDate: LocalDateTime?,
     val endDate: LocalDateTime?,
     val updateDurationMinutes: Long?,  // Duration of the update process (start to end)
     val daysInstalled: Long?,          // Days the version was installed
-    val isCurrent: Boolean
+    val isLatestRecorded: Boolean
 )
 
 @HiltViewModel
 class SoftwareVersionsViewModel @Inject constructor(
     private val repository: TeslamateRepository,
-    private val vehicleContextRepository: VehicleContextRepository
+    private val vehicleContextRepository: VehicleContextRepository,
+    private val vehicleStatusStore: VehicleStatusStore
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(SoftwareVersionsUiState())
@@ -119,7 +160,9 @@ class SoftwareVersionsViewModel @Inject constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                if (carId == id && epoch == identityEpoch) _uiState.update { it.copy(isLoading = false) }
+                if (carId == id && epoch == identityEpoch) _uiState.update {
+                    it.withHistoryFailure(null)
+                }
             }
         }
     }
@@ -156,32 +199,47 @@ class SoftwareVersionsViewModel @Inject constructor(
         if (!_uiState.value.isRefreshing) _uiState.update { it.copy(isLoading = true) }
         loader.load(
             proof = { { carId == id && activeScope == scope && vehicleContextRepository.captureReadScope() == scope } },
-            fetch = { repository.getUpdates(id) },
+            fetch = { request ->
+                val observation = cachedSoftwareObservation(id, scope)
+                request.requireCurrent()
+                _uiState.update { it.copy(vehicleSoftware = observation) }
+                repository.getUpdates(id)
+            },
             onSuccess = { result -> when (result) {
                 is ApiResult.Success -> {
                     allUpdates = result.data
                     dataScope = scope
-                    applyFilter(_uiState.value.filterMonths)
+                    applyFilter(_uiState.value.filterMonths, historyReadSucceeded = true)
                 }
                 is ApiResult.Error -> {
                     _uiState.update {
-                        it.copy(
-                            isLoading = false,
-                            isRefreshing = false,
-                            error = result.message
-                        )
+                        it.withHistoryFailure(result.message)
                     }
                 }
             } },
             onFailure = { error -> _uiState.update {
-                it.copy(isLoading = false, isRefreshing = false, error = error.message)
+                it.withHistoryFailure(error.message)
             } }
         )
     }
 
-    private fun applyFilter(months: Int?) {
+    private fun cachedSoftwareObservation(id: Int, scope: HistoryReadScope): VehicleSoftwareObservation? {
+        return try {
+            val vehicle = vehicleContextRepository.cachedContextForRemote(id, scope) ?: return null
+            if (!vehicleContextRepository.isHistoryContextCurrentNow(scope, vehicle)) return null
+            readCachedSoftwareObservation(scope, vehicle,
+                vehicleContextRepository.cachedVerifiedStatusIdentityDigest(id, scope, vehicle), vehicleStatusStore)
+                ?.takeIf { vehicleContextRepository.isHistoryContextCurrentNow(scope, vehicle) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null // A missing saved observation must not block the independent history request.
+        }
+    }
+
+    private fun applyFilter(months: Int?, historyReadSucceeded: Boolean = false) {
         val projection = projectSoftwareVersions(allUpdates, months)
-        _uiState.update { it.withProjection(projection) }
+        _uiState.update { it.withProjection(projection, historyReadSucceeded) }
     }
 }
 
@@ -212,7 +270,7 @@ internal fun projectSoftwareVersions(
     val items = filtered.mapIndexed { index, entry ->
         val start = entry.start
         val end = entry.end
-        val replacingStart = if (index == 0) now else filtered[index - 1].start
+        val replacingStart = filtered.getOrNull(index - 1)?.start
         SoftwareVersionItem(
             id = entry.data.id ?: 0,
             version = cleanVersion(entry.data.version),
@@ -222,7 +280,7 @@ internal fun projectSoftwareVersions(
                 Duration.between(start, end).toMinutes() else null,
             daysInstalled = if (start != null && replacingStart != null && !replacingStart.isBefore(start))
                 Duration.between(start, replacingStart).toDays() else null,
-            isCurrent = index == 0 && start != null
+            isLatestRecorded = index == 0 && start != null
         )
     }
     val longestId = items.filter { (it.daysInstalled ?: -1) > 0 }
@@ -235,7 +293,7 @@ internal fun projectSoftwareVersions(
 private fun calculateStats(items: List<SoftwareVersionItem>, instants: List<Instant?>): UpdatesStats {
     if (items.isEmpty()) return UpdatesStats()
     val knownDates = instants.filterNotNull()
-    val datedVersions = items.zip(instants).filter { it.second != null }.map { it.first.version }
+    val datedItems = items.zip(instants).filter { it.second != null }.map { it.first }
     val meanDaysBetween = if (knownDates.size >= 2) {
         knownDates.zipWithNext { newer, older ->
               Duration.between(older, newer).toMillis() / 86_400_000.0
@@ -244,8 +302,8 @@ private fun calculateStats(items: List<SoftwareVersionItem>, instants: List<Inst
     return UpdatesStats(
         totalUpdates = items.size,
         meanDaysBetweenUpdates = meanDaysBetween,
-        oldestVersion = datedVersions.lastOrNull(),
-        newestVersion = datedVersions.firstOrNull()
+        oldestVersion = datedItems.lastOrNull()?.version,
+        newestVersion = datedItems.firstOrNull()?.version
     )
 }
 
@@ -266,5 +324,9 @@ private fun calculateMonthlyData(
     }
 }
 
-private fun cleanVersion(version: String?): String =
-    version?.substringBefore(' ')?.takeIf { it.isNotBlank() } ?: "Unknown"
+private fun cleanVersion(version: String?): String? =
+    version?.trim()?.substringBefore(' ')?.takeIf { it.isNotBlank() }
+
+internal fun softwareReleaseNotesUrl(version: String?): String? =
+    version?.takeIf { it.matches(Regex("[0-9]{4}\\.[0-9]+(?:\\.[0-9]+)*")) }
+        ?.let { "https://www.notateslaapp.com/software-updates/version/$it/release-notes" }

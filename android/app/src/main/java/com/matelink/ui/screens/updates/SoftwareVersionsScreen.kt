@@ -54,15 +54,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.matelink.R
+import com.matelink.BuildConfig
 import com.matelink.ui.components.launchExternalIntentSafely
 import com.matelink.ui.components.BarChartData
 import com.matelink.ui.components.InteractiveBarChart
-import com.matelink.ui.components.MateLinkLoadingPlaceholder
 import com.matelink.ui.theme.CarColorPalette
 import com.matelink.ui.theme.CarColorPalettes
 import com.matelink.util.formatDurationCompact
 import com.matelink.util.formatMedium
 import java.time.format.DateTimeFormatter
+import java.time.ZoneId
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -137,16 +138,12 @@ fun SoftwareVersionsScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            if (uiState.isLoading && !uiState.isRefreshing) {
-                MateLinkLoadingPlaceholder(color = palette.accent)
-            } else {
-                SoftwareVersionsContent(
-                    uiState = uiState,
-                    selectedFilter = selectedFilter,
-                    palette = palette,
-                    onFilterSelected = { applyDateFilter(it) }
-                )
-            }
+            SoftwareVersionsContent(
+                uiState = uiState,
+                selectedFilter = selectedFilter,
+                palette = palette,
+                onFilterSelected = { applyDateFilter(it) }
+            )
         }
     }
 }
@@ -163,6 +160,7 @@ private fun SoftwareVersionsContent(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        item { SoftwareIdentityCard(uiState.vehicleSoftware, palette) }
         item {
             DateFilterChips(
                 selectedFilter = selectedFilter,
@@ -171,12 +169,8 @@ private fun SoftwareVersionsContent(
             )
         }
 
-        // Overview Card
-        item {
-            OverviewCard(
-                stats = uiState.stats,
-                palette = palette
-            )
+        if (uiState.historyAvailability == SoftwareHistoryAvailability.AVAILABLE || uiState.updates.isNotEmpty()) {
+            item { OverviewCard(stats = uiState.stats, palette = palette) }
         }
 
         // Bar Chart
@@ -192,13 +186,23 @@ private fun SoftwareVersionsContent(
         item {
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = stringResource(R.string.software_update_history),
+                text = stringResource(R.string.more_software_vehicle_history),
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
         }
 
-        if (uiState.updates.isEmpty()) {
+        if (uiState.historyAvailability != SoftwareHistoryAvailability.AVAILABLE) {
+            item {
+                Text(
+                    text = stringResource(if (uiState.historyAvailability == SoftwareHistoryAvailability.LOADING)
+                        R.string.more_software_history_loading else R.string.more_software_history_unavailable),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.onSurfaceVariant
+                )
+            }
+        }
+        if (uiState.updates.isEmpty() && uiState.historyAvailability == SoftwareHistoryAvailability.AVAILABLE) {
             item {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -213,7 +217,7 @@ private fun SoftwareVersionsContent(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = stringResource(R.string.software_no_updates),
+                            text = stringResource(R.string.more_software_history_empty),
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -228,6 +232,41 @@ private fun SoftwareVersionsContent(
                     palette = palette
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun SoftwareIdentityCard(observation: VehicleSoftwareObservation?, palette: CarColorPalette) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = palette.surface)
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(stringResource(R.string.more_software_app_title),
+                style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = palette.onSurface)
+            Text(stringResource(R.string.more_software_app_version, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE),
+                style = MaterialTheme.typography.bodyLarge, color = palette.onSurface)
+            Text(stringResource(R.string.more_software_app_release_unknown),
+                style = MaterialTheme.typography.bodyMedium, color = palette.onSurfaceVariant)
+            HorizontalDivider(color = palette.onSurfaceVariant.copy(alpha = 0.3f))
+            Text(stringResource(R.string.more_software_vehicle_title),
+                style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = palette.onSurface)
+            Text(observation?.version ?: stringResource(R.string.unknown),
+                style = MaterialTheme.typography.bodyLarge, color = palette.onSurface)
+            Text(stringResource(when (observation?.updateAvailable) {
+                true -> R.string.more_software_vehicle_update_reported
+                false -> R.string.more_software_vehicle_no_update_reported
+                null -> R.string.more_software_vehicle_update_unknown
+            }), style = MaterialTheme.typography.bodyMedium, color = palette.onSurfaceVariant)
+            val observedAt = observation?.observedAt?.atZone(ZoneId.systemDefault())
+                ?.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm XXX", Locale.getDefault()))
+            Text(if (observedAt != null) stringResource(R.string.more_software_saved_observation, observedAt)
+                else stringResource(R.string.more_software_saved_time_unknown),
+                style = MaterialTheme.typography.labelMedium, color = palette.onSurfaceVariant)
         }
     }
 }
@@ -293,7 +332,7 @@ private fun OverviewCard(
             ) {
                 Column {
                     Text(
-                        text = stringResource(R.string.software_newest),
+                        text = stringResource(R.string.more_software_newest_recorded),
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.onSurfaceVariant
                     )
@@ -431,13 +470,13 @@ private fun SoftwareVersionCard(
 ) {
     val locale = java.util.Locale.getDefault()
     val context = LocalContext.current
-    val releaseNotesUrl = "https://www.notateslaapp.com/software-updates/version/${update.version}/release-notes"
+    val releaseNotesUrl = softwareReleaseNotesUrl(update.version)
     val unknownLabel = stringResource(R.string.unknown)
 
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
-            containerColor = if (update.isCurrent) {
+            containerColor = if (update.isLatestRecorded) {
                 palette.surface
             } else {
                 MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
@@ -462,19 +501,19 @@ private fun SoftwareVersionCard(
                         imageVector = Icons.Default.SystemUpdate,
                         contentDescription = null,
                         modifier = Modifier.size(24.dp),
-                        tint = if (update.isCurrent) palette.accent else MaterialTheme.colorScheme.primary
+                        tint = if (update.isLatestRecorded) palette.accent else MaterialTheme.colorScheme.primary
                     )
                     Spacer(modifier = Modifier.width(12.dp))
                     Column {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                text = update.version,
+                                text = update.version ?: unknownLabel,
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
-                                color = if (update.isCurrent) palette.onSurface else MaterialTheme.colorScheme.onSurface
+                                color = if (update.isLatestRecorded) palette.onSurface else MaterialTheme.colorScheme.onSurface
                             )
                             Spacer(modifier = Modifier.width(4.dp))
-                            IconButton(
+                            if (releaseNotesUrl != null) IconButton(
                                 onClick = {
                                     context.launchExternalIntentSafely(
                                         android.content.Intent(
@@ -489,13 +528,13 @@ private fun SoftwareVersionCard(
                                     imageVector = Icons.AutoMirrored.Filled.OpenInNew,
                                     contentDescription = stringResource(R.string.software_view_release_notes),
                                     modifier = Modifier.size(16.dp),
-                                    tint = if (update.isCurrent) palette.accent.copy(alpha = 0.7f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+                                    tint = if (update.isLatestRecorded) palette.accent.copy(alpha = 0.7f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
                                 )
                             }
                         }
-                        if (update.isCurrent) {
+                        if (update.isLatestRecorded) {
                             Text(
-                                text = stringResource(R.string.software_current_version),
+                                text = stringResource(R.string.more_software_latest_recorded),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = palette.accent
                             )
@@ -542,13 +581,13 @@ private fun SoftwareVersionCard(
                     Text(
                         text = stringResource(R.string.software_installed),
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (update.isCurrent) palette.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (update.isLatestRecorded) palette.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
                         text = update.installDate?.toLocalDate()?.formatMedium(locale) ?: unknownLabel,
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium,
-                        color = if (update.isCurrent) palette.onSurface else MaterialTheme.colorScheme.onSurface
+                        color = if (update.isLatestRecorded) palette.onSurface else MaterialTheme.colorScheme.onSurface
                     )
                 }
 
@@ -559,20 +598,20 @@ private fun SoftwareVersionCard(
                             imageVector = Icons.Default.CalendarMonth,
                             contentDescription = null,
                             modifier = Modifier.size(14.dp),
-                            tint = if (update.isCurrent) palette.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant
+                            tint = if (update.isLatestRecorded) palette.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(
                             text = stringResource(R.string.software_days),
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (update.isCurrent) palette.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant
+                            color = if (update.isLatestRecorded) palette.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     Text(
                         text = formatDaysInstalled(update.daysInstalled),
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium,
-                        color = if (update.isCurrent) palette.onSurface else MaterialTheme.colorScheme.onSurface
+                        color = if (update.isLatestRecorded) palette.onSurface else MaterialTheme.colorScheme.onSurface
                     )
                 }
 
@@ -583,13 +622,13 @@ private fun SoftwareVersionCard(
                             imageVector = Icons.Default.Timer,
                             contentDescription = null,
                             modifier = Modifier.size(14.dp),
-                            tint = if (update.isCurrent) palette.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant
+                            tint = if (update.isLatestRecorded) palette.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(
                             text = stringResource(R.string.software_duration),
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (update.isCurrent) palette.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant
+                            color = if (update.isLatestRecorded) palette.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     Text(
@@ -597,7 +636,7 @@ private fun SoftwareVersionCard(
                             ?: stringResource(R.string.software_duration_unknown),
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium,
-                        color = if (update.isCurrent) palette.onSurface else MaterialTheme.colorScheme.onSurface
+                        color = if (update.isLatestRecorded) palette.onSurface else MaterialTheme.colorScheme.onSurface
                     )
                 }
             }
