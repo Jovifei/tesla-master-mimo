@@ -679,6 +679,10 @@
 
 @include history-list.history-list-ui;
 
+.drives-page .history-record-metrics .metric:first-child {
+  flex-grow: 1.85 !important;
+}
+
 
 .parked-standby-analysis {
   .parked-analysis-row {

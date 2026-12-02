@@ -61,6 +61,15 @@ function efficiency(item: Drive): number | null {
   const number = item.energy?.quality === 'unknown' ? null : item.energy?.efficiencyWhKm
   return number != null && Number.isFinite(number) ? number / 10 : null
 }
+function listEnergyReading(item: Drive) {
+  const average = efficiency(item)
+  if (average != null) return { label: copy('drives.energyUse'), value: average, unit: 'kWh/100km', digits: 1 }
+  const total = energyValue(item)
+  if (total != null) return { label: copy('drives.totalEnergy'), value: total, unit: 'kWh', digits: 2 }
+  const covered = item.coveredEnergy?.energyKwh
+  if (covered != null && Number.isFinite(covered)) return { label: copy('drives.coveredEnergy'), value: covered, unit: 'kWh', digits: 2 }
+  return { label: copy('drives.energyUse'), value: null }
+}
 function duration(minutes: number | null) {
   return { value: minutes != null && Number.isFinite(minutes) && minutes >= 0 ? minutes : null, unit: '分钟' }
 }
@@ -732,7 +741,10 @@ export default function DrivesPage() {
                 <Text className="history-chevron">›</Text>
               </View>
               <View className="history-record-metrics">
-                <MetricValue presentation="telemetry" label={copy('drives.energyUse')} value={efficiency(item.drive)} unit={efficiency(item.drive) != null ? "kWh/100km" : undefined} icon="metricEnergy" digits={1} negative={(efficiency(item.drive) ?? 0) < 0} />
+                {(() => {
+                  const reading = listEnergyReading(item.drive)
+                  return <MetricValue presentation="telemetry" {...reading} icon="metricEnergy" negative={(reading.value ?? 0) < 0} />
+                })()}
                 <MetricValue presentation="telemetry" label="里程" value={item.drive.distanceKm} unit="km" icon="metricDistance" digits={1} />
                 <MetricValue presentation="telemetry" label={copy('history.duration')} value={duration(item.drive.durationMinutes).value} unit={duration(item.drive.durationMinutes).unit} icon="metricTime" digits={Number.isInteger(item.drive.durationMinutes) ? 0 : 1} />
                 <MetricValue presentation="telemetry" label="最高速度" value={peakSpeedKmh(item.drive)} unit="km/h" icon="metricSpeed" digits={Number.isInteger(peakSpeedKmh(item.drive)) ? 0 : 1} />

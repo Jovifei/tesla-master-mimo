@@ -25,6 +25,8 @@ export type CopyKey =
   | 'history.totalTime'
   | 'history.energy'
   | 'drives.energyUse'
+  | 'drives.totalEnergy'
+  | 'drives.coveredEnergy'
   | 'history.speed'
   | 'history.cost'
   | 'history.soc'
@@ -67,6 +69,8 @@ const zhCN: Catalogue = {
   'history.totalTime': '总时间',
   'history.energy': '能量',
   'drives.energyUse': '平均能耗',
+  'drives.totalEnergy': '整程电耗',
+  'drives.coveredEnergy': '片段电耗',
   'history.speed': '最高速度',
   'history.cost': '费用',
   'history.soc': '电量',
@@ -109,6 +113,8 @@ const enUS: Catalogue = {
   'history.totalTime': 'Total time',
   'history.energy': 'Energy',
   'drives.energyUse': 'Avg. consumption',
+  'drives.totalEnergy': 'Trip energy',
+  'drives.coveredEnergy': 'Partial energy',
   'history.speed': 'Top speed',
   'history.cost': 'Cost',
   'history.soc': 'SOC',

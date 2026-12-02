@@ -35,6 +35,20 @@ const evidence = (item: Omit<ReturnType<typeof drive>, 'battery_details'> & { ba
   { date: item.start_date, latitude: 39.9, longitude: 116.4, speed: 10, power: 2 },
   { date: item.end_date, latitude: 39.91, longitude: 116.41, speed: 20, power: -2 },
 ] })
+it('surfaces bounded partial energy as kWh in the list and leaves unsupported rows unknown', async () => {
+  const first = drive(1, 0)
+  const supported = { ...first, covered_net_energy: { value_kwh: 0.42, unit: 'kWh', method: 'drive_power_integral',
+    measurement_point: 'drive_power', source: first.source, coverage_seconds: 420, coverage_ratio: 0.7,
+    start_date: first.start_date, end_date: first.end_date } }
+  const missing = drive(2, 0, 20)
+  platform.request.mockImplementation(async ({ url }: { url: string }) => url.endsWith('/cars') ? response({ cars: [car] })
+    : response({ drives: [supported, missing], meta: { page: 1, show: 20, total_pages: 1 } }))
+  const view = await mount()
+  const readings = view.root.findAllByProps({ className: 'history-record-metrics' })
+  expect(readings).toHaveLength(2)
+  expect(readings.some(row => row.findAllByProps({ ariaLabel: '片段电耗 0.42 kWh' }).length === 1)).toBe(true)
+  expect(readings.some(row => row.findAllByProps({ ariaLabel: '平均能耗 暂无数据' }).length === 1)).toBe(true)
+})
 it('uses the detail battery and power tabs for independent sensor timestamps while preserving the GPS map', async () => {
   const original = { ...drive(1, 0), source: 'telemetry_mqtt' }, at = new Date(Date.parse(original.start_date) + 1000).toISOString()
   const samples = [
