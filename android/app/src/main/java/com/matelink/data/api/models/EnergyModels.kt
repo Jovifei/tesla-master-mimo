@@ -233,3 +233,36 @@ internal fun DriveDetail.driveEnergyIssue(): DriveEnergyIssue? {
         metric.coverageKind == "time" && !metric.validPowerCoverage()) return DriveEnergyIssue.COVERAGE
     return DriveEnergyIssue.UNVERIFIED
 }
+
+// The archive and Fleet producers use a separate signed kWh field for covered intervals.
+fun DriveData.verifiedCoveredNetEnergy(): EnergyMetric? =
+    coveredNetEnergy.verifiedDriveSubset(source, startDate, endDate, qualityState,
+        sourceRecordIdentity.conflicted, netEnergyKwh,
+        energyContract.forDriveEnergyResolution(source, startDate, endDate) != null)
+
+fun DriveDetail.verifiedCoveredNetEnergy(): EnergyMetric? =
+    coveredNetEnergy.verifiedDriveSubset(source, startDate, endDate, qualityState,
+        sourceRecordIdentity.conflicted, netEnergyKwh,
+        energyContract.forDriveEnergyResolution(source, startDate, endDate) != null)
+
+private fun EnergyMetric?.verifiedDriveSubset(
+    driveSource: String?, driveStart: String?, driveEnd: String?, driveQuality: String?,
+    identityConflict: Boolean, fullEnergy: Double?, hasOtherEnergyContract: Boolean
+): EnergyMetric? {
+    val metric = this ?: return null
+    if (identityConflict || driveQuality == "quarantined" || fullEnergy != null || hasOtherEnergyContract ||
+        metric.unit != "kWh" || metric.source != driveSource) return null
+    val validProducer = when (driveSource) {
+        "telemetry_mqtt" -> metric.method == "pack_power_integral" && metric.measurementPoint == "battery_terminal"
+        "teslamate_archive" -> metric.method == "drive_power_integral" && metric.measurementPoint == "drive_power"
+        else -> false
+    }
+    if (!validProducer || metric.valueKwh?.let { it.isFinite() && abs(it) <= 200.0 } != true) return null
+    val start = energyInstant(driveStart) ?: return null
+    val end = energyInstant(driveEnd) ?: return null
+    if (!end.isAfter(start) || start != energyInstant(metric.startDate) || end != energyInstant(metric.endDate)) return null
+    val window = Duration.between(start, end).let { it.seconds + it.nano / 1e9 }
+    val ratio = metric.coverageRatio?.takeIf { it.isFinite() && it > 0.0 && it < 0.85 } ?: return null
+    val seconds = metric.coverageSeconds?.takeIf { it.isFinite() && it > 0.0 && it < window } ?: return null
+    return metric.takeIf { abs(seconds - window * ratio) <= 0.05 }
+}

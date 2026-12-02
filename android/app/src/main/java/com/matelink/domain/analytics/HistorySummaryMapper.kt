@@ -132,7 +132,8 @@ fun DriveSummary.toAnalysisDriveData(): DriveData {
             )
         )
     )
-    return projected.withSafeHistoryDisplay()
+    return projected.copy(coveredNetEnergy = projected.coveredNetEnergy ?: raw.coveredNetEnergy)
+        .withSafeHistoryDisplay()
 }
 
 fun ChargeSummary.toAnalysisChargeData(): ChargeData {

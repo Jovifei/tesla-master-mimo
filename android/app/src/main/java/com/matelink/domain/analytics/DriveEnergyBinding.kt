@@ -9,6 +9,7 @@ import com.matelink.data.api.models.legacyScalarEnergyAllowed
 import com.matelink.data.api.models.netValueForWindow
 import com.matelink.data.api.models.driveEnergySource
 import com.matelink.data.api.models.forDriveEnergyResolution
+import com.matelink.data.api.models.verifiedCoveredNetEnergy
 import com.matelink.util.parseIsoInstant
 import com.matelink.data.local.entity.DriveSummary
 
@@ -189,10 +190,13 @@ fun DriveSummary.withResolvedDriveEnergy(detail: DriveDetail, resolved: Resolved
     val verifiedDetailContract = detail.energyContract?.takeIf {
         it.netValueForWindow(nextStart, nextEnd) != null
     }
+    val sampled = detail.verifiedCoveredNetEnergy()
     val proof = when {
         verifiedDetailContract != null -> verifiedDetailContract
         estimate.energyKwh != null -> EnergyContract(netEnergy = chosen.evidence)
         carried != null && oldProof != null -> oldProof
+        sampled != null -> detail.energyContract ?: EnergyContract(netEnergy = EnergyMetric(
+            source = detail.source, startDate = nextStart, endDate = nextEnd, reason = "no_verified_driving_net_energy"))
         else -> detail.energyContract ?: EnergyContract(netEnergy = chosen.evidence)
     }
     // Current metadata is a separate scoped display snapshot, never a raw
@@ -227,7 +231,8 @@ fun DriveSummary.withResolvedDriveEnergy(detail: DriveDetail, resolved: Resolved
         endLongitude = detail.endLongitude ?: current.endLongitude,
         source = detail.source ?: rawPrevious.source,
         sourceInstanceId = detail.sourceInstanceId, sourceId = detail.sourceId, sourceRecordId = detail.sourceRecordId,
-        energyConsumedNet = null, consumptionNet = null, energyContract = null
+        energyConsumedNet = null, consumptionNet = null, energyContract = null,
+        coveredNetEnergy = sampled
     )
     val receipt = HistorySummaryEvidenceCodec.withDetail(
         apiEvidence, rawPrevious, proof, detail.energyConsumedNet,
@@ -278,6 +283,7 @@ fun DriveData.asCachedDetail(): DriveDetail = DriveDetail(
     sourceInstanceId = sourceInstanceId, sourceId = sourceId, sourceRecordId = sourceRecordId,
     startLatitude = startLatitude, startLongitude = startLongitude,
     endLatitude = endLatitude, endLongitude = endLongitude, energyContract = energyContract,
+    coveredNetEnergy = coveredNetEnergy,
     lengthUnit = lengthUnit, temperatureUnit = temperatureUnit, speedMetricsSource = speedMetricsSource, speedSampleCount = speedSampleCount
 )
 

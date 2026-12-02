@@ -3,6 +3,7 @@ package com.matelink.domain.analytics
 import com.matelink.data.api.models.DriveDetail
 import com.matelink.data.api.models.driveEnergyIssue
 import com.matelink.data.api.models.legacyScalarEnergyAllowed
+import com.matelink.data.api.models.verifiedCoveredNetEnergy
 
 /** Fixed vocabulary only: no record IDs, coordinates, response strings, tokens or URLs. */
 internal fun DriveDetail.safeEnergyInputDiagnostic(): String {
@@ -12,6 +13,7 @@ internal fun DriveDetail.safeEnergyInputDiagnostic(): String {
         ?: if (source == null) "legacy" else "other"
     return "energy_contract=${energyContract != null} contract_value=${metric?.valueKwh?.isFinite() == true}" +
         " contract_qualified=${energyContract != null && netEnergyKwh != null} scalar_value=${energyConsumedNet?.isFinite() == true}" +
+        " covered_wire=${coveredNetEnergy != null} covered_verified=${verifiedCoveredNetEnergy() != null}" +
         " scalar_source_allowed=${legacyScalarEnergyAllowed(source)} length_unit=$unit" +
         " distance_available=${distanceKm?.let { it.isFinite() && it > 0.0 } == true}" +
         " power_samples=${positions.orEmpty().count { it.power?.isFinite() == true }}" +

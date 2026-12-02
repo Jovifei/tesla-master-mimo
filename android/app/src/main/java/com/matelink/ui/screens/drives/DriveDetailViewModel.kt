@@ -245,7 +245,8 @@ class DriveDetailViewModel @Inject constructor(
                     }) }
                     if (pointWriteFailed) proposedEnergy else {
                         val saved = persisted!!.summary.toAnalysisDriveData().asCachedDetail()
-                        displayDetail = detail.copy(odometerDetails = saved.odometerDetails)
+                        displayDetail = detail.copy(odometerDetails = saved.odometerDetails,
+                            coveredNetEnergy = saved.coveredNetEnergy)
                         saved.copy(positions = detail.positions).resolveDriveEnergy()
                     }
                 } else proposedEnergy
@@ -335,6 +336,7 @@ class DriveDetailViewModel @Inject constructor(
             powerMax = summary.powerMax ?: header.powerMax, powerMin = summary.powerMin ?: header.powerMin,
             // A current explicit unknown energy contract still revokes an older scalar.
             energyContract = summary.energyContract, energyConsumedNet = summary.energyConsumedNet,
+            coveredNetEnergy = summary.coveredNetEnergy,
             consumptionNet = summary.consumptionNet.takeIf { sameLength }
         ) ?: summary
         val warning = when {
