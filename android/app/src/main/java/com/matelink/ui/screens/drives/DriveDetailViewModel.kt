@@ -17,6 +17,7 @@ import com.matelink.data.repository.VerifiedHistoryReadContext
 import com.matelink.data.repository.HistoryDetailRepository
 import com.matelink.data.repository.HistoryDetailPointSaveRejected
 import com.matelink.data.repository.persistVerifiedDriveDetail
+import com.matelink.data.api.models.verifiedCoveredNetEnergy
 import com.matelink.data.repository.verifiedDetailIdentity
 import com.matelink.data.repository.historyIdentityUnavailableError
 import com.matelink.util.toAreaDisplayName
@@ -258,7 +259,8 @@ class DriveDetailViewModel @Inject constructor(
                 checkContext()
                 val showsSavedMeasurements = remote is ApiResult.Success &&
                     ((detail.distance == null && displayDetail.distance != null) ||
-                        (proposedEnergy.estimate.energyKwh == null && energy.energyKwh != null))
+                        (proposedEnergy.estimate.energyKwh == null && energy.energyKwh != null) ||
+                        (detail.verifiedCoveredNetEnergy() == null && displayDetail.verifiedCoveredNetEnergy() != null))
                 _uiState.update { it.copy(isLoading = false, isRefreshing = false, driveDetail = displayDetail,
                     stats = stats, showsSavedMeasurements = showsSavedMeasurements, error = null) }
                 // Optional metadata, units, addresses and weather cannot delay energy publication.

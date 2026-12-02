@@ -190,12 +190,15 @@ fun DriveSummary.withResolvedDriveEnergy(detail: DriveDetail, resolved: Resolved
     val verifiedDetailContract = detail.energyContract?.takeIf {
         it.netValueForWindow(nextStart, nextEnd) != null
     }
-    val sampled = detail.verifiedCoveredNetEnergy()
+    val sampled = detail.verifiedCoveredNetEnergy() ?: current.verifiedCoveredNetEnergy()?.takeIf {
+        detail.coveredNetEnergy == null && supplied == null && estimate.energyKwh == null &&
+            sameWindow && rawPrevious.source == detail.source
+    }
     val proof = when {
         verifiedDetailContract != null -> verifiedDetailContract
         estimate.energyKwh != null -> EnergyContract(netEnergy = chosen.evidence)
         carried != null && oldProof != null -> oldProof
-        sampled != null -> detail.energyContract ?: EnergyContract(netEnergy = EnergyMetric(
+        sampled != null -> EnergyContract(netEnergy = EnergyMetric(
             source = detail.source, startDate = nextStart, endDate = nextEnd, reason = "no_verified_driving_net_energy"))
         else -> detail.energyContract ?: EnergyContract(netEnergy = chosen.evidence)
     }

@@ -10,6 +10,8 @@ import com.matelink.data.api.models.HistoryContextData
 import com.matelink.data.api.models.isValidFor
 import com.matelink.data.api.models.validHistoryVehicleUid
 import com.matelink.data.api.models.driveEnergySource
+import com.matelink.data.api.models.forDriveEnergyResolution
+import com.matelink.data.api.models.verifiedCoveredNetEnergy
 import com.matelink.data.local.cloudOriginVehicleStableIdentity
 import com.matelink.data.local.selfHostedVehicleStableIdentity
 import com.matelink.data.local.HistoryConnectionSource
@@ -542,6 +544,9 @@ private fun DriveData.mergeWith(cached: DriveData?): DriveData = cached?.let {
         energyConsumedNet = energyConsumedNet ?: it.energyConsumedNet,
         consumptionNet = consumptionNet.takeUnless { missingLengthUnit } ?: it.consumptionNet.takeIf { sameLengthUnit },
         energyContract = energyContract ?: it.energyContract,
+        coveredNetEnergy = coveredNetEnergy ?: it.verifiedCoveredNetEnergy()?.takeIf {
+            sameRecord && energyContract.forDriveEnergyResolution(source, startDate, endDate) == null
+        },
         source = source ?: it.source,
         qualityState = qualityState ?: it.qualityState,
         qualityReason = qualityReason ?: it.qualityReason,
@@ -835,9 +840,12 @@ internal fun mergeStoredDrive(incoming: DriveSummary, cached: DriveSummary?): Dr
         unchangedPhysicalReceipt && !incomingUnknownUnit && cached.apiEvidence != null -> cached.apiEvidence
         raw == inRaw -> canonicalReceipt
         else -> HistorySummaryEvidenceCodec.withDetail(
-            canonicalReceipt, raw, raw.energyContract ?: scalarContract ?: EnergyContract(netEnergy = EnergyMetric(
-                quality = "unknown", reason = "source_energy_unqualified",
-                source = raw.source, startDate = raw.startDate, endDate = raw.endDate)),
+            canonicalReceipt, raw, if (raw.verifiedCoveredNetEnergy() != null) {
+                EnergyContract(netEnergy = EnergyMetric(source = raw.source, startDate = raw.startDate,
+                    endDate = raw.endDate, reason = "no_verified_driving_net_energy"))
+            } else raw.energyContract ?: scalarContract ?: EnergyContract(netEnergy = EnergyMetric(
+                quality = "unknown", reason = "source_energy_unqualified", source = raw.source,
+                startDate = raw.startDate, endDate = raw.endDate)),
             null, raw.source, raw.startDate, raw.endDate, incoming.carId, raw
         )
     }

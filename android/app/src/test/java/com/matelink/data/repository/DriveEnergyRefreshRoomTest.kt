@@ -255,4 +255,120 @@ class DriveEnergyRefreshRoomTest {
             assertEquals(original, dao.get(-7, 4))
         } finally { db.close() }
     }
+    @Test fun coveredDetailSurvivesSparseDetailAndListRefreshWithoutChangingRawReceipt() = runBlocking {
+        var db = open()
+        try {
+            val subset = EnergyMetric(valueKwh = -0.125, unit = "kWh", source = raw.source,
+                method = "pack_power_integral", measurementPoint = "battery_terminal",
+                startDate = raw.startDate, endDate = raw.endDate, coverageSeconds = 30.0, coverageRatio = 0.5)
+            for (contract in listOf(null, placeholder)) {
+                val withoutSoc = raw.copy(batteryDetails = null, energyContract = contract)
+                val initial = withoutSoc.toSyncSummary(-7)!!
+                var dao = db.driveSummaryDao()
+                dao.upsert(initial)
+                val detail = withoutSoc.asCachedDetail().copy(coveredNetEnergy = subset)
+                assertNotNull("the source detail must contain verified coverage", detail.verifiedCoveredNetEnergy())
+                dao.mergeResolvedDetail(-7, detail, detail.resolveDriveEnergy()) {}
+                assertNotNull("the first Room merge must retain coverage",
+                    dao.get(-7, 4)!!.toAnalysisDriveData().verifiedCoveredNetEnergy())
+                val sparse = detail.copy(coveredNetEnergy = null)
+                dao.mergeResolvedDetail(-7, sparse, sparse.resolveDriveEnergy()) {}
+                assertNotNull("the sparse detail merge must retain coverage",
+                    dao.get(-7, 4)!!.toAnalysisDriveData().verifiedCoveredNetEnergy())
+
+                val refresh = withoutSoc.copy(startAddress = "new address").toSyncSummary(-7)!!
+                dao.upsertPreservingEvidence(listOf(refresh))
+                assertNotNull("the list refresh must retain detail coverage",
+                    dao.get(-7, 4)!!.toAnalysisDriveData().verifiedCoveredNetEnergy())
+                db.close()
+                db = open()
+                dao = db.driveSummaryDao()
+                val saved = dao.get(-7, 4)!!
+                val result = saved.toAnalysisDriveData()
+                assertEquals(-0.125, result.verifiedCoveredNetEnergy()!!.valueKwh!!, 0.0)
+                assertEquals(-0.125, result.asCachedDetail().verifiedCoveredNetEnergy()!!.valueKwh!!, 0.0)
+                assertNull(result.netEnergyKwh)
+                assertNull(result.efficiencyWhKm)
+                assertEquals(HistorySummaryEvidenceCodec.sourceJson(refresh.apiEvidence),
+                    HistorySummaryEvidenceCodec.sourceJson(saved.apiEvidence))
+
+                val revoked = sparse.copy(energyContract = EnergyContract(netEnergy = EnergyMetric(
+                    source = raw.source, quality = "unknown", reason = "counter_reset")))
+                dao.mergeResolvedDetail(-7, revoked, revoked.resolveDriveEnergy()) {}
+                assertNull(dao.get(-7, 4)!!.toAnalysisDriveData().verifiedCoveredNetEnergy())
+            }
+        } finally { if (db.isOpen) db.close() }
+    }
+
+    @Test fun coveredListReceiptSurvivesSparseListAndKeepsLatestRawSource() = runBlocking {
+        var db = open()
+        try {
+            val subset = EnergyMetric(valueKwh = 0.0, unit = "kWh", source = raw.source,
+                method = "pack_power_integral", measurementPoint = "battery_terminal",
+                startDate = raw.startDate, endDate = raw.endDate, coverageSeconds = 30.0, coverageRatio = 0.5)
+            for (contract in listOf(null, placeholder)) {
+                var dao = db.driveSummaryDao()
+                val initial = raw.copy(batteryDetails = null, energyContract = contract, coveredNetEnergy = subset)
+                assertNotNull("the source list must contain verified coverage", initial.verifiedCoveredNetEnergy())
+                dao.upsert(initial.toSyncSummary(-7)!!)
+                assertNotNull("the first Room row must retain coverage",
+                    dao.get(-7, 4)!!.toAnalysisDriveData().verifiedCoveredNetEnergy())
+                val refresh = initial.copy(coveredNetEnergy = null, startAddress = "new address").toSyncSummary(-7)!!
+                dao.upsertPreservingEvidence(listOf(refresh))
+                assertNotNull("the sparse list refresh must retain coverage",
+                    dao.get(-7, 4)!!.toAnalysisDriveData().verifiedCoveredNetEnergy())
+                db.close()
+                db = open()
+                dao = db.driveSummaryDao()
+                val saved = dao.get(-7, 4)!!
+                assertEquals(0.0, saved.toAnalysisDriveData().verifiedCoveredNetEnergy()!!.valueKwh!!, 0.0)
+                assertEquals(HistorySummaryEvidenceCodec.sourceJson(refresh.apiEvidence),
+                    HistorySummaryEvidenceCodec.sourceJson(saved.apiEvidence))
+                assertNull(saved.toRawAnalysisDriveData().coveredNetEnergy)
+
+                val revoke = initial.copy(coveredNetEnergy = null, energyContract = EnergyContract(netEnergy = EnergyMetric(
+                    source = raw.source, quality = "unknown", reason = "counter_reset"))).toSyncSummary(-7)!!
+                dao.upsertPreservingEvidence(listOf(revoke))
+                assertNull(dao.get(-7, 4)!!.toAnalysisDriveData().verifiedCoveredNetEnergy())
+            }
+        } finally { if (db.isOpen) db.close() }
+    }
+
+    @Test fun coveredDetailIsNotCarriedAcrossWindowOrInvalidReplacement() = runBlocking {
+        val db = open()
+        try {
+            val dao = db.driveSummaryDao()
+            val base = raw.copy(batteryDetails = null, energyContract = placeholder)
+            val subset = EnergyMetric(valueKwh = 0.25, unit = "kWh", source = raw.source,
+                method = "pack_power_integral", measurementPoint = "battery_terminal",
+                startDate = raw.startDate, endDate = raw.endDate, coverageSeconds = 30.0, coverageRatio = 0.5)
+            val detail = base.asCachedDetail().copy(coveredNetEnergy = subset)
+            assertNotNull("the source detail must contain verified coverage", detail.verifiedCoveredNetEnergy())
+            val original = base.toSyncSummary(-7)!!.withResolvedDriveEnergy(detail, detail.resolveDriveEnergy())
+            assertNotNull("the saved detail must retain verified coverage",
+                original.toAnalysisDriveData().verifiedCoveredNetEnergy())
+            listOf(detail.copy(coveredNetEnergy = subset.copy(source = "teslamate_archive")),
+                detail.copy(startDate = "2026-11-29T00:00:05Z", coveredNetEnergy = null),
+                detail.copy(coveredNetEnergy = subset.copy(coverageRatio = 0.9))).forEach { replacement ->
+                dao.upsert(original)
+                dao.mergeResolvedDetail(-7, replacement, replacement.resolveDriveEnergy()) {}
+                assertNull(dao.get(-7, 4)!!.toAnalysisDriveData().verifiedCoveredNetEnergy())
+            }
+            dao.upsert(original)
+            val differentRecord = detail.copy(sourceId = "different", sourceRecordId = "different")
+            assertTrue(runCatching {
+                dao.mergeResolvedDetail(-7, differentRecord, differentRecord.resolveDriveEnergy()) {}
+            }.isFailure)
+            assertNotNull(dao.get(-7, 4)!!.toAnalysisDriveData().verifiedCoveredNetEnergy())
+
+            val full = detail.copy(coveredNetEnergy = null, energyContract = EnergyContract(netEnergy = EnergyMetric(
+                valueKwh = 1.0, unit = "kWh", source = raw.source, method = "api_reported_net",
+                measurementPoint = "reported_net", quality = "reported", startDate = raw.startDate, endDate = raw.endDate)))
+            dao.mergeResolvedDetail(-7, full, full.resolveDriveEnergy()) {}
+            val saved = dao.get(-7, 4)!!.toAnalysisDriveData()
+            assertEquals(1.0, saved.netEnergyKwh!!, 0.0)
+            assertNull(saved.verifiedCoveredNetEnergy())
+        } finally { db.close() }
+    }
+
 }
