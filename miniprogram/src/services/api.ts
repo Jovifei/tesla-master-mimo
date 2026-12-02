@@ -8,7 +8,8 @@ import { clearVehicleCachesForAccount } from './vehicle_cache'
 import { clearLastObservationCachesForAccount, clearNearbyCachesForAccount, clearNewAccountCaches, clearSocHistoryCachesForAccount } from './account_cache_cleanup'
 import { decodeNearbySites, historicalSites, nearbyRefreshError, qualifyNearbyReference, readNearbyCache, writeNearbyCache } from './nearby_cache'
 import { mapCoordinate } from '../domain/map_coordinate'
-import { driveDistanceKm, driveEnergyReceipt, readCoveredDriveEnergy, resolveDriveEnergy, resolveChargeEnergy, sameEnergyInstant } from '../domain/drive_energy'
+import { driveDistanceKm, driveEnergyReceipt, projectCoveredDrive, resolveDriveEnergy, resolveChargeEnergy, sameEnergyInstant } from '../domain/drive_energy'
+import { beginHistoryRequest } from '../domain/history_request_order'
 import { MOCK_FIXTURE_ENABLED, mockRequest } from './mock_fixture'
 import type {
   ApiEnvelope,
@@ -655,7 +656,7 @@ export function normalizeDrive(raw: RawDrive, car?: Car, distanceUnit?: string |
   const averageSpeed = finite(raw.speed_avg, 0)
   const outside = finite(raw.outside_temp_avg)
   const temp = temperatureUnit === undefined ? 'C' : temperatureUnit
-  return {
+  return projectCoveredDrive({
     id: String(rawId),
     sessionId: stringValue(raw.session_id),
     startDate: raw.start_date ?? null,
@@ -675,7 +676,6 @@ export function normalizeDrive(raw: RawDrive, car?: Car, distanceUnit?: string |
     speedUnit: speedKmh !== null ? 'km/h' : speedUnit,
     distanceKm: driveDistanceKm(receipt),
     energyConsumedKwh: energy.energyKwh,
-    coveredEnergy: energy.energyKwh === null ? readCoveredDriveEnergy(raw) : null,
     energy, energyReceipt: receipt, efficiencyWhKm: energy.efficiencyWhKm,
     startBatteryLevel: finite(raw.battery_details?.start_battery_level, 0, 100),
     endBatteryLevel: finite(raw.battery_details?.end_battery_level, 0, 100),
@@ -689,7 +689,7 @@ export function normalizeDrive(raw: RawDrive, car?: Car, distanceUnit?: string |
     sourceRecordId: sourceRecord.id,
     qualityState: raw.quality_state ?? null,
     qualityReason: raw.quality_reason ?? null,
-  }
+  })
 }
 
 export function normalizeCharge(raw: RawCharge): Charge | null {
@@ -1467,18 +1467,24 @@ export const matelinkApi = {
 
   async getDrives(carId: number, page = 1, show = DEFAULT_PAGE_SIZE, car?: Car): Promise<HistoryPage<Drive>> {
     assertVehicle(null, carId, car)
+    const historyRequestOrder = beginHistoryRequest()
     const response = await requestJson<ApiEnvelope<{ drives?: RawDrive[]; meta?: PageMeta }> | { drives?: RawDrive[]; meta?: PageMeta }>(historyPath(carId, 'drives', page, show))
     assertVehicle(unwrap(response), carId, car)
-    return historyResult(response, 'drives', page, show, value => { assertVehicle(value, carId, car); return normalizeDrive(value as RawDrive, car, responseDistanceUnit(response), responseTemperatureUnit(response)) })
+    return historyResult(response, 'drives', page, show, value => {
+      assertVehicle(value, carId, car)
+      const drive = normalizeDrive(value as RawDrive, car, responseDistanceUnit(response), responseTemperatureUnit(response))
+      return drive ? { ...drive, historyRequestOrder } : null
+    })
   },
 
   async getDriveDetail(carId: number, driveId: string, car?: Car): Promise<Drive | null> {
     assertVehicle(null, carId, car)
+    const historyRequestOrder = beginHistoryRequest()
     const response = await requestJson<ApiEnvelope<{ drive?: RawDrive }> | { drive?: RawDrive }>(`/api/v1/cars/${carId}/drives/${safeRecordId(driveId)}`)
     assertVehicle(unwrap(response), carId, car)
     const result = detailResult(response, 'drive', value => { assertVehicle(value, carId, car); return value ? normalizeDrive(value as RawDrive, car, responseDistanceUnit(response), responseTemperatureUnit(response)) : null })
     if (result && result.id !== driveId) throw new ApiError(errorMessages.history_unavailable, { code: 'history_unavailable' })
-    return result
+    return result ? { ...result, historyRequestOrder } : null
   },
 
   async getCharges(carId: number, page = 1, show = DEFAULT_PAGE_SIZE, car?: Car): Promise<HistoryPage<Charge>> {

@@ -2,6 +2,8 @@ import type { WechatStorage } from './session'
 import { historyRowKey, isHistoryQuarantined, mergeHistoryByKey } from '../domain/history'
 import { CACHE_BUDGET_BYTES, cacheBytes, canStoreCache, localStorageUsage, USER_DATA_RESERVE_BYTES } from './cache_budget'
 import { MOCK_FIXTURE_ENABLED } from './mock_fixture'
+import { restoreDriveEnergy } from '../domain/drive_energy'
+import type { Drive } from './types'
 
 export type HistoryKind = 'drives' | 'charges'
 
@@ -89,7 +91,9 @@ function boundedItems<T>(key: string, rows: readonly T[], savedAt: string, byteL
     return left === right ? 0 : left < right ? 1 : -1
   })
   for (const row of latest.slice(0, HISTORY_CACHE_MAX_ROWS)) {
-    const projected = cacheProjection(row) as T
+    const item = key.endsWith('.drives') && row && typeof row === 'object' && ('coveredEnergy' in row || 'energyReceipt' in row)
+      ? restoreDriveEnergy(row as unknown as Drive) : row
+    const projected = cacheProjection(item) as T
     const serialized = JSON.stringify(projected)
     if (serialized === undefined) continue
     const additional = historyUtf8Bytes(serialized) + (result.length > 0 ? 1 : 0)

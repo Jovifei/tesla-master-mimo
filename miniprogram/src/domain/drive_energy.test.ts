@@ -484,3 +484,19 @@ it('rejects a calibration ending after the current clock even when near the driv
     expect(resolveDriveEnergy(raw({ energy_contract: { version: 1, net_energy: calibratedPack(1) } }), car).energyKwh).toBeNull()
   } finally { vi.useRealTimers() }
 })
+
+it('keeps a historical pack calibration at the 48 hour trip boundary across later readings', () => {
+  vi.useFakeTimers()
+  try {
+    const metric = { ...calibratedPack(0.24), calibration_start_date: '2026-10-11T23:59:00.000000001Z',
+      calibration_end_date: '2026-10-12T00:00:00.000000001Z' }
+    const receipt = driveEnergyReceipt(raw({ energy_contract: { version: 1, net_energy: metric } }))
+    for (const when of ['2026-10-15', '2026-12-03']) {
+      vi.setSystemTime(new Date(when + 'T00:00:00Z'))
+      expect(resolveDriveEnergy(receipt).energyKwh).toBe(0.24)
+    }
+    const outside = { ...metric, calibration_end_date: '2026-10-11T23:59:59.999Z',
+      calibration_start_date: '2026-10-11T23:58:59.999Z' }
+    expect(resolveDriveEnergy(raw({ energy_contract: { version: 1, net_energy: outside } })).energyKwh).toBeNull()
+  } finally { vi.useRealTimers() }
+})

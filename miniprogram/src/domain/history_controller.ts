@@ -75,7 +75,7 @@ export function acceptHistoryDetail<T extends HistoryControllerItem>(current: Hi
   const latest = row as unknown as Record<string, unknown>, original = requested as unknown as Record<string, unknown>
   if (['source', 'qualityState', 'qualityReason', 'startDate', 'endDate', 'startBatteryLevel', 'endBatteryLevel', 'distanceKm',
     'durationMinutes', 'energyConsumedKwh', 'energyAddedKwh', 'energyUsedKwh', 'cost', 'currency', 'currencyCode',
-    'speedMaxKmh', 'speedSampleCount', 'speedMetricsSource', 'speedUnit', 'energy'].some(key =>
+    'speedMaxKmh', 'speedSampleCount', 'speedMetricsSource', 'speedUnit', 'energy', 'coveredEnergy', 'energyReceipt'].some(key =>
       JSON.stringify(latest[key] ?? null) !== JSON.stringify(original[key] ?? null))) return current
   const items = sortHistoryByStartDate(mergeHistoryByKey(current.items, [detail], keyOf).items)
   return { ...current, items, pages: canonicalHistoryPages(current.pages, items) }

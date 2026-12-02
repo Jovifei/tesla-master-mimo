@@ -49,6 +49,42 @@ it('surfaces bounded partial energy as kWh in the list and leaves unsupported ro
   expect(readings.some(row => row.findAllByProps({ ariaLabel: '片段电耗 0.42 kWh' }).length === 1)).toBe(true)
   expect(readings.some(row => row.findAllByProps({ ariaLabel: '平均能耗 暂无数据' }).length === 1)).toBe(true)
 })
+it('keeps the verified partial value in detail and list after sparse refresh and cache reopen', async () => {
+  const initial = { ...drive(1, 0), source: 'telemetry_mqtt', battery_details: {}, energy_contract: {
+    version: 1, net_energy: { value_kwh: null, unit: 'kWh', source: 'telemetry_mqtt', quality: 'unknown', reason: 'no_verified_driving_net_energy' },
+  } }
+  const partial = { value_kwh: 0.218495, unit: 'kWh', source: 'telemetry_mqtt', method: 'pack_power_integral',
+    measurement_point: 'battery_terminal', start_date: initial.start_date, end_date: initial.end_date,
+    coverage_seconds: 483.396, coverage_ratio: 0.80566 }
+  let detailHasPartial = true
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [car] })
+    if (url.endsWith('/drives/1')) return response({ drive: { ...initial, ...(detailHasPartial ? { covered_net_energy: partial } : {}) } })
+    return response({ drives: [initial], meta: { page: 1, show: 20, total_pages: 1 } })
+  })
+  let view = await mount()
+  expect(view.root.findByProps({ className: 'history-record-metrics' }).findAllByProps({ ariaLabel: '平均能耗 暂无数据' })).toHaveLength(1)
+  await act(async () => { view.root.findByProps({ className: 'history-record' }).props.onClick() }); await flush()
+  const checkDetail = () => {
+    const detail = view.root.findByProps({ ariaLabel: '行程详情' })
+    expect(detail.findAllByProps({ ariaLabel: '片段净电耗（估算） 0.22 kWh' })).toHaveLength(1)
+    expect(detail.findAllByProps({ ariaLabel: '行程时间覆盖 80.6%' })).toHaveLength(1)
+    expect(detail.findAllByProps({ ariaLabel: '行程总电耗 暂无数据' })).toHaveLength(1)
+    expect(detail.findAllByProps({ ariaLabel: '平均能耗 暂无数据' })).toHaveLength(1)
+  }
+  checkDetail()
+  await act(async () => { view.root.findByProps({ className: 'history-record-back detail-back' }).props.onClick({ stopPropagation() {} }) }); await flush()
+  expect(view.root.findByProps({ className: 'history-record-metrics' }).findAllByProps({ ariaLabel: '片段电耗 0.22 kWh' })).toHaveLength(1)
+
+  detailHasPartial = false
+  await act(async () => { platform.unload(); view.unmount() })
+  page = null
+  for (const [key, value] of platform.values) platform.values.set(key, JSON.parse(JSON.stringify(value)))
+  view = await mount()
+  expect(view.root.findByProps({ className: 'history-record-metrics' }).findAllByProps({ ariaLabel: '片段电耗 0.22 kWh' })).toHaveLength(1)
+  await act(async () => { view.root.findByProps({ className: 'history-record' }).props.onClick() }); await flush()
+  checkDetail()
+})
 it('uses the detail battery and power tabs for independent sensor timestamps while preserving the GPS map', async () => {
   const original = { ...drive(1, 0), source: 'telemetry_mqtt' }, at = new Date(Date.parse(original.start_date) + 1000).toISOString()
   const samples = [

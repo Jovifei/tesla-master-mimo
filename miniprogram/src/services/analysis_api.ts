@@ -3,6 +3,7 @@ import { ApiError, assertVehicle, getApiOrigin, getApiSessionGeneration, matelin
 import { readAppSession } from './session'
 import { collectHistoryInterval } from '../domain/history_controller'
 import { compareEnergyInstants, energyInstantKey, energySecondsBetween, sameEnergyInstant } from '../domain/drive_energy'
+import { beginHistoryRequest } from '../domain/history_request_order'
 import type { Car, Charge, Drive, RawCharge, RawDrive } from './types'
 import type { AnalysisHistory, AnalysisMeta, AnalysisOptions, BatteryHealth, ChargeEvidence, ChargeEvidenceSummary, ChargeFieldState, DriveEvidence, DriveEvidencePoint, DriveSensorField, DriveSensorMeta, DriveSensorSample, ParkedDetail, SoftwareUpdate } from './analysis_types'
 
@@ -339,12 +340,14 @@ export const analysisApi = {
 
   async getDriveEvidence(car: Car, driveId: string, options: AnalysisOptions = {}): Promise<DriveEvidence> {
     if (!driveId || driveId.length > 256 || /[\s\u0000-\u001f\u007f]/.test(driveId) || driveId === '.' || driveId === '..') failed()
+    const historyRequestOrder = beginHistoryRequest()
     const data = await read(car, `/api/v1/cars/${car.id}/drives/${encodeURIComponent(driveId)}`, options), raw = row(data.drive)
     if (!('drive' in data)) failed()
     assertVehicle(data.car, car.id, car)
     assertVehicle(raw, car.id, car)
     if (data.drive == null) return { drive: null, points: [], source: null, qualityState: null, pointsComplete: false, reason: 'detail_unavailable' }
-    const drive = normalizeDrive(raw as RawDrive, car, unit(data, 'unit_of_length'), unit(data, 'unit_of_temperature'))
+    const normalizedDrive = normalizeDrive(raw as RawDrive, car, unit(data, 'unit_of_length'), unit(data, 'unit_of_temperature'))
+    const drive = normalizedDrive ? { ...normalizedDrive, historyRequestOrder } : null
     if (!drive || drive.id !== driveId) failed()
     if (drive.qualityState === 'quarantined') return { drive, points: [], source: drive.source, qualityState: drive.qualityState, pointsComplete: false, reason: 'quarantined_history' }
     const sensors = driveSensors(raw, drive)
