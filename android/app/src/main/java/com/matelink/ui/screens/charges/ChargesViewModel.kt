@@ -5,6 +5,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.matelink.data.api.models.ChargeData
+import com.matelink.data.api.models.ChargeDetail
 import com.matelink.domain.history.isAnalysisEligible
 import com.matelink.data.local.ChargeCostOverrideStore
 import com.matelink.data.local.entity.ChargeCostOverride
@@ -47,13 +48,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Clock
-import com.matelink.data.local.dao.DriveSummaryDao
-import com.matelink.data.local.entity.DriveSummary
 import com.matelink.data.local.AmapSettingsStore
 import com.matelink.data.local.SecureSettingsDataStore
 import com.matelink.data.repository.AmapReverseGeocoder
-import com.matelink.domain.analytics.HistorySummaryEvidenceCodec
-import com.matelink.data.api.models.DriveData
+import com.matelink.domain.analytics.acceptsDetail
 import com.matelink.domain.history.LatestHistoryLoad
 import com.matelink.domain.history.historyTimeoutMessage
 import com.matelink.domain.history.refreshedHistoryWindow
@@ -128,35 +126,29 @@ internal data class ChargeAddressKey(val chargeId: Int, val session: String, val
 
 internal fun effectiveChargeCoordinates(
     charge: ChargeData,
-    referenceRows: Map<Int, ChargeSummary> = emptyMap(),
-    drives: List<DriveSummary> = emptyList()
+    referenceRows: Map<Int, ChargeSummary> = emptyMap()
 ): Pair<Double, Double>? {
     usableVehicleCoordinates(charge.latitude, charge.longitude)?.let { return it }
-    referenceRows[charge.chargeId]?.let { ref ->
+    matchingChargeReference(charge, referenceRows)?.let { ref ->
         usableVehicleCoordinates(ref.latitude, ref.longitude)?.let { return it }
-    }
-    if (drives.isEmpty()) return null
-    val chargeStart = parseIsoInstant(charge.startDate) ?: return null
-    val closestDrive = drives.asSequence()
-        .mapNotNull { drive -> parseIsoInstant(drive.endDate)?.let { it to drive } }
-        .minByOrNull { (driveEnd, _) -> java.time.Duration.between(driveEnd, chargeStart).abs().toMillis() }
-        ?.takeIf { (driveEnd, _) -> java.time.Duration.between(driveEnd, chargeStart).abs().toHours() < 48 }
-        ?.second
-
-    if (closestDrive != null) {
-        val driveData: DriveData? = closestDrive.apiEvidence?.let { HistorySummaryEvidenceCodec.decodeDrive(it) }
-        if (driveData != null) {
-            usableVehicleCoordinates(driveData.endLatitude, driveData.endLongitude)?.let { return it }
-            usableVehicleCoordinates(driveData.startLatitude, driveData.startLongitude)?.let { return it }
-        }
     }
     return null
 }
 
+private fun matchingChargeReference(charge: ChargeData, rows: Map<Int, ChargeSummary>): ChargeData? {
+    val reference = rows[charge.chargeId] ?: return null
+    if (!com.matelink.domain.history.isAnalysisEligible(reference.qualityState, reference.qualityReason)) return null
+    val sameRecord = reference.acceptsDetail(ChargeDetail(
+        chargeId = charge.chargeId, startDate = charge.startDate, endDate = charge.endDate,
+        source = charge.source, sourceInstanceId = charge.sourceInstanceId,
+        sourceId = charge.sourceId, sourceRecordId = charge.sourceRecordId
+    ))
+    return reference.toAnalysisChargeData().takeIf { sameRecord }
+}
+
 internal fun chargeAddressKey(
     charge: ChargeData,
-    referenceRows: Map<Int, ChargeSummary> = emptyMap(),
-    drives: List<DriveSummary> = emptyList()
+    referenceRows: Map<Int, ChargeSummary> = emptyMap()
 ): ChargeAddressKey? {
     if (charge.qualityState == "quarantined" ||
         charge.source !in setOf(null, "", "teslamate_api", "teslamate_archive", "telemetry_mqtt", "fleet_api") ||
@@ -164,48 +156,8 @@ internal fun chargeAddressKey(
     val start = parseIsoInstant(charge.startDate) ?: return null
     val end = parseIsoInstant(charge.endDate) ?: return null
     if (end.isBefore(start)) return null
-    val point = effectiveChargeCoordinates(charge, referenceRows, drives) ?: return null
+    val point = effectiveChargeCoordinates(charge, referenceRows) ?: return null
     return ChargeAddressKey(charge.chargeId, chargeCostSessionKey(charge), point.first, point.second)
-}
-
-internal fun correlateChargeAddress(
-    chargeStartDate: String?,
-    chargeEndDate: String?,
-    drives: List<DriveSummary>
-): String? {
-    if (drives.isEmpty()) return null
-    val chargeStart = parseIsoInstant(chargeStartDate) ?: return null
-    val chargeEnd = parseIsoInstant(chargeEndDate) ?: return null
-
-    // 1. Arrival drive with valid end address: ended before or around charge start
-    val arrivalWithEnd = drives.asSequence()
-        .filter { it.endAddress.isNotBlank() && !it.endAddress.contains("未知") }
-        .mapNotNull { drive -> parseIsoInstant(drive.endDate)?.let { it to drive.endAddress } }
-        .minByOrNull { (driveEnd, _) -> java.time.Duration.between(driveEnd, chargeStart).abs().toMillis() }
-        ?.takeIf { (driveEnd, _) -> java.time.Duration.between(driveEnd, chargeStart).abs().toHours() < 48 }
-        ?.second
-
-    if (arrivalWithEnd != null) return arrivalWithEnd
-
-    // 2. Departure drive with valid start address: started after or around charge end
-    val departWithStart = drives.asSequence()
-        .filter { it.startAddress.isNotBlank() && !it.startAddress.contains("未知") }
-        .mapNotNull { drive -> parseIsoInstant(drive.startDate)?.let { it to drive.startAddress } }
-        .minByOrNull { (driveStart, _) -> java.time.Duration.between(chargeEnd, driveStart).abs().toMillis() }
-        ?.takeIf { (driveStart, _) -> java.time.Duration.between(chargeEnd, driveStart).abs().toHours() < 48 }
-        ?.second
-
-    if (departWithStart != null) return departWithStart
-
-    // 3. Fallback: closest drive arrival start address (if round trip or nearby)
-    val arrivalWithStart = drives.asSequence()
-        .filter { it.startAddress.isNotBlank() && !it.startAddress.contains("未知") }
-        .mapNotNull { drive -> parseIsoInstant(drive.endDate)?.let { it to drive.startAddress } }
-        .minByOrNull { (driveEnd, _) -> java.time.Duration.between(driveEnd, chargeStart).abs().toMillis() }
-        ?.takeIf { (driveEnd, _) -> java.time.Duration.between(driveEnd, chargeStart).abs().toHours() < 48 }
-        ?.second
-
-    return arrivalWithStart
 }
 
 internal fun String?.needsChineseChargeAddress(): Boolean =
@@ -330,8 +282,7 @@ class ChargesViewModel @Inject constructor(
     private val vehicleContextRepository: VehicleContextRepository,
     private val clock: Clock,
     private val savedStateHandle: SavedStateHandle,
-    private val geocodingRepository: GeocodingRepository? = null,
-    private val driveSummaryDao: DriveSummaryDao? = null
+    private val geocodingRepository: GeocodingRepository? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(restoreInitialState(savedStateHandle))
@@ -345,8 +296,6 @@ class ChargesViewModel @Inject constructor(
     private var activeHistoryProof: VerifiedHistoryReadContext? = null
     private var showShortDrivesCharges: Boolean = false
     private var allCharges: List<ChargeData> = emptyList()
-    private var allDrives: List<DriveSummary> = emptyList()
-    private var drivesJob: Job? = null
     private var allReferenceRows: Map<Int, ChargeSummary> = emptyMap()
     private var referenceIdentityDigest: String? = null
     private var referenceMappingGeneration: Long? = null
@@ -510,9 +459,6 @@ class ChargesViewModel @Inject constructor(
             activeHistoryProof = null
             latestLoad.invalidate()
             allCharges = emptyList()
-            allDrives = emptyList()
-            drivesJob?.cancel()
-            drivesJob = null
             allReferenceRows = emptyMap()
             referenceIdentityDigest = null
             referenceMappingGeneration = null
@@ -716,32 +662,14 @@ class ChargesViewModel @Inject constructor(
         }
     }
 
-    private fun observeDrives(localHistoryCarId: Int) {
-        drivesJob?.cancel()
-        drivesJob = viewModelScope.launch {
-            try {
-                val flow = driveSummaryDao?.observeAll(localHistoryCarId)
-                flow?.collect { drives ->
-                    allDrives = drives
-                    activeHistoryProof?.let(::requestChargeAddresses)
-                    if (allCharges.isNotEmpty()) {
-                        applyFiltersAndUpdateState(preserveLoading = true)
-                    }
-                }
-            } catch (_: Exception) {}
-        }
-    }
-
     private fun displayAddress(charge: ChargeData): String? {
         // Presentation labels must not change the original filter/session identity.
-        chargeAddressKey(charge, allReferenceRows, allDrives)?.let(resolvedAddresses::get)?.let { return it }
+        chargeAddressKey(charge, allReferenceRows)?.let(resolvedAddresses::get)?.let { return it }
         val currentAddr = charge.address?.toChineseDisplayAddress()?.usableChineseChargeAddress()
         if (currentAddr != null) return currentAddr
-        val refAddr = allReferenceRows[charge.chargeId]?.address?.takeIf { !it.contains("未知") && it.isNotBlank() }
+        val refAddr = matchingChargeReference(charge, allReferenceRows)?.address?.takeIf { !it.contains("未知") && it.isNotBlank() }
         if (refAddr != null) return refAddr
-        val correlated = correlateChargeAddress(charge.startDate, charge.endDate, allDrives)
-        if (correlated != null) return correlated
-        val point = effectiveChargeCoordinates(charge, allReferenceRows, allDrives)
+        val point = effectiveChargeCoordinates(charge, allReferenceRows)
         if (point != null) {
             AmapReverseGeocoder.getCached(point.first, point.second)?.address?.let { return it }
         }
@@ -755,7 +683,7 @@ class ChargesViewModel @Inject constructor(
             .filter { chargeInHistoryWindow(it.startDate, window.startDate, window.endDate, clock.zone) }
             .filter { it.address.needsChineseChargeAddress() }
             .sortedByDescending { parseIsoInstant(it.startDate) }
-            .mapNotNull { chargeAddressKey(it, allReferenceRows, allDrives) }
+            .mapNotNull { chargeAddressKey(it, allReferenceRows) }
             .filter { it !in resolvedAddresses }
             .groupBy { it.latitude to it.longitude }
             .entries.take(MAX_ADDRESS_LOOKUPS)
@@ -777,7 +705,7 @@ class ChargesViewModel @Inject constructor(
                     ?: address?.usableChineseChargeAddress()
                     ?: continue
                 val currentKeys = allCharges.asSequence().filter { it.address.needsChineseChargeAddress() }
-                    .mapNotNull { chargeAddressKey(it, allReferenceRows, allDrives) }.toSet()
+                    .mapNotNull { chargeAddressKey(it, allReferenceRows) }.toSet()
                 for (key in keys.filter { it in currentKeys }) {
                     resolvedAddresses[key] = chinese
                     // Keep original archive bytes and stable keys unchanged; this is a scoped display label.
@@ -857,13 +785,7 @@ class ChargesViewModel @Inject constructor(
             } == true }
             referenceMappingGeneration = requestReferenceGeneration.takeIf { referenceIdentityDigest != null }
             allReferenceRows = if (referenceIdentityDigest != null) localRows.associateBy { it.chargeId } else emptyMap()
-            allDrives = try {
-                driveSummaryDao?.getAllForCar(verifiedLocalId ?: id)?.takeIf { it.isNotEmpty() }
-                    ?: driveSummaryDao?.getAllAnyCar()
-                    ?: emptyList()
-            } catch (_: Exception) { emptyList() }
             cachedProof?.let(::observeReferenceRows)
-            cachedProof?.let { observeDrives(it.context.localHistoryCarId) }
             _uiState.update { it.copy(chartGranularity = determineGranularity(startDate, endDate),
                 dcChargeIds = cachedDcIds, acChargeIds = cachedAcIds, processedChargeIds = cachedProcessedIds) }
             applyFiltersAndUpdateState()
@@ -955,13 +877,7 @@ class ChargesViewModel @Inject constructor(
                     historyCarId = result.data.context.localHistoryCarId
                     allCharges = result.data.charges
                     allReferenceRows = if (referenceIdentityDigest != null) referenceRows.associateBy { it.chargeId } else emptyMap()
-                    allDrives = try {
-                        driveSummaryDao?.getAllForCar(proof.context.localHistoryCarId)?.takeIf { it.isNotEmpty() }
-                            ?: driveSummaryDao?.getAllAnyCar()
-                            ?: emptyList()
-                    } catch (_: Exception) { emptyList() }
                     observeReferenceRows(proof)
-                    observeDrives(proof.context.localHistoryCarId)
                     val granularity = determineGranularity(startDate, endDate)
 
                     _uiState.update {
@@ -1191,7 +1107,7 @@ class ChargesViewModel @Inject constructor(
                 isFilterLoading = if (preserveLoading) it.isFilterLoading else false,
                 charges = displayChargesFiltered.sortedByDescending { it.startDate }
                     .map { charge ->
-                        val point = effectiveChargeCoordinates(charge, allReferenceRows, allDrives)
+                        val point = effectiveChargeCoordinates(charge, allReferenceRows)
                         charge.copy(
                             address = presentationAddresses[charge.chargeId],
                             latitude = charge.latitude ?: point?.first,

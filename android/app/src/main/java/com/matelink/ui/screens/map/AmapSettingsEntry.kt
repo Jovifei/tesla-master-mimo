@@ -59,6 +59,7 @@ internal fun AmapSettingsEntryContent(state: AmapSetupUiState, onNavigateToSetup
 }
 
 private fun amapStatusText(state: AmapSetupUiState): Int = when (state.state) {
+    AmapSetupState.LOADING -> R.string.loading
     AmapSetupState.UNCONFIGURED -> R.string.amap_status_unconfigured
     AmapSetupState.PRIVACY_NOT_AGREED -> R.string.amap_status_privacy_not_agreed
     AmapSetupState.RESTART_REQUIRED -> R.string.amap_status_restart_required

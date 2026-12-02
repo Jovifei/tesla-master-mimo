@@ -24,7 +24,7 @@ import kotlinx.coroutines.CancellationException
 import javax.inject.Inject
 
 data class AmapMapUiState(
-    val setupState: AmapSetupState = AmapSetupState.UNCONFIGURED,
+    val setupState: AmapSetupState = AmapSetupState.LOADING,
     val key: String = "",
     val latitude: Double? = null,
     val longitude: Double? = null,

@@ -14,7 +14,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 data class AmapEmbeddedMapUiState(
-    val setupState: AmapSetupState = AmapSetupState.UNCONFIGURED,
+    val setupState: AmapSetupState = AmapSetupState.LOADING,
     val apiKey: String = "",
     val loading: Boolean = false,
     val failed: Boolean = false

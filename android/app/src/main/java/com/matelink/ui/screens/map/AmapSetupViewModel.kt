@@ -21,9 +21,12 @@ data class AmapSetupUiState(
     val mapLoaded: Boolean = false,
     val keyError: Boolean = false,
     val isEditingKey: Boolean = false,
-    val verificationFailed: Boolean = false
+    val verificationFailed: Boolean = false,
+    val settingsLoaded: Boolean = true
 ) {
-    val state: AmapSetupState get() = amapSetupState(hasKey, privacyAgreed, restartRequired, mapLoaded)
+    val state: AmapSetupState get() = if (settingsLoaded) {
+        amapSetupState(hasKey, privacyAgreed, restartRequired, mapLoaded)
+    } else AmapSetupState.LOADING
     val hasVerifiedKey: Boolean get() = hasKey && mapLoaded
 }
 
@@ -31,7 +34,7 @@ data class AmapSetupUiState(
 class AmapSetupViewModel @Inject constructor(
     private val store: AmapSettingsStore
 ) : ViewModel() {
-    private val _uiState = MutableStateFlow(AmapSetupUiState())
+    private val _uiState = MutableStateFlow(AmapSetupUiState(settingsLoaded = false))
     val uiState: StateFlow<AmapSetupUiState> = _uiState.asStateFlow()
 
     init {
@@ -41,7 +44,8 @@ class AmapSetupViewModel @Inject constructor(
                     hasKey = settings.hasKey,
                     privacyAgreed = settings.privacyAgreed,
                     restartRequired = settings.restartRequired,
-                    mapLoaded = settings.mapLoaded
+                    mapLoaded = settings.mapLoaded,
+                    settingsLoaded = true
                 )
             }
         }

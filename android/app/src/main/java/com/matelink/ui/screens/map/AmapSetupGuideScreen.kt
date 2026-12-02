@@ -6,6 +6,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -149,6 +150,12 @@ fun AmapSetupGuideScreen(
             )
         }
     ) { padding ->
+        if (!uiState.settingsLoaded) {
+            Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                com.matelink.ui.components.MateLinkLoadingMark(size = 72.dp)
+            }
+            return@Scaffold
+        }
         AmapSetupGuideContent(
             modifier = Modifier.padding(padding),
             identity = identity,
