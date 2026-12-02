@@ -28,6 +28,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 
 /** Starts RED on v22: a real Room database still has nowhere to retain detail points. */
 @RunWith(RobolectricTestRunner::class)
@@ -56,6 +57,59 @@ class HistoryDetailRoomIntegrationTest {
             ChargePoint(date = start, batteryLevel = null, chargeEnergyAdded = null,
                 chargerDetails = ChargerDetails(chargerPower = -3.5)),
             ChargePoint(date = end, batteryLevel = 88, chargeEnergyAdded = energy)))
+
+    @Test fun equivalentChargeInstantsPersistWithOffsetAndFractionFormatting() = runBlocking {
+        val db = open()
+        try {
+            val summary = ChargeData(64, startDate = start, endDate = "2026-10-20T10:39:00.125Z",
+                source = "teslamate_archive", sourceInstanceId = "archive-A", sourceRecordId = "record-A")
+                .toSyncSummary(context.localHistoryCarId)!!
+            db.chargeSummaryDao().upsert(summary)
+            val store = HistoryDetailRepository(db.historyDetailDao())
+            val sameWindow = detail().copy(startDate = "2026-10-20T18:00:00.000000+08:00",
+                endDate = "2026-10-20T18:39:00.125000+08:00", sourceId = "record-A")
+
+            val persisted = checkNotNull(persistVerifiedChargeDetail(db, store, context, sameWindow) {})
+
+            assertEquals(3, persisted.receipt?.pointCount)
+            assertEquals(sameWindow, store.readCharge(checkNotNull(summary.verifiedDetailIdentity(context))).detail)
+        } finally { db.close() }
+    }
+
+    @Test fun chargeScopeRejectionIdentifiesTheMismatchAndKeepsEarlierData() = runBlocking {
+        val db = open()
+        try {
+            val summary = ChargeData(64, startDate = start, endDate = end,
+                source = "teslamate_archive", sourceInstanceId = "archive-A", sourceRecordId = "record-A")
+                .toSyncSummary(context.localHistoryCarId)!!
+            db.chargeSummaryDao().upsert(summary)
+            val store = HistoryDetailRepository(db.historyDetailDao())
+            val original = detail().copy(sourceRecordId = "record-A")
+            val persisted = checkNotNull(persistVerifiedChargeDetail(db, store, context, original) {})
+            val identity = checkNotNull(summary.verifiedDetailIdentity(context))
+            val replacements = listOf(
+                original.copy(endDate = "2026-10-20T10:39:00.000001Z") to "end_instant",
+                original.copy(startDate = "2026-10-20T09:59:59.999999Z") to "start_instant",
+                original.copy(endDate = "invalid") to "end_time_invalid",
+                original.copy(sourceInstanceId = "archive-B") to "source_instance",
+                original.copy(sourceId = "record-B") to "source_record_conflict"
+            )
+            val logPrefix = "stage=charge_detail_persist reason=detail_scope_mismatch"
+            ShadowLog.clear()
+
+            replacements.forEach { (mismatch, _) ->
+                val proposed = mismatch.copy(chargeEnergyAdded = 99.0, chargePoints = emptyList())
+                assertNull(persistVerifiedChargeDetail(db, store, context, proposed) {})
+            }
+
+            assertEquals(persisted.summary, db.chargeSummaryDao().get(context.localHistoryCarId, original.chargeId))
+            val reopened = store.readCharge(identity)
+            assertEquals(original, reopened.detail)
+            assertEquals(persisted.receipt, reopened.receipt)
+            val logs = ShadowLog.getLogsForTag("HistorySync").map { it.msg }.filter { it.startsWith(logPrefix) }
+            assertEquals(replacements.map { (_, field) -> "$logPrefix mismatch=$field" }, logs)
+        } finally { db.close() }
+    }
 
     @Test fun freshRoomHasDurableReceiptAndOrderedPointChunkTables() {
         val db = open()

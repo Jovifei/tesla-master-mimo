@@ -49,19 +49,21 @@ data class EnergyMetric(
     @Json(name = "capacity_trim") val capacityTrim: String? = null,
     @Json(name = "calculation_version") val calculationVersion: Int? = null,
     @Json(name = "start_soc") val startSoc: Int? = null,
-    @Json(name = "end_soc") val endSoc: Int? = null
+    @Json(name = "end_soc") val endSoc: Int? = null,
+    @Json(name = "current_polarity") val currentPolarity: String? = null,
+    @Json(name = "calibration_basis") val calibrationBasis: String? = null,
+    @Json(name = "calibration_sample_count") val calibrationSampleCount: Int? = null
 ) {
     val isEstimated: Boolean get() = quality == "estimated"
 
     fun valueForWindow(start: String?, end: String?): Double? {
         val value = valueKwh?.takeIf(Double::isFinite) ?: return null
         if (unit != "kWh" || source.isNullOrBlank() || quality !in setOf("reported", "estimated")) return null
-        val expectedStart = energyInstant(start) ?: return null
-        val expectedEnd = energyInstant(end) ?: return null
-        if (!expectedEnd.isAfter(expectedStart) || energyInstant(startDate) != expectedStart || energyInstant(endDate) != expectedEnd) return null
+        if (!matchesWindow(start, end)) return null
         val validMethod = when (method) {
             "api_reported_net" -> quality == "reported" && measurementPoint == "reported_net"
             "drive_power_integral" -> isEstimated && measurementPoint == "drive_power" && coverageKind == "time" && validPowerCoverage()
+            "pack_power_integral" -> validPackPowerWindow(start, end)
             "energy_remaining_delta" -> isEstimated && measurementPoint in setOf("nominal_battery_remaining", "battery_energy_remaining") && coverageKind == "endpoints" && fullCoverage()
             "soc_capacity_estimate" -> isEstimated && measurementPoint == "battery_soc" && coverageKind == "endpoints" && fullCoverage() && validCapacityEstimate(value)
             "session_counter_delta" -> quality == "reported" && measurementPoint in setOf("battery_input", "ac_charger_input") && coverageKind == "endpoints" && fullCoverage()
@@ -71,8 +73,32 @@ data class EnergyMetric(
         return value.takeIf { validMethod }
     }
 
-    private fun fullCoverage() = coverageRatio?.takeIf(Double::isFinite)?.let { it >= 1.0 - 1e-9 && it <= 1.0 } == true
-    private fun validPowerCoverage() = coverageRatio?.takeIf(Double::isFinite)?.let { it >= 0.85 && it <= 1.0 + 1e-6 } == true
+    internal fun matchesWindow(start: String?, end: String?): Boolean {
+        val expectedStart = energyInstant(start) ?: return false
+        val expectedEnd = energyInstant(end) ?: return false
+        return expectedEnd.isAfter(expectedStart) && energyInstant(startDate) == expectedStart && energyInstant(endDate) == expectedEnd
+    }
+
+    internal fun fullCoverage() = coverageRatio?.takeIf(Double::isFinite)?.let { it >= 1.0 - 1e-9 && it <= 1.0 } == true
+    internal fun validPowerCoverage() = coverageRatio?.takeIf(Double::isFinite)?.let { it >= 0.85 && it <= 1.0 + 1e-6 } == true
+
+    private fun validPackPowerWindow(start: String?, end: String?): Boolean {
+        if (!isEstimated || measurementPoint != "battery_terminal" || source != "telemetry_mqtt" ||
+            sourceField != "PackVoltage*PackCurrent" || coverageKind != "time" || timeBasis != "collector_received_at" ||
+            reason != "calibrated_pack_power_estimate" || calibrationBasis != "same_vehicle_charge_counter_soc" ||
+            (calibrationSampleCount ?: 0) <= 0 || currentPolarity !in setOf("positive_current_charging", "negative_current_charging") ||
+            !validPowerCoverage()) return false
+        val ratio = checkNotNull(coverageRatio)
+        if (ratio > 1.0) return false
+
+        val from = energyInstant(start) ?: return false
+        val to = energyInstant(end) ?: return false
+        val duration = Duration.between(from, to)
+        val windowSeconds = duration.seconds + duration.nano / 1e9
+        val covered = coverageSeconds?.takeIf { it.isFinite() && it > 0.0 } ?: return false
+        return covered <= windowSeconds + 1e-3 &&
+            abs(covered / windowSeconds - ratio) <= 1e-5
+    }
 
     /** Returns observed battery input only for its proven subwindow, never as a full-session reading. */
     internal fun partialBatteryInputForWindow(start: String?, end: String?): Double? {
@@ -118,7 +144,7 @@ data class EnergyMetric(
 /** One method/quality mapping for persisted summaries, details and history cards. */
 fun EnergyMetric?.driveEnergySource(): String? = when {
     this == null -> "api" // Legacy scalar compatibility is qualified by the caller.
-    quality == "estimated" && method == "drive_power_integral" -> "power_samples"
+    quality == "estimated" && method in setOf("drive_power_integral", "pack_power_integral") -> "power_samples"
     quality == "estimated" && method == "energy_remaining_delta" -> "energy_remaining_delta"
     quality == "estimated" && method == "soc_capacity_estimate" -> "soc_capacity_estimate"
     quality == "reported" && method == "api_reported_net" -> "api"
@@ -135,26 +161,108 @@ fun EnergyMetric?.driveEnergySource(): String? = when {
 internal fun legacyScalarEnergyAllowed(source: String?): Boolean =
     source == null || source == "teslamate_archive"
 
+/** An empty backend drive placeholder supplies no new claim; explicit invalidation still wins. */
+internal fun EnergyContract?.forDriveEnergyResolution(source: String?, start: String?, end: String?): EnergyContract? {
+    val contract = this ?: return null
+    val metric = contract.netEnergy ?: return contract
+    if (contract.version != 1 || metric.copy(source = null, startDate = null, endDate = null) !=
+        EnergyMetric(reason = "no_verified_driving_net_energy")) return contract
+    if (metric.source != null && metric.source != source) return contract
+    fun matches(boundary: String?, expected: String?): Boolean = boundary == null ||
+        (energyInstant(boundary) != null && energyInstant(boundary) == energyInstant(expected))
+    return if (matches(metric.startDate, start) && matches(metric.endDate, end)) null else contract
+}
+
 private fun energyInstant(raw: String?): Instant? = com.matelink.util.parseIsoInstant(raw)
 
 fun EnergyContract?.netValueForWindow(start: String?, end: String?): Double? =
     this?.takeIf { it.version == 1 }?.netEnergy?.takeIf { metric ->
         (metric.method == "api_reported_net" && metric.measurementPoint == "reported_net") ||
             (metric.method == "drive_power_integral" && metric.measurementPoint == "drive_power") ||
+            (metric.method == "pack_power_integral" && metric.measurementPoint == "battery_terminal") ||
             (metric.method == "energy_remaining_delta" && metric.measurementPoint == "nominal_battery_remaining" &&
                 metric.hasDrivingNominalEndpoints(start, end)) ||
             (metric.method == "soc_capacity_estimate" && metric.measurementPoint == "battery_soc")
     }?.valueForWindow(start, end)
 
-private fun EnergyMetric.hasDrivingNominalEndpoints(start: String?, end: String?): Boolean {
+private const val MIN_NOMINAL_DRIVE_COVERAGE = 0.9
+
+private fun EnergyMetric.hasDrivingNominalEndpoints(start: String?, end: String?): Boolean =
+    drivingNominalEndpointIssue(start, end) == null
+
+private fun EnergyMetric.drivingNominalEndpointIssue(start: String?, end: String?): DriveEnergyIssue? {
+    val invalid = DriveEnergyIssue.ENDPOINTS
     if (source != "telemetry_mqtt" || sourceField != "EnergyRemaining" || timeBasis != "collector_received_at" ||
-        activityEvidence != "continuous_drive_no_charging_with_valid_endpoints") return false
-    val from = energyInstant(start) ?: return false
-    val to = energyInstant(end) ?: return false
-    val first = energyInstant(observedStartAt) ?: return false
-    val last = energyInstant(observedEndAt) ?: return false
-    if (!to.isAfter(from) || !last.isAfter(first) || first.isBefore(from) || last.isAfter(to)) return false
-    fun seconds(a: Instant, b: Instant): Double = java.time.Duration.between(a, b).let { it.seconds + it.nano / 1e9 }
-    return seconds(from, first) <= 30.0 && seconds(last, to) <= 30.0 &&
-        seconds(first, last) >= seconds(from, to) * 0.9
+        activityEvidence != "continuous_drive_no_charging_with_valid_endpoints") return invalid
+    val from = energyInstant(start) ?: return invalid
+    val to = energyInstant(end) ?: return invalid
+    val first = energyInstant(observedStartAt) ?: return invalid
+    val last = energyInstant(observedEndAt) ?: return invalid
+    if (!to.isAfter(from) || !last.isAfter(first) || first.isBefore(from) || last.isAfter(to)) return invalid
+    fun seconds(a: Instant, b: Instant): Double = Duration.between(a, b).let { it.seconds + it.nano / 1e9 }
+    if (seconds(from, first) > 30.0 || seconds(last, to) > 30.0) return invalid
+    return DriveEnergyIssue.COVERAGE.takeIf { seconds(first, last) < seconds(from, to) * MIN_NOMINAL_DRIVE_COVERAGE }
+}
+
+internal enum class DriveEnergyIssue {
+    MISSING_SAMPLES, IDENTITY, CONTRACT_FORMAT, WINDOW, COVERAGE, ENDPOINTS, UNVERIFIED
+}
+
+internal fun DriveDetail.driveEnergyIssue(): DriveEnergyIssue? {
+    if (sourceRecordIdentity.conflicted) return DriveEnergyIssue.IDENTITY
+    if (netEnergyKwh != null) return null
+    val receipt = energyContract
+    val metric = receipt?.netEnergy
+    if (metric?.valueKwh?.isFinite() != true) {
+        val hasPower = positions.orEmpty().any { it.power?.isFinite() == true }
+        val hasSoc = startBatteryLevel != null && endBatteryLevel != null
+        return if (!hasPower && !hasSoc && metric?.coveredEnergyKwh?.isFinite() != true)
+            DriveEnergyIssue.MISSING_SAMPLES else DriveEnergyIssue.UNVERIFIED
+    }
+    if (receipt?.version != 1 || metric.unit != "kWh" || metric.source.isNullOrBlank()) {
+        return DriveEnergyIssue.CONTRACT_FORMAT
+    }
+    if (source != null && metric.source != source) return DriveEnergyIssue.IDENTITY
+    if (!metric.matchesWindow(startDate, endDate)) return DriveEnergyIssue.WINDOW
+    if (metric.method == "energy_remaining_delta" && metric.measurementPoint == "nominal_battery_remaining") {
+        metric.drivingNominalEndpointIssue(startDate, endDate)?.let { return it }
+        if (!metric.fullCoverage()) return DriveEnergyIssue.COVERAGE
+    }
+    if (((metric.method == "drive_power_integral" && metric.measurementPoint == "drive_power") ||
+            (metric.method == "pack_power_integral" && metric.measurementPoint == "battery_terminal")) &&
+        metric.coverageKind == "time" && !metric.validPowerCoverage()) return DriveEnergyIssue.COVERAGE
+    return DriveEnergyIssue.UNVERIFIED
+}
+
+// The archive and Fleet producers use a separate signed kWh field for covered intervals.
+fun DriveData.verifiedCoveredNetEnergy(): EnergyMetric? =
+    coveredNetEnergy.verifiedDriveSubset(source, startDate, endDate, qualityState,
+        sourceRecordIdentity.conflicted, netEnergyKwh,
+        energyContract.forDriveEnergyResolution(source, startDate, endDate) != null)
+
+fun DriveDetail.verifiedCoveredNetEnergy(): EnergyMetric? =
+    coveredNetEnergy.verifiedDriveSubset(source, startDate, endDate, qualityState,
+        sourceRecordIdentity.conflicted, netEnergyKwh,
+        energyContract.forDriveEnergyResolution(source, startDate, endDate) != null)
+
+private fun EnergyMetric?.verifiedDriveSubset(
+    driveSource: String?, driveStart: String?, driveEnd: String?, driveQuality: String?,
+    identityConflict: Boolean, fullEnergy: Double?, hasOtherEnergyContract: Boolean
+): EnergyMetric? {
+    val metric = this ?: return null
+    if (identityConflict || driveQuality == "quarantined" || fullEnergy != null || hasOtherEnergyContract ||
+        metric.unit != "kWh" || metric.source != driveSource) return null
+    val validProducer = when (driveSource) {
+        "telemetry_mqtt" -> metric.method == "pack_power_integral" && metric.measurementPoint == "battery_terminal"
+        "teslamate_archive" -> metric.method == "drive_power_integral" && metric.measurementPoint == "drive_power"
+        else -> false
+    }
+    if (!validProducer || metric.valueKwh?.let { it.isFinite() && abs(it) <= 200.0 } != true) return null
+    val start = energyInstant(driveStart) ?: return null
+    val end = energyInstant(driveEnd) ?: return null
+    if (!end.isAfter(start) || start != energyInstant(metric.startDate) || end != energyInstant(metric.endDate)) return null
+    val window = Duration.between(start, end).let { it.seconds + it.nano / 1e9 }
+    val ratio = metric.coverageRatio?.takeIf { it.isFinite() && it > 0.0 && it < 0.85 } ?: return null
+    val seconds = metric.coverageSeconds?.takeIf { it.isFinite() && it > 0.0 && it < window } ?: return null
+    return metric.takeIf { abs(seconds - window * ratio) <= 0.05 }
 }

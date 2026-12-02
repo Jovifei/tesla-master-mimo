@@ -104,6 +104,7 @@ import androidx.compose.ui.zIndex
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.matelink.R
 import com.matelink.data.api.models.DriveData
+import com.matelink.data.api.models.verifiedCoveredNetEnergy
 import com.matelink.data.api.models.Units
 import com.matelink.data.repository.HISTORY_IDENTITY_UNAVAILABLE
 import com.matelink.domain.model.UnitFormatter
@@ -772,7 +773,9 @@ private fun DriveRowItem(
     val energyPres = drive.historyEnergy(metrics)
     val unavailable = stringResource(R.string.not_available)
 
-    val effText = driveHistoryEfficiencyText(energyPres) ?: unavailable
+    val wholeEfficiency = driveHistoryEfficiencyText(energyPres)
+    val sampledEnergy = if (energyPres.energyKwh == null) drive.verifiedCoveredNetEnergy()?.valueKwh else null
+    val effText = wholeEfficiency ?: sampledEnergy?.let { "≈${visualTripNumber(it, 3)}" } ?: unavailable
     val distText = drive.distance
         ?.takeIf { it.isFinite() && it >= 0.0 }
         ?.let { visualTripNumber(it) } ?: unavailable
@@ -864,10 +867,10 @@ private fun DriveRowItem(
             metrics = listOf(
                 TelemetryMetricSpec(
                     icon = Icons.Default.Eco,
-                    label = stringResource(R.string.efficiency),
+                    label = stringResource(if (sampledEnergy == null) R.string.efficiency else R.string.drive_sampled_energy),
                     value = effText,
                     tint = Color(0xFF10B981),
-                    unit = "kWh/100km".takeIf { effText != unavailable }
+                    unit = if (sampledEnergy != null) "kWh" else "kWh/100km".takeIf { effText != unavailable }
                 ),
                 TelemetryMetricSpec(
                     icon = CustomIcons.SteeringWheel,

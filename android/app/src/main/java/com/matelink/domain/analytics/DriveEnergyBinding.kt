@@ -2,11 +2,14 @@ package com.matelink.domain.analytics
 
 import com.matelink.data.api.models.DriveData
 import com.matelink.data.api.models.DriveDetail
+import com.matelink.data.api.models.DriveOdometerDetails
 import com.matelink.data.api.models.EnergyContract
 import com.matelink.data.api.models.EnergyMetric
 import com.matelink.data.api.models.legacyScalarEnergyAllowed
 import com.matelink.data.api.models.netValueForWindow
 import com.matelink.data.api.models.driveEnergySource
+import com.matelink.data.api.models.forDriveEnergyResolution
+import com.matelink.data.api.models.verifiedCoveredNetEnergy
 import com.matelink.util.parseIsoInstant
 import com.matelink.data.local.entity.DriveSummary
 
@@ -20,9 +23,7 @@ fun DriveDetail.resolveDriveEnergy(
     trimBadging: String? = null,
     capacityBasis: String? = null
 ): ResolvedDriveEnergy {
-    val supplied = energyContract?.takeUnless {
-        it.netEnergy?.quality == "unknown" && it.netEnergy?.reason == "no_verified_driving_net_energy"
-    }
+    val supplied = energyContract.forDriveEnergyResolution(source, startDate, endDate)
     if (supplied != null) {
         val metric = supplied.netEnergy
         val value = netEnergyKwh
@@ -136,6 +137,16 @@ fun DriveDetail.resolveDriveEnergy(
     return ResolvedDriveEnergy(estimate, metric)
 }
 
+internal fun retainVerifiedDriveDistance(
+    received: DriveOdometerDetails?,
+    saved: DriveOdometerDetails?,
+    sameKnownUnit: Boolean
+): DriveOdometerDetails? {
+    if (!sameKnownUnit || received?.distance != null) return received
+    val distance = saved?.distance?.takeIf { it.isFinite() && it >= 0.0 } ?: return received
+    return received?.copy(distance = distance) ?: saved
+}
+
 /** Scalar and JSON evidence are updated together in the same Room upsert. */
 fun DriveSummary.withResolvedDriveEnergy(detail: DriveDetail, resolved: ResolvedDriveEnergy): DriveSummary {
     require(detail.driveId == driveId) { "history_detail_id_mismatch" }
@@ -151,6 +162,7 @@ fun DriveSummary.withResolvedDriveEnergy(detail: DriveDetail, resolved: Resolved
         parseIsoInstant(nextStart) == parseIsoInstant(startDate) &&
         parseIsoInstant(nextEnd) == parseIsoInstant(endDate)
     val priorMetric = current.energyContract?.netEnergy
+    val supplied = detail.energyContract.forDriveEnergyResolution(detail.source, nextStart, nextEnd)
     fun capacityRank(metric: EnergyMetric?): Int = when (metric?.capacityBasis) {
         "api_reported_current_capacity", "provided_capacity" -> 3
         "model_trim_assumption" -> 2
@@ -158,7 +170,7 @@ fun DriveSummary.withResolvedDriveEnergy(detail: DriveDetail, resolved: Resolved
         else -> 0
     }
     // Capacity belongs to this verified source/vehicle; recompute corrected SOC, never carry old kWh.
-    val chosen = if (detail.energyContract == null && resolved.estimate.source == DriveEnergySource.SOC_CAPACITY_ESTIMATE &&
+    val chosen = if (supplied == null && resolved.estimate.source == DriveEnergySource.SOC_CAPACITY_ESTIMATE &&
         sameWindow && rawPrevious.source == detail.source &&
         current.netEnergyKwh != null && priorMetric?.method == "soc_capacity_estimate" &&
         capacityRank(priorMetric) >= capacityRank(resolved.evidence)) {
@@ -168,7 +180,7 @@ fun DriveSummary.withResolvedDriveEnergy(detail: DriveDetail, resolved: Resolved
     val estimate = chosen.estimate
     val oldProof = current.energyContract
     val carried = current.netEnergyKwh?.takeIf { v ->
-        detail.energyContract == null && estimate.energyKwh == null && sameWindow &&
+        supplied == null && estimate.energyKwh == null && sameWindow &&
         oldProof?.netValueForWindow(nextStart, nextEnd) == v &&
         (priorMetric?.method != "soc_capacity_estimate" ||
             ((detail.startBatteryLevel == null || detail.startBatteryLevel == priorMetric?.startSoc) &&
@@ -178,22 +190,29 @@ fun DriveSummary.withResolvedDriveEnergy(detail: DriveDetail, resolved: Resolved
     val verifiedDetailContract = detail.energyContract?.takeIf {
         it.netValueForWindow(nextStart, nextEnd) != null
     }
+    val sampled = detail.verifiedCoveredNetEnergy() ?: current.verifiedCoveredNetEnergy()?.takeIf {
+        detail.coveredNetEnergy == null && supplied == null && estimate.energyKwh == null &&
+            sameWindow && rawPrevious.source == detail.source
+    }
     val proof = when {
         verifiedDetailContract != null -> verifiedDetailContract
         estimate.energyKwh != null -> EnergyContract(netEnergy = chosen.evidence)
         carried != null && oldProof != null -> oldProof
+        sampled != null -> EnergyContract(netEnergy = EnergyMetric(
+            source = detail.source, startDate = nextStart, endDate = nextEnd, reason = "no_verified_driving_net_energy"))
         else -> detail.energyContract ?: EnergyContract(netEnergy = chosen.evidence)
     }
     // Current metadata is a separate scoped display snapshot, never a raw
     // Tesla receipt. Explicit nulls retain genuinely unknown SOC.
     val sameLengthUnit = com.matelink.data.api.models.sameDriveLengthUnit(current.lengthUnit, detail.lengthUnit)
+    val canRetainDistance = sameWindow && rawPrevious.source == detail.source && sameLengthUnit && detail.hasKnownLengthUnit
     val hasTemperatures = detail.outsideTempAvg != null || detail.insideTempAvg != null
     val sameTemperatureUnit = current.temperatureUnit == detail.temperatureUnit
     val presentation = current.copy(
         startDate = nextStart, endDate = nextEnd,
         startAddress = detail.startAddress ?: current.startAddress,
         endAddress = detail.endAddress ?: current.endAddress,
-        odometerDetails = detail.odometerDetails ?: current.odometerDetails.takeIf { sameLengthUnit },
+        odometerDetails = retainVerifiedDriveDistance(detail.odometerDetails, current.odometerDetails, canRetainDistance),
         lengthUnit = detail.lengthUnit,
         durationMin = detail.durationMin ?: current.durationMin,
         durationStr = detail.durationStr ?: current.durationStr,
@@ -215,7 +234,8 @@ fun DriveSummary.withResolvedDriveEnergy(detail: DriveDetail, resolved: Resolved
         endLongitude = detail.endLongitude ?: current.endLongitude,
         source = detail.source ?: rawPrevious.source,
         sourceInstanceId = detail.sourceInstanceId, sourceId = detail.sourceId, sourceRecordId = detail.sourceRecordId,
-        energyConsumedNet = null, consumptionNet = null, energyContract = null
+        energyConsumedNet = null, consumptionNet = null, energyContract = null,
+        coveredNetEnergy = sampled
     )
     val receipt = HistorySummaryEvidenceCodec.withDetail(
         apiEvidence, rawPrevious, proof, detail.energyConsumedNet,
@@ -266,6 +286,7 @@ fun DriveData.asCachedDetail(): DriveDetail = DriveDetail(
     sourceInstanceId = sourceInstanceId, sourceId = sourceId, sourceRecordId = sourceRecordId,
     startLatitude = startLatitude, startLongitude = startLongitude,
     endLatitude = endLatitude, endLongitude = endLongitude, energyContract = energyContract,
+    coveredNetEnergy = coveredNetEnergy,
     lengthUnit = lengthUnit, temperatureUnit = temperatureUnit, speedMetricsSource = speedMetricsSource, speedSampleCount = speedSampleCount
 )
 

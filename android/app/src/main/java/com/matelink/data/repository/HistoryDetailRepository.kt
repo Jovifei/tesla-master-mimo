@@ -99,14 +99,25 @@ class HistoryDetailIdentity private constructor(
 
     fun matches(id: Int, source: String?, instanceId: String?, start: String?, end: String?,
                 sourceId: String? = null, sourceRecordId: String? = null): Boolean {
+        return scopeMismatch(id, source, instanceId, start, end, sourceId, sourceRecordId) == null
+    }
+
+    /** First failed comparison as a fixed diagnostic field name, without any identifiers or times. */
+    internal fun scopeMismatch(id: Int, source: String?, instanceId: String?, start: String?, end: String?,
+                               sourceId: String?, sourceRecordId: String?): String? {
         if (mode == Mode.LEGACY_SELF_HOSTED && !metadataAbsent(source, instanceId, sourceId, sourceRecordId))
-            return false
+            return "legacy_source_metadata"
         val record = resolveSourceRecordIdentity(sourceId, sourceRecordId)
-        return !record.conflicted && recordId == id && sourceKey == source?.trim().orEmpty() &&
-            sourceInstanceKey == instanceId?.trim().orEmpty() &&
-            sourceIdKey == record.value?.trim().orEmpty() &&
-            parseIsoInstant(start)?.toString() == startInstant &&
-            parseIsoInstant(end)?.toString() == endInstant
+        if (record.conflicted) return "source_record_conflict"
+        if (recordId != id) return "record_id"
+        if (sourceKey != source?.trim().orEmpty()) return "source"
+        if (sourceInstanceKey != instanceId?.trim().orEmpty()) return "source_instance"
+        if (sourceIdKey != record.value?.trim().orEmpty()) return "source_record"
+        val startTime = parseIsoInstant(start)?.toString() ?: return "start_time_invalid"
+        if (startTime != startInstant) return "start_instant"
+        val endTime = parseIsoInstant(end)?.toString() ?: return "end_time_invalid"
+        if (endTime != endInstant) return "end_instant"
+        return null
     }
 }
 

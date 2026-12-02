@@ -50,7 +50,8 @@ data class DriveData(
     /** Captured at the response boundary; retained in local receipts, never today's preference. */
     @Json(name = "_matelink_received_temperature_unit") val temperatureUnit: String? = null,
     @Json(name = "speed_metrics_source") val speedMetricsSource: String? = null,
-    @Json(name = "speed_sample_count") val speedSampleCount: Int? = null
+    @Json(name = "speed_sample_count") val speedSampleCount: Int? = null,
+    @Json(name = "covered_net_energy") val coveredNetEnergy: EnergyMetric? = null
 ) {
     val sourceRecordIdentity: SourceRecordIdentity get() = resolveSourceRecordIdentity(sourceId, sourceRecordId)
     val id: Int get() = driveId
@@ -155,7 +156,8 @@ data class DriveDetail(
     @Json(name = "source_record_id") val sourceRecordId: String? = null,
     @Json(name = "_matelink_received_temperature_unit") val temperatureUnit: String? = null,
     @Json(name = "speed_metrics_source") val speedMetricsSource: String? = null,
-    @Json(name = "speed_sample_count") val speedSampleCount: Int? = null
+    @Json(name = "speed_sample_count") val speedSampleCount: Int? = null,
+    @Json(name = "covered_net_energy") val coveredNetEnergy: EnergyMetric? = null
 ) {
     val sourceRecordIdentity: SourceRecordIdentity get() = resolveSourceRecordIdentity(sourceId, sourceRecordId)
     val id: Int get() = driveId

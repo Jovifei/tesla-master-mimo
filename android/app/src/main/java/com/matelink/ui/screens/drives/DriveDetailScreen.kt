@@ -82,6 +82,9 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import kotlin.math.roundToInt
 import com.matelink.R
 import com.matelink.data.api.models.DriveDetail
+import com.matelink.data.api.models.DriveEnergyIssue
+import com.matelink.data.api.models.driveEnergyIssue
+import com.matelink.data.api.models.verifiedCoveredNetEnergy
 import com.matelink.data.api.models.DrivePosition
 import com.matelink.data.api.models.Units
 import com.matelink.data.repository.WeatherPoint
@@ -172,6 +175,7 @@ fun DriveDetailScreen(
                 localArchiveLinkPending = uiState.localArchiveLinkPending &&
                     uiState.historyNoticeLocalCarId?.let { it < 0 } != true,
                 historySyncWarning = uiState.historySyncWarning,
+                showsSavedMeasurements = uiState.showsSavedMeasurements,
                 detail = detail,
                 stats = uiState.stats,
                 units = drivePresentationUnits(detail.lengthUnit, uiState.units),
@@ -197,6 +201,7 @@ fun DriveDetailScreen(
 private fun DriveDetailContent(
     localArchiveLinkPending: Boolean,
     historySyncWarning: String?,
+    showsSavedMeasurements: Boolean,
     detail: DriveDetail,
     stats: DriveDetailStats?,
     units: Units?,
@@ -237,6 +242,10 @@ private fun DriveDetailContent(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         HistoryReadNotices(localArchiveLinkPending, historySyncWarning)
+        if (showsSavedMeasurements) {
+            Text(stringResource(R.string.drive_detail_saved_measurements),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
 
         // Map showing the route
         DriveMapCard(
@@ -376,6 +385,21 @@ private fun DriveDetailContent(
 
                             Text("• 能量来源: $energySourceText", style = MaterialTheme.typography.bodyMedium)
                             Text("• 采样覆盖: $coverageText", style = MaterialTheme.typography.bodyMedium)
+                            val sampled = detail.verifiedCoveredNetEnergy().takeIf { s.energy.energyKwh == null }
+                            if (sampled != null) {
+                                Text(stringResource(R.string.drive_sampled_energy_detail,
+                                    visualTripNumber(checkNotNull(sampled.valueKwh), 3),
+                                    (checkNotNull(sampled.coverageRatio) * 100).roundToInt()),
+                                    style = MaterialTheme.typography.bodyMedium)
+                            } else if (s.energy.energyKwh == null) {
+                                val issue = detail.driveEnergyIssue()
+                                val explanation = when (issue) {
+                                    DriveEnergyIssue.MISSING_SAMPLES -> stringResource(R.string.drive_energy_missing_samples)
+                                    DriveEnergyIssue.COVERAGE -> stringResource(R.string.drive_energy_insufficient_coverage)
+                                    else -> stringResource(R.string.drive_energy_unverified_evidence)
+                                }
+                                Text(explanation, style = MaterialTheme.typography.bodyMedium)
+                            }
                             s.batteryUsed?.let {
                                 Text("• 电池差值: 已用 $it%", style = MaterialTheme.typography.bodyMedium)
                             }
@@ -502,6 +526,7 @@ private fun UnifiedTripCard(
             }
 
             if (stats != null) {
+                val sampled = detail.verifiedCoveredNetEnergy().takeIf { stats.energy.energyKwh == null }
                 HorizontalDivider(
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
                 )
@@ -532,7 +557,7 @@ private fun UnifiedTripCard(
                             horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             Text(
-                                text = stringResource(R.string.efficiency),
+                                text = stringResource(if (sampled == null) R.string.efficiency else R.string.drive_sampled_energy),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1
@@ -550,14 +575,15 @@ private fun UnifiedTripCard(
                             )
                         }
                         Text(
-                            text = stats.energy.efficiencyWhKm?.let { visualTripNumber(it / 10.0) } ?: notAvailableLabel,
+                            text = stats.energy.efficiencyWhKm?.let { visualTripNumber(it / 10.0) }
+                                ?: sampled?.valueKwh?.let { "≈${visualTripNumber(it, 3)}" } ?: notAvailableLabel,
                             style = MaterialTheme.typography.bodyLarge,
                             fontSize = 20.sp,
                             color = Color(0xFF10B981),
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "kWh/100km",
+                            text = if (sampled == null) "kWh/100km" else "kWh",
                             style = MaterialTheme.typography.labelSmall,
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
