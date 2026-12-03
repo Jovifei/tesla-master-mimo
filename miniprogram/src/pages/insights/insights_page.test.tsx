@@ -96,7 +96,13 @@ it.each([true, false])('battery insight fixture=%s labels its source without cha
   }
   const page = await mount('battery')
   expect(page.root.findAllByProps({ className: 'card fixture-data-notice' })).toHaveLength(fixture ? 1 : 0)
-  expect(shown()).toContain(fixture ? '容量与健康为合成测试数据，不使用当前SOC猜测。' : '容量和健康为服务端估算，不使用当前SOC猜测。')
+  const explanation = fixture ? '容量与健康为合成测试数据，不使用当前SOC猜测。' : '容量和健康为服务端估算，不使用当前SOC猜测。'
+  expect(shown()).not.toContain(explanation)
+  expect(shown()).not.toContain('健康比例为服务端估算，缺失时不猜测。')
+  await act(async () => { page.root.findByProps({ ariaLabel: '查看电池与续航说明' }).props.onClick({ stopPropagation: () => {} }) })
+  expect(platform.modal).toHaveBeenLastCalledWith(expect.objectContaining({ content: explanation }))
+  await act(async () => { page.root.findByProps({ ariaLabel: '查看健康与趋势说明' }).props.onClick({ stopPropagation: () => {} }) })
+  expect(platform.modal).toHaveBeenLastCalledWith(expect.objectContaining({ content: '健康比例为服务端估算，缺失时不猜测。' }))
   expect(shown()).toContain(fixture ? '合成容量报告' : '服务端容量报告')
   expect(shown()).toContain(fixture ? '合成测试数据' : 'Fleet')
   expect(page.root.findAllByProps({ className: 'metric' }).some(node => String(node.props.ariaLabel).startsWith(fixture ? '合成健康比例' : '服务端健康比例'))).toBe(true)

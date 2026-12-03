@@ -14,8 +14,23 @@ vi.mock('@tarojs/taro', () => ({ default: {
 vi.mock('../../services/nav_geometry', () => ({ getAppNavGeometry: () => ({ headerTotalHeight: 100 }) }))
 import DailySocTrend from './DailySocTrend'
 
+it.each([
+  { latestSoc: 80.25, change: 0.4, expected: '+0.4' },
+  { latestSoc: 80.25, change: -0.25, expected: '-0.25' },
+  { latestSoc: 0, change: 0, expected: '0' },
+])('preserves SOC precision and labels $expected as percentage points', async ({ latestSoc, change, expected }) => {
+  let tree!: renderer.ReactTestRenderer
+  await act(async () => { tree = renderer.create(<DailySocTrend windowDays={30} loading={false} onWindowChange={() => {}}
+    trend={{ resolution: 'hour', points: [{ date: '2026-11-16T10:00:00Z', day: '2026-11-16', soc: latestSoc }],
+      drivesInWindow: 0, latestSoc, change, unavailableReason: null }} />) })
+  try {
+    expect(tree.root.findByProps({ className: 'dashboard-soc-latest' }).children.join('')).toBe(`${latestSoc}%`)
+    expect(tree.root.findByProps({ className: 'dashboard-soc-caption' }).children.join('')).toBe(`近30天变化 ${expected} 个百分点`)
+  } finally { act(() => tree.unmount()) }
+})
+
 it('preserves real zero, draws gaps across missing hours, and selects actual samples', async () => {
-  Object.values(drawing).forEach(fn => fn.mockClear())
+  Object.values(drawing).filter(vi.isMockFunction).forEach(fn => fn.mockClear())
   const change = vi.fn()
   let tree!: renderer.ReactTestRenderer
   await act(async () => { tree = renderer.create(<DailySocTrend windowDays={7} loading={false} onWindowChange={change}
