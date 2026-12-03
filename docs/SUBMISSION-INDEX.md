@@ -123,3 +123,11 @@
   * 截图留档：[路径或文件名列表]
 * **微信后台状态**：[已上传开发版 / 已设为体验版 / 已提交审核]
 ```
+
+### [v0.7.30] - 2026-12-03
+
+- 微信开发版。源码 `3b5e9fe237dfe4761b0dcf5dd59eacfcb7f0c309`，来源分支 `修复/小程序-20261203-原始需求逐页验收`，构建 `ead3bf7a3b3b`。
+- 生产包清单 SHA-256 `8f53f223604b4fa5196e675af39b99886ce9e75d9d4e9ef9b200e75e597b0fdf`。生产 API 为 `https://api.teslalink.joviluma.com/`，包根目录为 `dist/`，AppID 为 `wxc84899ab6146f1be`。
+- 主包 1,587,174 B，总包 11,877,759 B，分包 vehicle-assets-1 1,739,961 B、vehicle-assets-2 1,733,748 B、vehicle-assets-3 1,790,693 B、vehicle-assets-4 1,708,751 B、vehicle-assets-5 1,770,298 B、vehicle-assets-6 1,547,134 B。
+- 类型、资源、105 个测试文件和 1663 项测试均通过。同源码合成数据包在微信开发者工具打开 42 个入口，核对电量点选、路线图和充电点选，控制台错误 0。关键截图为 `soc-30-touch.png`、`drive-map.png` 和 `charge-power-touch.png`。
+- 微信开发者工具于 2026-12-03T21:40:44.737725+08:00 返回上传成功。同一生产产物生成预览二维码。安卓和 iPhone 的实际扫码结果单独登记。
