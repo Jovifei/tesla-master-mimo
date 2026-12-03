@@ -148,6 +148,8 @@ export default function ChargesPage() {
   }
   const [selectedEvidence, setSelectedEvidence] = useState<ChargeEvidence | null>(null)
   const [detailReadState, setDetailReadState] = useState<'loading' | 'loaded' | 'failed' | 'unavailable'>('unavailable')
+  const [detailReturned, setDetailReturned] = useState(false)
+  const displayedMapSource = useRef<Charge | null>(null)
   const [curveSampleIndex, setCurveSampleIndex] = useState(0)
   const curveSelectionVersion = useRef(0)
   const selectCurveSample = (index: number) => { curveSelectionVersion.current += 1; setCurveSampleIndex(index) }
@@ -581,12 +583,13 @@ export default function ChargesPage() {
     if (!canonical || canonical.id !== item.id || isHistoryQuarantined(canonical) || isHistoryQuarantined(item)) return
     let ticket: { isCurrent(): boolean }
     try { ticket = scopeGate.current.begin('detail') } catch { return }
-    if (ticket.isCurrent()) { setSelected(canonical); setSelectedEvidence(null); setDetailReadState('loading'); setMapFailed(false); setCurveSampleIndex(0) }
+    if (ticket.isCurrent()) { setSelected(canonical); setSelectedEvidence(null); setDetailReadState('loading'); setDetailReturned(false); setMapFailed(false); setCurveSampleIndex(0) }
     const selectionVersion = curveSelectionVersion.current
     try {
       if (!verifiedCarRef.current || car.remoteVerified === false) { if (ticket.isCurrent()) setDetailReadState('unavailable'); return }
       const evidence = await analysisApi.getChargeEvidence(car, item.id, { isCurrent: ticket.isCurrent })
       const detail = evidence.charge
+      if (ticket.isCurrent()) { setDetailReturned(true); setMapFailed(false) }
       if (ticket.isCurrent()) setDetailReadState(detail && ['response_samples_only', 'ongoing_response_samples_only', 'charge_sample_limit'].includes(evidence.reason ?? '') ? 'loaded' : 'unavailable')
       if (ticket.isCurrent() && detail) {
         if (!sameHistoryIdentity(canonical, detail)) { setDetailReadState('failed'); setError('充电记录来源信息不一致，请刷新后重试。'); return }
@@ -613,7 +616,10 @@ export default function ChargesPage() {
         if (session?.userId) setCacheWarning(!writeHistoryCache(Taro, historyCacheKey('charges', session.userId, car.stableId, getApiOrigin()), state.items))
       }
     } catch (reason) {
-      if (ticket.isCurrent()) { setDetailReadState('failed'); setError(errorMessage(reason)) }
+      if (ticket.isCurrent()) {
+        if (!(reason instanceof ApiError) || (reason.code !== 'network_error' && (reason.status == null || reason.status < 500))) setDetailReturned(true)
+        setDetailReadState('failed'); setError(errorMessage(reason))
+      }
     }
   }
 
@@ -738,7 +744,20 @@ export default function ChargesPage() {
     }
     return cells
   })()
-  const detailCoordinate = selectedEvidence?.charge ? mapCoordinate(selectedEvidence.charge.latitude, selectedEvidence.charge.longitude) : null
+  // List coordinates stay online only. A returned detail, including an empty location, ends this fallback.
+  const mapSource = selectedEvidence?.charge ?? (!detailReturned ? selected : null)
+  const mapContext = detailContext.current
+  const detailCoordinate = mapSource ? mapCoordinate(mapSource.latitude, mapSource.longitude) : null
+  displayedMapSource.current = mapFailed ? null : mapSource
+  const failCurrentMap = () => {
+    if (!pageVisible.current || !mapContext || detailContext.current !== mapContext || displayedMapSource.current !== mapSource) return
+    try {
+      if (mapContext.user !== readAppSession(Taro)?.userId || mapContext.generation !== getApiSessionGeneration() ||
+          mapContext.origin !== getApiOrigin() || mapContext.uid !== carRef.current?.stableId) return
+      displayedMapSource.current = null
+      setMapFailed(true)
+    } catch { /* A retired session cannot change the current native map. */ }
+  }
   const sampleStats = (key: 'powerKw' | 'voltageV' | 'currentA' | 'temperatureC' | 'acInputCurrentA' | 'packVoltageV' | 'packCurrentA') => {
     const values = (selectedEvidence?.points ?? []).map(point => point[key]).filter((value): value is number => value != null && Number.isFinite(value))
     return { max: values.length ? Math.max(...values) : null, min: values.length ? Math.min(...values) : null,
@@ -972,7 +991,7 @@ export default function ChargesPage() {
             </View> : null}
           </View>
           {detailCoordinate ? <View className="card charge-detail-map-card"><Text className="section-title">充电地点</Text>
-            {mapFailed ? <Text className="muted">地图暂时无法载入</Text> : <TaroMap className="charge-detail-map" latitude={detailCoordinate.latitude} longitude={detailCoordinate.longitude} scale={15} showLocation={false} markers={[{ id: 1, ...detailCoordinate, iconPath: '/assets/tabs/energy-selected.png', width: 24, height: 24 }]} onError={() => setMapFailed(true)} />}
+            {mapFailed ? <Text className="muted">地图暂时无法载入</Text> : <TaroMap key={detailReturned ? 'detail-location' : 'list-location'} className="charge-detail-map" latitude={detailCoordinate.latitude} longitude={detailCoordinate.longitude} scale={15} showLocation={false} markers={[{ id: 1, ...detailCoordinate, iconPath: '/assets/tabs/energy-selected.png', width: 24, height: 24 }]} onError={failCurrentMap} />}
             </View> : null}
           <View className="card detail-panel">
             <View className="detail-tabs history-date-chips">
