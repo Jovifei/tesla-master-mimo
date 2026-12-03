@@ -6,6 +6,125 @@ vi.mock('@tarojs/taro', () => ({ default: { request: platform.request,
   removeStorageSync: (key: string) => platform.values.delete(key), getStorageInfoSync: () => ({ keys: [...platform.values.keys()] }) } }))
 const response = (data: unknown) => ({ statusCode: 200, data: { data }, header: {} })
 const session = (userId: string) => ({ apiOrigin: 'https://api.example.test', accessToken: `fixture-${userId}`, refreshToken: null, expiresAt: null, userId, linkRequired: false })
+const sensorStart = '2026-10-14T00:00:00.000000100Z', sensorEnd = '2026-10-14T00:10:00.000000200Z'
+const sensorSample = (field: string, at: string, value: number | null, quality = 'observed') => ({ observed_at: at, field, value, quality,
+  unit: field === 'Soc' ? '%' : field === 'PackVoltage' ? 'V' : 'A', source: 'telemetry_mqtt', time_basis: 'collector_received_at', precision: 'nanosecond', origin: 'drive_sensor_observation' })
+const sensorDrive = (samples: ReturnType<typeof sensorSample>[]) => ({ drive_id: 9, source: 'telemetry_mqtt', quality_state: 'observed', start_date: sensorStart, end_date: sensorEnd,
+  drive_details: [{ date: '2026-10-14T00:01:00Z', latitude: 31, longitude: 121, speed: 10, battery_level: 99 }],
+  drive_sensor_samples: samples, drive_sensor_samples_meta: { window_start: sensorStart, window_end: sensorEnd, source: 'telemetry_mqtt', time_basis: 'collector_received_at', scope: 'same_owner_car_source_completed_drive_window',
+    partial: samples.some(s => s.quality !== 'observed'), reason: null, returned_count: samples.length, rejected_count: 0, conflict_count: samples.filter(s => s.quality === 'conflict').length, cutoff_at: null, missing_channels: [] } })
+
+it('keeps independent sensor instants, zero/signed values and invalid/conflict breaks without changing GPS', async () => {
+  const { car, analysisApi } = await setup()
+  const samples = [sensorSample('Soc', sensorStart, 80), sensorSample('PackCurrent', '2026-10-14T00:00:01Z', 0),
+    sensorSample('PackCurrent', '2026-10-14T00:00:02Z', -12), sensorSample('Soc', '2026-10-14T00:00:03Z', null, 'invalid'),
+    sensorSample('Soc', '2026-10-14T00:00:04Z', null, 'conflict'), sensorSample('Soc', sensorEnd, 79)]
+  platform.request.mockResolvedValueOnce(response({ drive: sensorDrive(samples) }))
+  const result = await analysisApi.getDriveEvidence(car, '9')
+  expect(result.sensorSamples?.map(s => [s.date, s.field, s.value, s.quality])).toEqual(samples.map(s => [s.observed_at, s.field, s.value, s.quality]))
+  expect(result.points).toHaveLength(1)
+  expect(result.points[0].batteryLevel).toBe(99)
+  const { driveSensorPoints } = await import('./analysis_api')
+  expect(driveSensorPoints(result, 'Soc').map(s => s.value)).toEqual([80, null, null, 79])
+  expect(driveSensorPoints(result, 'PackCurrent').map(s => s.value)).toEqual([0, -12])
+  expect(result.points.every(s => s.powerKw === null)).toBe(true)
+})
+it.each([
+  (d: any) => { d.drive_sensor_samples[0].observed_at = '2026-10-14T00:00:00.000000099Z' },
+  (d: any) => { d.drive_sensor_samples[0].observed_at = '2026-10-14T00:10:00.000000201Z' },
+  (d: any) => { d.drive_sensor_samples[0].unit = 'kW' },
+  (d: any) => { d.drive_sensor_samples[0].value = Infinity },
+  (d: any) => { d.drive_sensor_samples[0].source = 'other' },
+  (d: any) => { d.drive_sensor_samples[0].origin = 'soc_observation' },
+  (d: any) => { d.drive_sensor_samples_meta.returned_count = 2 },
+  (d: any) => { d.drive_sensor_samples[0].value = 3000.001 },
+  (d: any) => { d.drive_sensor_samples[0].value = -3000.001 },
+  (d: any) => { d.drive_sensor_samples[0].quality = 'derived' },
+  (d: any) => { d.drive_sensor_samples[0].reason = 'unsafe\nreason' },
+  (d: any) => { d.drive_sensor_samples[0].owner_id = 'other' },
+  (d: any) => { d.drive_sensor_samples_meta.source = 'other' },
+  (d: any) => { d.drive_sensor_samples_meta.time_basis = 'vehicle_time' },
+  (d: any) => { d.drive_sensor_samples_meta.scope = 'all_history' },
+  (d: any) => { d.drive_sensor_samples_meta.window_end = '2026-10-14T00:10:00.000000201Z' },
+  (d: any) => { d.drive_sensor_samples[0].precision = 'microsecond' },
+  (d: any) => { d.drive_sensor_samples[0].quality = 'invalid'; d.drive_sensor_samples[0].value = null },
+  (d: any) => { d.drive_sensor_samples.push(d.drive_sensor_samples[0]); d.drive_sensor_samples_meta.returned_count = 2 },
+  (d: any) => { d.drive_sensor_samples = Array(20_001).fill(d.drive_sensor_samples[0]); d.drive_sensor_samples_meta.returned_count = 20_001 },
+])('isolates malformed sensor evidence from valid GPS', async mutate => {
+  const { car, analysisApi } = await setup(), data = sensorDrive([sensorSample('PackCurrent', sensorStart, 1)])
+  mutate(data)
+  platform.request.mockResolvedValueOnce(response({ drive: data }))
+  const result = await analysisApi.getDriveEvidence(car, '9')
+  expect(result.points).toHaveLength(1)
+  expect(result.sensorSamples).toEqual([])
+  expect(result.sensorReason).toBe('invalid_drive_sensor_evidence')
+})
+it('admits hardware range boundaries and preserves sensor evidence even without GPS samples', async () => {
+  const { car, analysisApi } = await setup()
+  const samples = [sensorSample('Soc', sensorStart, 100), sensorSample('PackVoltage', sensorStart, 1500), sensorSample('PackCurrent', sensorStart, -3000),
+    sensorSample('PackCurrent', sensorEnd, 3000)]
+  const data: any = sensorDrive(samples); delete data.drive_details
+  platform.request.mockResolvedValueOnce(response({ drive: data }))
+  const result = await analysisApi.getDriveEvidence(car, '9')
+  expect(result.points).toEqual([])
+  expect(result.sensorSamples?.map(s => s.value)).toEqual([100, 1500, -3000, 3000])
+})
+it('keeps precise GPS and sensor windows identical at both inclusive boundaries', async () => {
+  const { car, analysisApi } = await setup(), data = sensorDrive([])
+  data.drive_details = ['2026-10-14T00:00:00.000000099Z', sensorStart, sensorEnd, '2026-10-14T00:10:00.000000201Z']
+    .map(date => ({ date, latitude: 31, longitude: 121, speed: 10, battery_level: 99 }))
+  platform.request.mockResolvedValueOnce(response({ drive: data }))
+  expect((await analysisApi.getDriveEvidence(car, '9')).points.map(s => s.date)).toEqual([sensorStart, sensorEnd])
+})
+it('keeps old wire compatible and five legacy SOC observations independent of GPS', async () => {
+  const { car, analysisApi } = await setup()
+  const data: any = sensorDrive([]); delete data.drive_sensor_samples; delete data.drive_sensor_samples_meta
+  platform.request.mockResolvedValueOnce(response({ drive: data }))
+  const legacy = await analysisApi.getDriveEvidence(car, '9')
+  const { driveSensorPoints } = await import('./analysis_api')
+  expect(driveSensorPoints(legacy, 'Soc')).toEqual([{ date: data.drive_details[0].date, value: 99 }])
+  const samples = Array.from({ length: 5 }, (_, i) => ({ ...sensorSample('Soc', `2026-10-14T00:00:0${i}Z`, 80 - i), origin: 'soc_observation', precision: 'microsecond' }))
+  samples[0].observed_at = '2026-10-14T00:00:00.000001Z'
+  platform.request.mockResolvedValueOnce(response({ drive: sensorDrive(samples) }))
+  const result = await analysisApi.getDriveEvidence(car, '9')
+  expect(driveSensorPoints(result, 'Soc').map(s => s.date)).toEqual(samples.map(s => s.observed_at))
+  expect(driveSensorPoints(result, 'Soc').map(s => s.value)).toEqual([80, 79, 78, 77, 76])
+})
+it('does not replace an invalid SOC lane with GPS and preserves unsupported archive legacy fields', async () => {
+  const { car, analysisApi } = await setup(), { driveSensorPoints } = await import('./analysis_api')
+  const samples = [sensorSample('Soc', sensorStart, null, 'invalid')]
+  platform.request.mockResolvedValueOnce(response({ drive: sensorDrive(samples) }))
+  expect(driveSensorPoints(await analysisApi.getDriveEvidence(car, '9'), 'Soc')).toEqual([{ date: sensorStart, value: null }])
+  const archive = { ...sensorDrive([]), source: 'teslamate_archive' }
+  archive.drive_sensor_samples_meta.reason = 'unsupported_source' as any
+  platform.request.mockResolvedValueOnce(response({ drive: archive }))
+  const result = await analysisApi.getDriveEvidence(car, '9')
+  expect(result.sensorReason).toBeNull()
+  expect(driveSensorPoints(result, 'Soc')).toEqual([{ date: archive.drive_details[0].date, value: 99 }])
+})
+it.each([
+  { ...sensorSample('Soc', sensorStart, 80), origin: 'soc_observation' },
+  { ...sensorSample('Soc', '2026-10-14T00:00:00.000001Z', 80), precision: 'microsecond' },
+])('rejects mismatched sensor origin and precision while retaining GPS', async sample => {
+  const { car, analysisApi } = await setup()
+  platform.request.mockResolvedValueOnce(response({ drive: sensorDrive([sample]) }))
+  const result = await analysisApi.getDriveEvidence(car, '9')
+  expect(result.sensorSamples).toEqual([])
+  expect(result.sensorReason).toBe('invalid_drive_sensor_evidence')
+  expect(result.points).toHaveLength(1)
+})
+it('accepts paired legacy microseconds and native nanoseconds with omitted trailing zeroes', async () => {
+  const { car, analysisApi } = await setup()
+  const samples = [
+    { ...sensorSample('Soc', '2026-10-14T00:00:00.000001Z', 80), origin: 'soc_observation', precision: 'microsecond' },
+    sensorSample('PackCurrent', '2026-10-14T00:00:01Z', -1),
+    sensorSample('PackVoltage', '2026-10-14T00:00:01.1Z', 380),
+  ]
+  platform.request.mockResolvedValueOnce(response({ drive: sensorDrive(samples) }))
+  const result = await analysisApi.getDriveEvidence(car, '9')
+  expect(result.sensorReason).toBeNull()
+  expect(result.sensorSamples?.map(s => [s.date, s.precision])).toEqual(samples.map(s => [s.observed_at, s.precision]))
+})
 beforeEach(() => { vi.resetModules(); platform.values.clear(); platform.request.mockReset(); vi.stubEnv('TARO_APP_API_BASE_URL', 'https://api.example.test') })
 async function setup() {
   platform.values.set('matelink.wechat.session.v1', session('a'))
@@ -14,6 +133,68 @@ async function setup() {
   const [car] = await matelinkApi.getCars()
   return { car, analysisApi, matelinkApi }
 }
+
+const trendBoundary = (at: string, soc: number, range: number) => ({ soc_percent: soc, soc_position_observed_at: at,
+  soc_position_id: 1, rated_range_km: range, rated_range_source: 'teslamate_drive_start_summary', rated_range_observed_at: null })
+const trendItem = (record: number, at: string, soc = 80, range = 320) => ({ source_instance_id: 'instance', source_vehicle_id: 'vehicle', payload_sha256: 'a'.repeat(64),
+  observation: { source_record_id: `teslamate:drive:${record}`, started_at: at, ended_at: at, start: trendBoundary(at, soc, range), end: null,
+    outside_temp_avg_c: 20, temperature_source: 'teslamate_drive_average' } })
+const trendPage = (items: unknown[], snapshot: number, cursor: string | null) => ({ schema_version: 1, units: { rated_range: 'km', temperature: 'C', soc: 'percent' },
+  snapshot_max_seq: snapshot, complete: cursor === null, next_cursor: cursor, observations: items })
+
+it('reads a fixed paginated source-bound battery evidence snapshot as normalized range, not health', async () => {
+  const { car, analysisApi } = await setup()
+  platform.request.mockResolvedValueOnce(response(trendPage([trendItem(1, '2026-10-14T00:00:00Z')], 2, '1')))
+    .mockResolvedValueOnce(response(trendPage([trendItem(2, '2026-10-15T00:00:00Z', 50)], 2, null)))
+  const result = await analysisApi.getBatteryTrendEvidence(car)
+  expect(result).toEqual([{ date: '2026-10-14T00:00:00Z', normalizedRangeKm: 400 }])
+  expect(platform.request.mock.calls[2][0].url).toContain('cursor=1&snapshot_max_seq=2')
+})
+
+it('rejects changed snapshots, conflicting sources and invalid units without returning partial evidence', async () => {
+  const { car, analysisApi } = await setup()
+  platform.request.mockResolvedValueOnce(response(trendPage([trendItem(1, '2026-10-14T00:00:00Z')], 2, '1')))
+    .mockResolvedValueOnce(response(trendPage([], 3, null)))
+  await expect(analysisApi.getBatteryTrendEvidence(car)).rejects.toMatchObject({ code: 'invalid_api_response' })
+  platform.request.mockResolvedValueOnce(response(trendPage([trendItem(1, '2026-10-14T00:00:00Z'), { ...trendItem(2, '2026-10-15T00:00:00Z'), source_vehicle_id: 'other' }], 2, null)))
+  await expect(analysisApi.getBatteryTrendEvidence(car)).rejects.toMatchObject({ code: 'invalid_api_response' })
+  platform.request.mockResolvedValueOnce(response({ ...trendPage([], 0, null), units: { rated_range: 'mi', temperature: 'C', soc: 'percent' } }))
+  await expect(analysisApi.getBatteryTrendEvidence(car)).rejects.toMatchObject({ code: 'invalid_api_response' })
+})
+
+it('requires matched boundary evidence and temperature before drawing normalized range', async () => {
+  const { car, analysisApi } = await setup()
+  const valid = trendItem(1, '2026-10-14T00:00:00Z')
+  const tooCold = { ...trendItem(2, '2026-10-15T00:00:00Z'), observation: { ...trendItem(2, '2026-10-15T00:00:00Z').observation, outside_temp_avg_c: 10 } }
+  platform.request.mockResolvedValueOnce(response(trendPage([valid, tooCold], 2, null)))
+  await expect(analysisApi.getBatteryTrendEvidence(car)).resolves.toEqual([{ date: '2026-10-14T00:00:00Z', normalizedRangeKm: 400 }])
+  const wrongTime = { ...valid, observation: { ...valid.observation, start: { ...valid.observation.start, soc_position_observed_at: '2026-10-14T00:00:02Z' } } }
+  platform.request.mockResolvedValueOnce(response(trendPage([wrongTime], 1, null)))
+  await expect(analysisApi.getBatteryTrendEvidence(car)).rejects.toMatchObject({ code: 'invalid_api_response' })
+  const fractionalTime = { ...valid, observation: { ...valid.observation, start: { ...valid.observation.start, soc_position_observed_at: '2026-10-14T00:00:01.000001Z' } } }
+  platform.request.mockResolvedValueOnce(response(trendPage([fractionalTime], 1, null)))
+  await expect(analysisApi.getBatteryTrendEvidence(car)).rejects.toMatchObject({ code: 'invalid_api_response' })
+})
+
+it('accepts only ordered, qualified capacity history with its full provenance and distinguishes legacy responses', async () => {
+  const { car, analysisApi } = await setup()
+  const provenance = { unit: 'kWh', source: 'teslamate_archive', method: 'charge_energy_delta_over_soc_delta', quality_state: 'derived', time_basis: 'session_started_at' }
+  platform.request.mockResolvedValueOnce(response({ battery_health: null }))
+  await expect(analysisApi.getBatteryHealth(car)).resolves.toMatchObject({ capacityHistory: { availability: 'unsupported', points: [] } })
+  platform.request.mockResolvedValueOnce(response({ battery_health: null, capacity_history_meta: provenance, capacity_history: [
+    { started_at: '2026-10-15T00:00:00Z', capacity_kwh: 60 }, { started_at: '2026-10-14T00:00:00Z', capacity_kwh: 55 }] }))
+  await expect(analysisApi.getBatteryHealth(car)).resolves.toMatchObject({ capacityHistory: { availability: 'available', points: [
+    { date: '2026-10-14T00:00:00Z', capacityKwh: 55 }, { date: '2026-10-15T00:00:00Z', capacityKwh: 60 }] } })
+  for (const bad of [
+    { capacity_history_meta: { ...provenance, source: 'other' }, capacity_history: [] },
+    { capacity_history_meta: provenance, capacity_history: [{ started_at: '2026-10-15T00:00:00Z', capacity_kwh: 0 }] },
+    { capacity_history_meta: provenance, capacity_history: [{ started_at: '2026-02-30T00:00:00Z', capacity_kwh: 55 }] },
+    { capacity_history_meta: provenance, capacity_history: [{ started_at: '2026-10-14T00:00:00Z', capacity_kwh: 55 }, { started_at: '2026-10-15T00:00:00Z', capacity_kwh: 60 }] },
+  ]) {
+    platform.request.mockResolvedValueOnce(response({ battery_health: null, ...bad }))
+    await expect(analysisApi.getBatteryHealth(car)).rejects.toMatchObject({ code: 'invalid_api_response' })
+  }
+})
 
 it('reads only the actual battery endpoint and retains cloud unsupported data as unknown', async () => {
   const { car, analysisApi } = await setup()
@@ -309,4 +490,116 @@ it('filters and orders charge samples at nanosecond precision inside the record 
     ] } }))
   const result = await analysisApi.getChargeEvidence(car, '3')
   expect(result.points.map(point => point.batteryLevel)).toEqual([2, 3, 4])
+})
+
+it('parses independent MQTT electrical channels at their own valid times and rejects conflicts', async () => {
+  const { car, analysisApi } = await setup()
+  platform.request.mockResolvedValueOnce(response({ charge: { charge_id: 3, source: 'telemetry_mqtt', start_date: '2026-10-14T00:00:00Z', end_date: '2026-10-14T01:00:00Z', charge_details: [
+    { date: '2026-10-14T00:01:00Z', ac_input_current: 0, sample_provenance: { field: 'ChargeAmps', unit: 'A', source: 'telemetry_mqtt', time_basis: 'collector_received_at' } },
+    { date: '2026-10-14T00:02:00Z', pack_voltage: 398.5, sample_provenance: { field: 'PackVoltage', unit: 'V', source: 'telemetry_mqtt', time_basis: 'collector_received_at' } },
+    { date: '2026-10-14T00:03:00Z', pack_current: -12.5, sample_provenance: { field: 'PackCurrent', unit: 'A', source: 'telemetry_mqtt', time_basis: 'collector_received_at' } },
+    { date: '2026-10-14T00:04:00Z', source: 'other', ac_input_current: 999, pack_voltage: 999, pack_current: 999, sample_provenance: { field: 'PackCurrent', unit: 'A', source: 'telemetry_mqtt', time_basis: 'collector_received_at' } },
+    { date: '2026-10-14T00:05:00Z', ac_input_current: -1, pack_voltage: -1, pack_current: 'bad' },
+    { date: '2026-10-14T00:06:00Z', pack_voltage: 350 },
+    { date: '2026-10-14T00:07:00Z', pack_current: 15, sample_conflict: true, sample_provenance: { field: 'PackCurrent', unit: 'A', source: 'telemetry_mqtt', time_basis: 'collector_received_at' } },
+    { date: '2026-10-14T00:08:00Z', pack_voltage: 360, sample_provenance: { field: 'PackVoltage', unit: 'A', source: 'telemetry_mqtt', time_basis: 'collector_received_at' } },
+    { date: '2026-10-14T01:01:00Z', pack_voltage: 999, sample_provenance: { field: 'PackVoltage', unit: 'V', source: 'telemetry_mqtt', time_basis: 'collector_received_at' } },
+  ] } }))
+  const result = await analysisApi.getChargeEvidence(car, '3')
+  expect(result.points).toHaveLength(8)
+  expect(result.points[0]).toMatchObject({ acInputCurrentA: 0, packVoltageV: null, packCurrentA: null, fieldState: { acInputCurrentA: 'reported' } })
+  expect(result.points[1]).toMatchObject({ acInputCurrentA: null, packVoltageV: 398.5, packCurrentA: null })
+  expect(result.points[2]).toMatchObject({ acInputCurrentA: null, packVoltageV: null, packCurrentA: -12.5 })
+  expect(result.points[3]).toMatchObject({ sourceConflict: true, acInputCurrentA: null, packVoltageV: null, packCurrentA: null })
+  expect(result.points[4]).toMatchObject({ acInputCurrentA: null, packVoltageV: null, packCurrentA: null, fieldState: { acInputCurrentA: 'invalid', packVoltageV: 'invalid', packCurrentA: 'invalid' } })
+  expect(result.points[5]).toMatchObject({ packVoltageV: null, fieldState: { packVoltageV: 'invalid' } })
+  expect(result.points[6]).toMatchObject({ packCurrentA: null, sourceConflict: true })
+  expect(result.points[7]).toMatchObject({ packVoltageV: null, fieldState: { packVoltageV: 'invalid' } })
+})
+
+it('uses the new Celsius provenance for outside temperature while preserving legacy units and rejecting conflicts', async () => {
+  const { car, analysisApi } = await setup()
+  platform.request.mockResolvedValueOnce(response({ units: { unit_of_temperature: 'F' }, charge: { charge_id: 3, source: 'telemetry_mqtt', start_date: '2026-10-14T00:00:00Z', end_date: '2026-10-14T01:00:00Z', charge_details: [
+    { date: '2026-10-14T00:01:00Z', outside_temp: 32 },
+    { date: '2026-10-14T00:02:00Z', outside_temp: -4, sample_provenance: { field: 'OutsideTemp', unit: 'C', source: 'telemetry_mqtt', time_basis: 'collector_received_at' } },
+    { date: '2026-10-14T00:03:00Z', outside_temp: 55, sample_provenance: { field: 'OutsideTemp', unit: 'F', source: 'telemetry_mqtt', time_basis: 'collector_received_at' } },
+    { date: '2026-10-14T00:04:00Z', outside_temp: 5, sample_conflict: true, sample_provenance: { field: 'OutsideTemp', unit: 'C', source: 'telemetry_mqtt', time_basis: 'collector_received_at' } },
+  ] } }))
+  const points = (await analysisApi.getChargeEvidence(car, '3')).points
+  expect(points.map(p => p.temperatureC)).toEqual([0, -4, null, null])
+  expect(points[2].fieldState.temperatureC).toBe('invalid')
+  expect(points[3].sourceConflict).toBe(true)
+})
+
+
+it('uses explicit Celsius for stored climate observations and rejects incomplete provenance', async () => {
+  const { car, analysisApi } = await setup()
+  platform.request.mockResolvedValueOnce(response({ units: { unit_of_temperature: 'F' }, charge: { charge_id: 3, source: 'telemetry_mqtt', start_date: '2026-10-14T00:00:00Z', end_date: '2026-10-14T01:00:00Z', charge_details: [
+    { date: '2026-10-14T00:01:00Z', outside_temp: 18.25, outside_temp_source: 'climate_samples', outside_temp_quality: 'stored_observation', outside_temp_time_basis: 'stored_observed_at', outside_temp_unit: 'C' },
+    { date: '2026-10-14T00:02:00Z', outside_temp: 18.25, outside_temp_source: 'climate_samples' },
+    { date: '2026-10-14T00:03:00Z', outside_temp: 18.25, outside_temp_source: 'climate_samples', outside_temp_quality: 'stored_observation', outside_temp_time_basis: 'stored_observed_at', outside_temp_unit: 'F' },
+    { date: '2026-10-14T00:04:00Z', outside_temp: 32 },
+  ] } }))
+  const points = (await analysisApi.getChargeEvidence(car, '3')).points
+  expect(points.map(p => p.temperatureC)).toEqual([18.25, null, null, 0])
+  expect(points[1].fieldState.temperatureC).toBe('invalid')
+})
+
+
+it('breaks only the temperature channel at a conflicting stored sample', async () => {
+  const { car, analysisApi } = await setup()
+  platform.request.mockResolvedValueOnce(response({ charge: { charge_id: 3, source: 'telemetry_mqtt', start_date: '2026-10-14T00:00:00Z', end_date: '2026-10-14T01:00:00Z', charge_details: [
+    { date: '2026-10-14T00:01:00Z', outside_temp_conflict: true, charger_details: { charger_power: 7 } },
+  ] } }))
+  const point = (await analysisApi.getChargeEvidence(car, '3')).points[0]
+  expect(point).toMatchObject({ sourceConflict: false, powerKw: 7, temperatureC: null, fieldState: { powerKw: 'reported', temperatureC: 'invalid' } })
+})
+
+const batteryPackProof = () => ({ version: 1, net_energy: { value_kwh: -0.25, unit: 'kWh', method: 'pack_power_integral', measurement_point: 'battery_terminal',
+  source: 'telemetry_mqtt', source_field: 'PackVoltage*PackCurrent', quality: 'estimated', start_date: sensorStart, end_date: sensorEnd,
+  time_basis: 'collector_received_at', coverage_kind: 'time', coverage_seconds: 550, coverage_ratio: 550 / 600, covered_energy_kwh: -0.25,
+  max_pair_skew_seconds: 2, integration_max_gap_seconds: 5, current_polarity: 'positive_current_charging', calibration_basis: 'same_vehicle_charge_counter_soc',
+  calibration_sample_count: 20, calibration_agreement_ratio: 0.98, calibration_counter_kwh: 1, calibration_integral_ratio: 1,
+  calibration_coverage_seconds: 60, calibration_start_date: '2026-10-13T23:58:00Z', calibration_end_date: '2026-10-13T23:59:00Z' } })
+const batteryPackDrive = () => ({ ...sensorDrive([]), energy_contract: batteryPackProof(),
+  drive_details: [{ date: '2026-10-14T00:01:00.000000001Z', speed: 10, latitude: 31, longitude: 121, power: null },
+    { date: '2026-10-14T00:02:00Z', speed: 20, latitude: 31.1, longitude: 121.1, power: null },
+    { date: '2026-10-14T00:03:00Z', speed: 30, latitude: 31.2, longitude: 121.2, power: null }],
+  battery_power_samples: [
+    { date: '2026-10-14T00:01:00.000000001Z', power_kw: -4, current_observed_at: '2026-10-14T00:01:02.000000001Z', voltage_observed_at: '2026-10-14T00:01:00.000000001Z' },
+    { date: '2026-10-14T00:02:00Z', power_kw: 0, current_observed_at: '2026-10-14T00:02:00Z', voltage_observed_at: '2026-10-14T00:02:00Z' },
+    { date: '2026-10-14T00:03:00Z', power_kw: null, current_observed_at: null, voltage_observed_at: null },
+  ] })
+it('projects qualified pack power only at exact route instants while retaining route and zero/signed samples', async () => {
+  const { car, analysisApi } = await setup(), data = batteryPackDrive()
+  platform.request.mockResolvedValueOnce(response({ drive: data }))
+  const result = await analysisApi.getDriveEvidence(car, '9')
+  expect(result.powerMeasurementPoint).toBe('battery_terminal')
+  const { driveSensorSourceText } = await import('./analysis_api')
+  expect(driveSensorSourceText(result)).toContain('同车充电记录核验方向')
+  expect(driveSensorSourceText(result)).not.toContain('尚未标定')
+  expect(result.drive?.energy).toMatchObject({ energyKwh: -0.25, quality: 'estimated' })
+  expect(result.points.map(point => point.powerKw)).toEqual([-4, 0, null])
+  expect(result.points.map(point => [point.date, point.latitude, point.longitude])).toEqual(data.drive_details.map(point => [point.date, point.latitude, point.longitude]))
+  expect(data.drive_details.every(point => point.power === null)).toBe(true)
+})
+it.each([
+  (d: any) => { d.drive_details[1].power = 0 },
+  (d: any) => { d.energy_contract.net_energy.calibration_agreement_ratio = 0.9 },
+  (d: any) => { d.battery_power_samples[0].date = '2026-10-14T00:01:00.000000002Z' },
+  (d: any) => { d.battery_power_samples[0].current_observed_at = '2026-10-14T00:01:02.000000002Z' },
+  (d: any) => { d.battery_power_samples[0].voltage_observed_at = '2026-10-14T00:00:59.999999999Z' },
+  (d: any) => { d.battery_power_samples[0].current_observed_at = '2026-10-13T23:59:59Z' },
+  (d: any) => { d.battery_power_samples[0].power_kw = Infinity },
+  (d: any) => { d.battery_power_samples[0].owner_id = 'other' },
+  (d: any) => { d.battery_power_samples.push(d.battery_power_samples[0]) },
+  (d: any) => { d.drive_details.push({ ...d.drive_details[0] }) },
+  (d: any) => { d.battery_power_samples = Array(601).fill(d.battery_power_samples[0]) },
+])('refuses mixed, unqualified, skewed, foreign or duplicate battery projection', async mutate => {
+  const { car, analysisApi } = await setup(), data = batteryPackDrive()
+  mutate(data)
+  platform.request.mockResolvedValueOnce(response({ drive: data }))
+  const result = await analysisApi.getDriveEvidence(car, '9')
+  expect(result.powerMeasurementPoint).toBeUndefined()
+  expect(result.points.every(point => point.powerKw === null || point.powerKw === 0)).toBe(true)
 })

@@ -31,6 +31,19 @@ describe('address_display', () => {
     expect(toChineseDisplayAddress('合成街')).toBe('合成街')
   })
 
+  it.each(['未来小区东门', '某某社区便利店'])('preserves standalone named place %s in both route and parked views', name => {
+    expect(parseChineseAddress(name).district).toBeNull()
+    expect(formatParkedAddress(name)).toBe(name)
+    expect(formatRouteAddresses(name, '未知', '未知')).toEqual([name, '未知'])
+    expect(formatRouteAddresses('未知', name, '未知')).toEqual(['未知', name])
+    expect(formatRouteAddresses(name, '人民路', '未知')).toEqual([name, '人民路'])
+  })
+
+  it('keeps district normalization for real administrative context and abbreviated district addresses', () => {
+    expect(formatParkedAddress('浙江省杭州市余杭区仓前街道未来小区东门')).toBe('未来小区东门')
+    expect(formatRouteAddresses('朝阳区望京街道甲广场', '朝阳区望京街道乙广场')).toEqual(['甲广场', '乙广场'])
+  })
+
   it('same district and street omits all prefixes showing detail only', () => {
     const start = '浙江省杭州市余杭区仓前街道重庆鸡公煲(万通中心店)万通中心'
     const end = '浙江省杭州市余杭区仓前街道钱腾云都'

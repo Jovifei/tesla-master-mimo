@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -244,5 +245,256 @@ func TestPostgresHistoryDetailLoadsOnlyTheRequestedFullRoute(t *testing.T) {
 	}
 	if len(row.ArchiveRoute) != 2 || len(row.Route) != 2 {
 		t.Fatalf("detail route = %#v", row)
+	}
+}
+
+// Archive replay must retain every saved field except an eligible coordinate pair.
+func TestArchiveChargeReplayCoordinatesStrictMerge(t *testing.T) {
+	start := time.Date(2026, 11, 28, 1, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	stamp := start.Add(5 * time.Minute)
+	old := telemetrySession{ID: scopedArchiveSessionID("owner-a", 7, "charge", "instance", "vehicle", "record"), PublicID: 42, Kind: "charge", Source: "teslamate_archive", QualityState: "observed", SourceInstanceID: "instance", SourceVehicleID: "vehicle", SourceRecordID: "record", StartAt: start, EndAt: &end, Cost: floatPointer(77), EnergyAdded: floatPointer(9), ChargePoints: []telemetryChargePoint{{ObservedAt: stamp, BatteryLevel: intPointerForHistoryTest(54), ChargerPower: floatPointer(25), EnergyAdded: floatPointer(3)}}}
+	incoming := *cloneTelemetrySession(&old)
+	incoming.Cost = floatPointer(999)
+	incoming.EnergyAdded = floatPointer(999)
+	incoming.ChargePoints[0].ChargerPower = floatPointer(999)
+	proof := []historyImportChargePoint{{Date: stamp.Format(time.RFC3339Nano), Latitude: floatPointer(30.2), Longitude: floatPointer(120.1)}}
+	expected := *cloneTelemetrySession(&old)
+	expected.ChargePoints[0].Latitude = floatPointer(30.2)
+	expected.ChargePoints[0].Longitude = floatPointer(120.1)
+	got := mergeImportedSession(incoming, old, proof)
+	if !reflect.DeepEqual(got, expected) || old.ChargePoints[0].Latitude != nil {
+		t.Fatal("replay changed fields other than coordinates or mutated cached input")
+	}
+	if again := mergeImportedSession(incoming, got, proof); !reflect.DeepEqual(again, got) {
+		t.Fatal("replay not idempotent")
+	}
+	startOld := *cloneTelemetrySession(&old)
+	startOld.ChargePoints[0].ObservedAt = start
+	startIncoming := *cloneTelemetrySession(&startOld)
+	startProof := []historyImportChargePoint{{Date: start.Format(time.RFC3339Nano), Latitude: floatPointer(30.2), Longitude: floatPointer(120.1), BatteryLevel: intPointerForHistoryTest(54), EnergyAdded: floatPointer(3), ChargerPower: floatPointer(25)}}
+	startExpected := *cloneTelemetrySession(&startOld)
+	startExpected.ChargePoints[0].Latitude = floatPointer(30.2)
+	startExpected.ChargePoints[0].Longitude = floatPointer(120.1)
+	if result := mergeImportedSession(startIncoming, startOld, startProof); !reflect.DeepEqual(result, startExpected) {
+		t.Fatal("explicit start time with matching fingerprint rejected")
+	}
+	badProof := append([]historyImportChargePoint(nil), startProof...)
+	badProof[0].ChargerPower = floatPointer(26)
+	if result := mergeImportedSession(startIncoming, startOld, badProof); !reflect.DeepEqual(result, startOld) {
+		t.Fatal("start timestamp fallback matched conflicting metrics")
+	}
+	emptyOld := *cloneTelemetrySession(&startOld)
+	emptyOld.ChargePoints[0].BatteryLevel = nil
+	emptyOld.ChargePoints[0].EnergyAdded = nil
+	emptyOld.ChargePoints[0].ChargerPower = nil
+	emptyIncoming := *cloneTelemetrySession(&emptyOld)
+	emptyProof := append([]historyImportChargePoint(nil), startProof...)
+	emptyProof[0].BatteryLevel = nil
+	emptyProof[0].EnergyAdded = nil
+	emptyProof[0].ChargerPower = nil
+	if result := mergeImportedSession(emptyIncoming, emptyOld, emptyProof); !reflect.DeepEqual(result, emptyOld) {
+		t.Fatal("start timestamp without observed metrics matched")
+	}
+	duplicateConverted := *cloneTelemetrySession(&startIncoming)
+	duplicateConverted.ChargePoints = append(duplicateConverted.ChargePoints, duplicateConverted.ChargePoints[0])
+	if result := mergeImportedSession(duplicateConverted, startOld, startProof); !reflect.DeepEqual(result, startOld) {
+		t.Fatal("duplicate converted timestamp matched")
+	}
+	tests := []struct {
+		name   string
+		mutate func(*telemetrySession, *telemetrySession, *[]historyImportChargePoint)
+	}{
+		{"no proof", func(_, _ *telemetrySession, p *[]historyImportChargePoint) { *p = nil }},
+		{"missing time", func(_, _ *telemetrySession, p *[]historyImportChargePoint) { (*p)[0].Date = "" }},
+		{"malformed time", func(_, _ *telemetrySession, p *[]historyImportChargePoint) { (*p)[0].Date = "broken" }},
+		{"ambiguous cached start", func(_ *telemetrySession, c *telemetrySession, p *[]historyImportChargePoint) {
+			c.ChargePoints[0].ObservedAt = start
+			(*p)[0].Date = start.Format(time.RFC3339Nano)
+		}},
+		{"cached duplicate", func(_ *telemetrySession, c *telemetrySession, _ *[]historyImportChargePoint) {
+			c.ChargePoints = append(c.ChargePoints, c.ChargePoints[0])
+		}},
+		{"incoming duplicate", func(_, _ *telemetrySession, p *[]historyImportChargePoint) { *p = append(*p, (*p)[0]) }},
+		{"partial incoming", func(_, _ *telemetrySession, p *[]historyImportChargePoint) { (*p)[0].Longitude = nil }},
+		{"invalid incoming", func(_, _ *telemetrySession, p *[]historyImportChargePoint) { (*p)[0].Latitude = floatPointer(91) }},
+		{"zero invalid incoming", func(_, _ *telemetrySession, p *[]historyImportChargePoint) {
+			(*p)[0].Latitude = floatPointer(0)
+			(*p)[0].Longitude = floatPointer(0)
+		}},
+		{"partial cached", func(_ *telemetrySession, c *telemetrySession, _ *[]historyImportChargePoint) {
+			c.ChargePoints[0].Latitude = floatPointer(30)
+		}},
+		{"existing cached", func(_ *telemetrySession, c *telemetrySession, _ *[]historyImportChargePoint) {
+			c.ChargePoints[0].Latitude = floatPointer(30)
+			c.ChargePoints[0].Longitude = floatPointer(120)
+		}},
+		{"different identity", func(i, _ *telemetrySession, _ *[]historyImportChargePoint) { i.ID = "other" }},
+		{"different instance", func(i, _ *telemetrySession, _ *[]historyImportChargePoint) { i.SourceInstanceID = "other" }},
+		{"different vehicle", func(i, _ *telemetrySession, _ *[]historyImportChargePoint) { i.SourceVehicleID = "other" }},
+		{"different record", func(i, _ *telemetrySession, _ *[]historyImportChargePoint) { i.SourceRecordID = "other" }},
+		{"different end", func(i, _ *telemetrySession, _ *[]historyImportChargePoint) {
+			other := end.Add(time.Second)
+			i.EndAt = &other
+		}},
+		{"quarantined old", func(_ *telemetrySession, c *telemetrySession, _ *[]historyImportChargePoint) {
+			c.QualityState = "quarantined"
+		}},
+		{"different source", func(i, _ *telemetrySession, _ *[]historyImportChargePoint) { i.Source = "telemetry_mqtt" }},
+		{"different kind", func(i, _ *telemetrySession, _ *[]historyImportChargePoint) { i.Kind = "drive" }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			i := *cloneTelemetrySession(&incoming)
+			c := *cloneTelemetrySession(&old)
+			p := append([]historyImportChargePoint(nil), proof...)
+			tc.mutate(&i, &c, &p)
+			before := *cloneTelemetrySession(&c)
+			if result := mergeImportedSession(i, c, p); !reflect.DeepEqual(result, before) {
+				t.Fatal("unqualified replay changed cached record")
+			}
+		})
+	}
+}
+
+func TestArchiveChargeReplayPreservesUnknownJSONFields(t *testing.T) {
+	raw := []byte(`[{"ObservedAt":"2026-11-28T01:05:00Z","Latitude":null,"Longitude":null,"BatteryLevel":54,"Mystery":{"source":"retain"}},{"ObservedAt":"2026-11-28T01:06:00Z","Latitude":30.1,"Longitude":null,"Extra":[1,2]}]`)
+	var before []telemetryChargePoint
+	if err := json.Unmarshal(raw, &before); err != nil {
+		t.Fatal(err)
+	}
+	after := append([]telemetryChargePoint(nil), before...)
+	after[0].Latitude = floatPointer(30.2)
+	after[0].Longitude = floatPointer(120.1)
+	after[1].Latitude = floatPointer(40)
+	after[1].Longitude = floatPointer(50)
+	patched, changed := patchArchiveChargeCoordinates(raw, before, after)
+	if !changed {
+		t.Fatal("qualified coordinates not patched")
+	}
+	var orig, got []map[string]json.RawMessage
+	if json.Unmarshal(raw, &orig) != nil || json.Unmarshal(patched, &got) != nil {
+		t.Fatal("invalid JSON")
+	}
+	for i := range orig {
+		for key, value := range orig[i] {
+			if i == 0 && (key == "Latitude" || key == "Longitude") {
+				continue
+			}
+			if string(got[i][key]) != string(value) {
+				t.Fatalf("other field changed: row %d key %s", i, key)
+			}
+		}
+	}
+	if string(got[0]["Latitude"]) != "30.2" || string(got[0]["Longitude"]) != "120.1" {
+		t.Fatal("coordinate values missing")
+	}
+}
+
+func TestArchiveChargeReplayPostgresBindingAndExactStart(t *testing.T) {
+	if os.Getenv("MATELINK_TEST_ISOLATED_POSTGRES") != "1" {
+		t.Skip("requires isolated PostgreSQL")
+	}
+	db := boundedHistoryTestStore(t)
+	owner, car := boundedHistoryTestTenant(t, db, "archive-charge-replay")
+	otherOwner, otherCar := boundedHistoryTestTenant(t, db, "archive-charge-other")
+	ctx := context.Background()
+	sourceInstance, sourceVehicle := "synthetic-instance", "synthetic-vehicle"
+	token, binding, err := db.createArchiveBinding(ctx, owner, car, archiveBindingRequest{SourceType: "teslamate", SourceInstanceID: sourceInstance, SourceVehicleID: sourceVehicle})
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard := archiveImportGuard{binding: binding, tokenHash: archiveBindingTokenHash(token)}
+	start := time.Date(2026, 11, 28, 1, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	item := historyImportSession{SessionID: "synthetic-charge", SourceRecordID: "synthetic-record", StartedAt: start.Format(time.RFC3339Nano), EndedAt: end.Format(time.RFC3339Nano), Cost: floatPointer(77), EnergyAdded: floatPointer(9), ChargePoints: []historyImportChargePoint{{Date: start.Format(time.RFC3339Nano), BatteryLevel: intPointerForHistoryTest(54), EnergyAdded: floatPointer(3), ChargerPower: floatPointer(25)}}}
+	request := historyImportRequest{Source: "teslamate", SourceInstanceID: sourceInstance, SourceVehicleID: sourceVehicle, ChunkID: "synthetic-1", Charges: []historyImportSession{item}}
+	service := &telemetryService{store: db}
+	if _, err = service.importBoundHistory(ctx, guard, request); err != nil {
+		t.Fatal(err)
+	}
+	id := scopedArchiveSessionID(owner, car, "charge", sourceInstance, sourceVehicle, item.SourceRecordID)
+	if _, err = db.pool.Exec(ctx, `UPDATE jourvolt_telemetry_sessions SET charge_points_json=jsonb_set(charge_points_json,'{0,Mystery}', '{"extra":true}'::jsonb, true) WHERE id=$1 AND user_id=$2 AND vehicle_id=$3`, id, owner, car); err != nil {
+		t.Fatal(err)
+	}
+	var beforeRow, afterRow, beforePoints, afterPoints []byte
+	get := func(row, points *[]byte) {
+		t.Helper()
+		if err := db.pool.QueryRow(ctx, `SELECT (to_jsonb(s)-'charge_points_json')::text, charge_points_json::text FROM jourvolt_telemetry_sessions s WHERE id=$1 AND user_id=$2 AND vehicle_id=$3`, id, owner, car).Scan(row, points); err != nil {
+			t.Fatal(err)
+		}
+	}
+	get(&beforeRow, &beforePoints)
+	item.Cost = floatPointer(999)
+	item.EnergyAdded = floatPointer(999)
+	item.ChargePoints[0].Latitude = floatPointer(30.2)
+	item.ChargePoints[0].Longitude = floatPointer(120.1)
+	item.ChargePoints = append(item.ChargePoints, historyImportChargePoint{Date: start.Add(15 * time.Minute).Format(time.RFC3339Nano), Latitude: floatPointer(31), Longitude: floatPointer(121)})
+	request.Charges = []historyImportSession{item}
+	if _, err = service.importBoundHistory(ctx, guard, request); err != nil {
+		t.Fatal(err)
+	}
+	get(&afterRow, &afterPoints)
+	if string(beforeRow) != string(afterRow) {
+		t.Fatal("archive replay changed non-coordinate session fields")
+	}
+	var beforeJSON, afterJSON []map[string]json.RawMessage
+	if json.Unmarshal(beforePoints, &beforeJSON) != nil || json.Unmarshal(afterPoints, &afterJSON) != nil || len(beforeJSON) != 1 || len(afterJSON) != 1 {
+		t.Fatal("existing samples changed")
+	}
+	for key, val := range beforeJSON[0] {
+		if key == "Latitude" || key == "Longitude" {
+			continue
+		}
+		if string(afterJSON[0][key]) != string(val) {
+			t.Fatalf("sample field changed: %s", key)
+		}
+	}
+	if string(afterJSON[0]["Latitude"]) != "30.2" || string(afterJSON[0]["Longitude"]) != "120.1" {
+		t.Fatal("explicit exact-start pair not persisted")
+	}
+	if _, err = service.importBoundHistory(ctx, guard, request); err != nil {
+		t.Fatal(err)
+	}
+	var replayRow, replayPoints []byte
+	get(&replayRow, &replayPoints)
+	if string(afterRow) != string(replayRow) || string(afterPoints) != string(replayPoints) {
+		t.Fatal("archive replay not idempotent")
+	}
+	var foreign int
+	if err = db.pool.QueryRow(ctx, `SELECT count(*) FROM jourvolt_telemetry_sessions WHERE user_id=$1 AND vehicle_id=$2 AND id=$3`, otherOwner, otherCar, id).Scan(&foreign); err != nil || foreign != 0 {
+		t.Fatal("cross-owner/vehicle record appeared")
+	}
+}
+
+func TestArchiveChargeReplayMemoryBinding(t *testing.T) {
+	ctx := context.Background()
+	service := newTelemetryServiceForTest("synthetic.example")
+	owner, car := "synthetic-owner", 1
+	scope := archiveBindingRequest{SourceType: "teslamate", SourceInstanceID: "synthetic-instance", SourceVehicleID: "synthetic-vehicle"}
+	token, binding, err := service.memory.createArchiveBinding(ctx, owner, car, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard := archiveImportGuard{binding: binding, tokenHash: archiveBindingTokenHash(token)}
+	start := time.Date(2026, 11, 28, 1, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	item := historyImportSession{SourceRecordID: "synthetic-record", StartedAt: start.Format(time.RFC3339Nano), EndedAt: end.Format(time.RFC3339Nano), ChargePoints: []historyImportChargePoint{{Date: start.Format(time.RFC3339Nano), BatteryLevel: intPointerForHistoryTest(54), EnergyAdded: floatPointer(3), ChargerPower: floatPointer(25)}}}
+	request := historyImportRequest{Source: "teslamate", SourceInstanceID: scope.SourceInstanceID, SourceVehicleID: scope.SourceVehicleID, ChunkID: "synthetic", Charges: []historyImportSession{item}}
+	if _, err = service.importBoundHistory(ctx, guard, request); err != nil {
+		t.Fatal(err)
+	}
+	item.ChargePoints[0].Latitude = floatPointer(30.2)
+	item.ChargePoints[0].Longitude = floatPointer(120.1)
+	request.Charges = []historyImportSession{item}
+	if _, err = service.importBoundHistory(ctx, guard, request); err != nil {
+		t.Fatal(err)
+	}
+	rows := service.memory.sessions(owner, car, "charge")
+	if len(rows) != 1 || len(rows[0].ChargePoints) != 1 || rows[0].ChargePoints[0].Latitude == nil || *rows[0].ChargePoints[0].Latitude != 30.2 {
+		t.Fatal("bound in-memory replay failed")
+	}
+	if len(service.memory.sessions("other-owner", car, "charge")) != 0 || len(service.memory.sessions(owner, car+1, "charge")) != 0 {
+		t.Fatal("cross-scope replay")
 	}
 }

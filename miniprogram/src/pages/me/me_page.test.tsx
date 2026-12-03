@@ -39,6 +39,14 @@ async function mountAccount() {
   await act(async () => { platform.show() }); await flush()
 }
 
+it('keeps the capsule safe area without a large More heading', async () => {
+  await mount()
+  const header = renderer!.root.findByProps({ className: 'compact-page-header' })
+  expect(parseFloat(header.props.style.minHeight)).toBeGreaterThanOrEqual(88)
+  expect(header.findAllByType('text')).toHaveLength(0)
+  expect(visible()).toContain('账号与授权')
+})
+
 it('keeps fixture account controls separate from real authorization and data-status storage', async () => {
   vi.stubEnv('TARO_APP_MOCK_FIXTURE', 'true')
   vi.stubEnv('TARO_APP_API_BASE_URL', 'https://fixture.invalid')

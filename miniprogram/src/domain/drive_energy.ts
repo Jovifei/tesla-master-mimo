@@ -44,10 +44,34 @@ export function compareEnergyInstants(a: unknown, b: unknown): number | null {
   const first = instant(a), last = instant(b)
   return first && last ? compare(first, last) : null
 }
+export function energyInstantKey(value: unknown): string | null {
+  if (typeof value !== 'string' || !/(?:Z|[+-]\d{2}:\d{2})$/i.test(value)) return null
+  const parsed = instant(value)
+  return parsed ? `${parsed.seconds}:${parsed.nanos}` : null
+}
+export function energySecondsBetween(a: unknown, b: unknown): number | null {
+  const first = instant(a), last = instant(b)
+  return first && last ? elapsed(first, last) : null
+}
 export function sameEnergyInstant(a: unknown, b: unknown): boolean {
   const first = instant(a), last = instant(b)
   return first !== null && last !== null && compare(first, last) === 0
 }
+export function readCoveredDriveEnergy(raw: RawDrive): NonNullable<Drive['coveredEnergy']> | null {
+  const evidence = row(raw.covered_net_energy)
+  const value = number(evidence.value_kwh)
+  const ratio = number(evidence.coverage_ratio)
+  const seconds = number(evidence.coverage_seconds)
+  const window = energySecondsBetween(raw.start_date, raw.end_date)
+  const archive = raw.source === 'teslamate_archive' && evidence.method === 'drive_power_integral' && evidence.measurement_point === 'drive_power'
+  const pack = raw.source === 'telemetry_mqtt' && evidence.method === 'pack_power_integral' && evidence.measurement_point === 'battery_terminal'
+  if (!(archive || pack) || evidence.source !== raw.source || evidence.unit !== 'kWh' || raw.quality_state === 'quarantined' ||
+      value === null || Math.abs(value) > 200 || ratio === null || ratio <= 0 || ratio >= 0.85 ||
+      seconds === null || seconds <= 0 || window === null || window <= 0 || Math.abs(seconds - ratio * window) > 0.05 ||
+      !sameEnergyInstant(evidence.start_date, raw.start_date) || !sameEnergyInstant(evidence.end_date, raw.end_date)) return null
+  return { energyKwh: value, coverageRatio: ratio }
+}
+
 function sameWindow(a: RawDrive, b: RawDrive): boolean {
   return sameEnergyInstant(a.start_date, b.start_date) && sameEnergyInstant(a.end_date, b.end_date)
 }
@@ -57,9 +81,9 @@ function metric(value: unknown): EnergyMetric | null {
   const input = row(value), result: Row = {}
   for (const key of ['unit', 'method', 'measurement_point', 'source', 'source_field', 'quality', 'start_date', 'end_date',
     'observed_start_at', 'observed_end_at', 'time_basis', 'coverage_kind', 'activity_evidence', 'capacity_basis',
-    'capacity_source_field', 'capacity_model', 'capacity_trim']) if (own(input, key)) result[key] = text(input[key])
+    'capacity_source_field', 'capacity_model', 'capacity_trim', 'current_polarity', 'calibration_basis', 'calibration_start_date', 'calibration_end_date']) if (own(input, key)) result[key] = text(input[key])
   for (const key of ['value_kwh', 'coverage_seconds', 'coverage_ratio', 'covered_energy_kwh', 'capacity_kwh',
-    'calculation_version', 'start_soc', 'end_soc']) if (own(input, key)) result[key] = number(input[key])
+    'calculation_version', 'start_soc', 'end_soc', 'max_pair_skew_seconds', 'integration_max_gap_seconds', 'calibration_sample_count', 'calibration_agreement_ratio', 'calibration_counter_kwh', 'calibration_integral_ratio', 'calibration_coverage_seconds']) if (own(input, key)) result[key] = number(input[key])
   if (own(input, 'reason')) result.reason = reason(input.reason)
   return result as EnergyMetric
 }
@@ -90,6 +114,31 @@ function qualified(metric: EnergyMetric | null | undefined, start: unknown, end:
     case 'api_reported_net': valid = metric.quality === 'reported' && metric.measurement_point === 'reported_net'; break
     case 'drive_power_integral': valid = metric.quality === 'estimated' && metric.measurement_point === 'drive_power' &&
       metric.coverage_kind === 'time' && ratio !== null && ratio >= 0.85 && ratio <= 1 + 1e-6; break
+    case 'pack_power_integral': {
+      const calibrationStart = instant(metric.calibration_start_date), calibrationEnd = instant(metric.calibration_end_date)
+      const timestamp = (value: unknown) => typeof value === 'string' && /(?:Z|[+-]\d{2}:\d{2})$/i.test(value)
+      const seconds = number(metric.coverage_seconds), covered = number(metric.covered_energy_kwh)
+      const count = number(metric.calibration_sample_count), agreement = number(metric.calibration_agreement_ratio)
+      const counter = number(metric.calibration_counter_kwh), integralRatio = number(metric.calibration_integral_ratio)
+      const calibrationCoverage = number(metric.calibration_coverage_seconds)
+      const windowSeconds = elapsed(first, last), nowMs = Date.now()
+      const now = Number.isFinite(nowMs) ? { seconds: Math.floor(nowMs / 1000), nanos: (nowMs % 1000) * 1e6 } : null
+      const proximity = calibrationStart && calibrationEnd ? Math.max(0, elapsed(calibrationEnd, first), elapsed(last, calibrationStart)) : Infinity
+      valid = metric.unit === 'kWh' && metric.quality === 'estimated' && metric.measurement_point === 'battery_terminal' &&
+        metric.source === 'telemetry_mqtt' && metric.source_field === 'PackVoltage*PackCurrent' && metric.time_basis === 'collector_received_at' &&
+        metric.coverage_kind === 'time' && ratio !== null && ratio >= 0.85 && ratio <= 1 && seconds !== null && seconds > 0 && seconds <= windowSeconds &&
+        Math.abs(ratio - seconds / windowSeconds) <= 1e-6 && covered !== null &&
+        Math.abs(covered - metric.value_kwh!) <= 1e-6 * Math.max(1, Math.abs(covered), Math.abs(metric.value_kwh!)) &&
+        metric.max_pair_skew_seconds === 2 && metric.integration_max_gap_seconds === 5 &&
+        ['positive_current_charging', 'negative_current_charging'].includes(metric.current_polarity ?? '') && metric.calibration_basis === 'same_vehicle_charge_counter_soc' &&
+        count !== null && Number.isSafeInteger(count) && count >= 20 && agreement !== null && agreement >= 0.98 && agreement <= 1 &&
+        counter !== null && counter >= 1 && integralRatio !== null && integralRatio >= 0.75 && integralRatio <= 1.25 &&
+        calibrationCoverage !== null && calibrationCoverage >= 60 && timestamp(start) && timestamp(end) && timestamp(metric.start_date) && timestamp(metric.end_date) &&
+        timestamp(metric.calibration_start_date) && timestamp(metric.calibration_end_date) && !!calibrationStart && !!calibrationEnd &&
+        compare(calibrationEnd, calibrationStart) > 0 && calibrationCoverage <= elapsed(calibrationStart, calibrationEnd) &&
+        !!now && compare(calibrationEnd, now) <= 0 && proximity <= 48 * 3600
+      break
+    }
     case 'energy_remaining_delta': valid = metric.quality === 'estimated' && metric.measurement_point === 'nominal_battery_remaining' &&
       metric.coverage_kind === 'endpoints' && full && nominalEndpoints(metric, first, last); break
     case 'soc_capacity_estimate': {
@@ -168,7 +217,7 @@ function exactFleetMissingNetContract(value: unknown, source: unknown): boolean 
   const optional = new Set(['method', 'measurement_point', 'source_field', 'start_date', 'end_date', 'observed_start_at',
     'observed_end_at', 'time_basis', 'coverage_kind', 'coverage_seconds', 'coverage_ratio', 'covered_energy_kwh',
     'activity_evidence', 'capacity_kwh', 'capacity_basis', 'capacity_source_field', 'capacity_model', 'capacity_trim',
-    'calculation_version', 'start_soc', 'end_soc'])
+    'calculation_version', 'start_soc', 'end_soc', 'max_pair_skew_seconds', 'integration_max_gap_seconds', 'calibration_sample_count', 'calibration_agreement_ratio', 'calibration_counter_kwh', 'calibration_integral_ratio', 'calibration_coverage_seconds'])
   return source === 'telemetry_mqtt' && proof.version === 1 && Object.keys(proof).every(key => key === 'version' || key === 'net_energy') &&
     net.value_kwh === null && net.unit === 'kWh' && net.source === source && net.quality === 'unknown' &&
     net.reason === 'no_verified_driving_net_energy' && Object.keys(net).every(key => required.has(key) || optional.has(key) && net[key] === null)
@@ -223,7 +272,7 @@ function capacity(car?: Car): { value: number; basis: string; field: string; mod
 
 function projection(value: number | null, distance: unknown, evidence: EnergyMetric | null, why: string | null): DriveEnergy {
   const km = number(distance), usable = number(value)
-  const source: DriveEnergy['source'] = usable === null ? 'unavailable' : evidence?.method === 'drive_power_integral' ? 'power_samples' :
+  const source: DriveEnergy['source'] = usable === null ? 'unavailable' : ['drive_power_integral', 'pack_power_integral'].includes(evidence?.method ?? '') ? 'power_samples' :
     evidence?.method === 'energy_remaining_delta' ? 'energy_remaining_delta' : evidence?.method === 'soc_capacity_estimate' ? 'soc_capacity_estimate' : 'api'
   const wh = usable !== null && km !== null && km > 0 ? usable / km * 1000 : null
   const ratio = number(evidence?.coverage_ratio), seconds = number(evidence?.coverage_seconds)
@@ -241,7 +290,8 @@ export function resolveDriveEnergy(raw: RawDrive | DriveEnergyReceipt, car?: Car
     fleetMissingNet = input.fleetMissingNetContract === true && exactFleetMissingNetContract(input.energy_contract, input.source)
     if (!fleetMissingNet) {
       const value = validVersion(proof) && (!input.source || m?.source === input.source) &&
-        ['api_reported_net', 'drive_power_integral', 'energy_remaining_delta', 'soc_capacity_estimate'].includes(m?.method ?? '') ? qualified(m, input.start_date, input.end_date) : null
+        (m?.method !== 'pack_power_integral' || proof.version === 1 && input.source === 'telemetry_mqtt') &&
+        ['api_reported_net', 'drive_power_integral', 'pack_power_integral', 'energy_remaining_delta', 'soc_capacity_estimate'].includes(m?.method ?? '') ? qualified(m, input.start_date, input.end_date) : null
       return projection(value, distance, m, reason(m?.reason) ?? (value === null ? 'unqualified_energy_contract' : null))
     }
   }
@@ -289,6 +339,7 @@ function capacityRank(m: EnergyMetric | null | undefined): number {
 function matchesRetainedEnergy(m: EnergyMetric, receipt: DriveEnergyReceipt, source: string | null): boolean {
   const receiptSource = receipt.source ?? 'legacy_api'
   return m.source === receiptSource && (source ?? 'legacy_api') === receiptSource &&
+    (m.method !== 'pack_power_integral' || receipt.energy_contract?.version === 1 && receiptSource === 'telemetry_mqtt') &&
     qualified(m, receipt.start_date, receipt.end_date) !== null &&
     (m.method !== 'soc_capacity_estimate' ||
       m.start_soc === receipt.battery_details?.start_battery_level && m.end_soc === receipt.battery_details?.end_battery_level)

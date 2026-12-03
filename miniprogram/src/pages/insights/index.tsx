@@ -1,3 +1,4 @@
+import InfoTip from '../../components/InfoTip'
 import { useAppearance } from '../../services/appearance'
 import { Button, Input, Picker, Text, View } from '@tarojs/components'
 import Taro, { useDidHide, useDidShow, useRouter, useUnload } from '@tarojs/taro'
@@ -22,6 +23,7 @@ import MetricValue, { displayNumber } from '../../components/MetricValue'
 import LoadingIndicator from '../../components/LoadingIndicator'
 import SectionHeading from '../../components/SectionHeading'
 import SubpageHeader from '../../components/SubpageHeader'
+import EvidenceCurve from '../../components/EvidenceCurve'
 import { sourceLabel } from '../../domain/data_labels'
 import './index.scss'
 
@@ -43,6 +45,9 @@ export default function InsightsPage() {
   const [cars, setCars] = useState<Car[]>([]), [car, setCar] = useState<Car | null>(null)
   const [drives, setDrives] = useState<Drive[]>([]), [charges, setCharges] = useState<Charge[]>([])
   const [health, setHealth] = useState<Health | null>(null), [healthEvidence, setHealthEvidence] = useState<Evidence | null>(null)
+  const [capacityHistory, setCapacityHistory] = useState<{ availability: 'available' | 'unsupported'; points: { date: string; capacityKwh: number }[] } | null>(null)
+  const [rangeTrend, setRangeTrend] = useState<{ date: string; normalizedRangeKm: number }[]>([])
+  const [capacityPoint, setCapacityPoint] = useState(0), [rangePoint, setRangePoint] = useState(0)
   const [status, setStatus] = useState<CarStatus | null>(null), [currentChargeRaw, setCurrentCharge] = useState<Charge | null>(null)
   const [driveCoverage, setDriveCoverage] = useState<Coverage>(emptyCoverage), [chargeCoverage, setChargeCoverage] = useState<Coverage>(emptyCoverage)
   const [query, setQuery] = useState<HistoryQuery>(emptyHistoryQuery()), [offline, setOffline] = useState(false)
@@ -59,7 +64,7 @@ export default function InsightsPage() {
   const invalidate = () => { epoch.current++; setLoading(false) }
   useDidHide(() => { pageVisible.current = false; invalidate() }); useUnload(() => { pageVisible.current = false; invalidate() })
   const clearDisplay = () => {
-    setCars([]); setCar(null); setDrives([]); setCharges([]); setTrips([]); setSelectedTrip(null); setHealth(null); setHealthEvidence(null)
+    setCars([]); setCar(null); setDrives([]); setCharges([]); setTrips([]); setSelectedTrip(null); setHealth(null); setHealthEvidence(null); setCapacityHistory(null); setRangeTrend([])
     setCurrentCharge(null); setStatus(null); currentCar.current = null; scope.current = null; setEditTrip(null); setChosen([]); setName(''); setCreating(false)
     setDriveCoverage(emptyCoverage); setChargeCoverage(emptyCoverage); setOffline(false)
     displayGeneration.current = null
@@ -99,7 +104,7 @@ export default function InsightsPage() {
     currentCar.current = next; scope.current = nextScope; displayGeneration.current = generation; setCar(next); setOffline(!remote)
     const saved = readManualTrips(Taro, nextScope); setTrips(saved)
     if (changed) { setCreating(params.mode === 'create'); setEditTrip(null); setName(''); setChosen([]); setLegPage(0); setRangeShown(20); setSelectedTrip(saved.find(trip => trip.id === params.tripId) ?? null); setQuery(emptyHistoryQuery()) }
-    setHealth(null); setHealthEvidence(null); setStatus(null); setCurrentCharge(null)
+    setHealth(null); setHealthEvidence(null); setCapacityHistory(null); setRangeTrend([]); setCapacityPoint(0); setRangePoint(0); setStatus(null); setCurrentCharge(null)
     setDriveCoverage({ ...emptyCoverage, reason: remote ? 'loading' : 'cached' }); setChargeCoverage({ ...emptyCoverage, reason: remote ? 'loading' : 'cached' })
     setDrives(readHistoryCache<Drive>(Taro, historyCacheKey('drives', owner.userId, next.stableId, origin)))
     setCharges(readHistoryCache<Charge>(Taro, historyCacheKey('charges', owner.userId, next.stableId, origin)))
@@ -117,8 +122,9 @@ export default function InsightsPage() {
       if (!writeHistoryCache(Taro, historyCacheKey('charges', owner.userId, next.stableId, origin), result.items)) setCacheWarning(true)
     }).catch(reason => { if (valid()) failed.push(message(reason)) }))
     if (kind === 'battery' || kind === 'range') {
-      work.push(analysisApi.getBatteryHealth(next, { isCurrent: valid }).then(result => { if (valid()) { setHealth(result.batteryHealth); setHealthEvidence(result.meta) } }).catch(reason => { if (valid()) failed.push(message(reason)) }))
+      work.push(analysisApi.getBatteryHealth(next, { isCurrent: valid }).then(result => { if (valid()) { setHealth(result.batteryHealth); setHealthEvidence(result.meta); setCapacityHistory(result.capacityHistory) } }).catch(reason => { if (valid()) failed.push(message(reason)) }))
       work.push(matelinkApi.getCarStatus(next.id, next).then(result => { if (valid()) setStatus(result) }).catch(reason => { if (valid()) failed.push(message(reason)) }))
+      if (kind === 'battery' && !MOCK_FIXTURE_ENABLED) work.push(analysisApi.getBatteryTrendEvidence(next, { isCurrent: valid }).then(result => { if (valid()) setRangeTrend(result) }).catch(reason => { if (valid()) failed.push(message(reason)) }))
     }
     if (kind === 'currentCharge') work.push(analysisApi.getCurrentCharge(next, { isCurrent: valid }).then(result => { if (valid()) setCurrentCharge(result) }).catch(reason => { if (valid()) failed.push(message(reason)) }))
     await Promise.all(work)
@@ -204,16 +210,18 @@ export default function InsightsPage() {
       {result.costs.unknownCurrency ? <Text className="muted">{result.costs.unknownCurrency} 条费用币种未知，未并入合计</Text> : null}
     </View>
   }
-  const coverage = (value: Coverage) => <Text className="insight-coverage">{offline ? '本机缓存' : value.complete ? '数据读取完成' : '缓存数据'}</Text>
+  const coverage = (value: Coverage) => !value.complete || offline ? <InfoTip title="统计范围" content={offline ? '当前使用本机缓存，统计仅覆盖已读取的记录。' : '统计仅覆盖已读取的记录。'} /> : null
 
   return <View className={`page insights-page subpage-page ${appearance.className}`}>
     <SubpageHeader title={titles[kind]} subtitle={carName(car)} />
     {MOCK_FIXTURE_ENABLED ? <View className="card fixture-data-notice" style={{ backgroundColor: '#fff7ed', borderColor: '#c2410c' }}><Text className="section-title" style={{ color: '#9a3412', marginBottom: 0 }}>合成测试数据，未连接真实车辆</Text></View> : null}
     {cars.length > 1 ? <Picker mode="selector" range={cars.map(value => carName(value))} value={Math.max(0, cars.findIndex(row => row.stableId === car?.stableId))} onChange={event => { const next = cars[Number(event.detail.value)]; if (next) void load(next) }}><View className="status">切换车辆：{carName(car)}</View></Picker> : null}
-    <View className="insight-top-actions"><Button className="button-secondary insight-refresh" loading={loading} onClick={() => { void load(currentCar.current ?? undefined) }}>刷新数据</Button></View>
+    <View className="insight-top-actions">
+      {cacheWarning ? <Button className="button-secondary insight-refresh insight-cache-info" ariaLabel="查看本地保存提示" onClick={() => { void Taro.showModal({ title: '本地保存提示', content: '数据已读取，本机缓存预算不足，本次未全部保存；已有缓存保留。', showCancel: false }) }}>!</Button> : null}
+      <Button className="button-secondary insight-refresh" loading={loading} onClick={() => { void load(currentCar.current ?? undefined) }}>刷新数据</Button>
+    </View>
     {loading ? <LoadingIndicator label="正在读取所选车辆数据…" compact /> : null}
     {error ? <Text className="error">{error}</Text> : null}
-    {cacheWarning ? <Text className="muted">数据已读取，本机缓存预算不足，本次未全部保存；已有缓存保留。</Text> : null}
     {drives.some(isHistoryIdentityAmbiguous) || charges.some(isHistoryIdentityAmbiguous) ? (
       <View
         className="history-identity-badge"
@@ -240,7 +248,7 @@ export default function InsightsPage() {
 
     {car && kind === 'battery' ? <>
       <View className="card"><SectionHeading icon="battery" title="电池与续航" />
-        <Text className="muted">{MOCK_FIXTURE_ENABLED ? '容量与健康为合成测试数据，不使用当前SOC猜测。' : '容量与健康来自服务端实际报告，不使用当前SOC猜测。'}</Text>
+        <Text className="muted">{MOCK_FIXTURE_ENABLED ? '容量与健康为合成测试数据，不使用当前SOC猜测。' : '容量和健康为服务端估算，不使用当前SOC猜测。'}</Text>
         <View className="metric-grid">
           <MetricValue label="当前容量" value={health?.currentCapacityKwh ?? null} unit="kWh" />
           <MetricValue label="原始容量" value={health?.maxCapacityKwh ?? null} unit="kWh" />
@@ -256,8 +264,13 @@ export default function InsightsPage() {
           <MetricValue label="容量衰减" value={health?.healthPercentage != null ? 100 - health.healthPercentage : null} unit="%" />
           <MetricValue label="额定能耗" value={health?.ratedEfficiencyWhKm != null ? health.ratedEfficiencyWhKm / 10 : null} unit="kWh/100km" />
         </View>
-        <Text className="muted">电池健康仅来自服务端报告，缺失时不猜测。</Text>
+        <Text className="muted">健康比例为服务端估算，缺失时不猜测。</Text>
       </View>
+      <View className="capacity-trend-info"><Button className="capacity-trend-info-button" ariaLabel="查看容量趋势说明" onClick={() => { void Taro.showModal({ title: '容量趋势说明', content: '根据合格充电记录的电量变化和电量百分比变化估算容量。时间为充电开始时间，连线仅连接观测点，期间数值未知；不等同于厂家健康报告。', showCancel: false }) }}>!</Button></View>
+      {capacityHistory?.availability === 'unsupported' ? <View className="card"><Text>当前服务暂未提供容量历史</Text></View> :
+        capacityHistory?.availability === 'available' && capacityHistory.points.length === 0 ? <View className="card"><Text>暂无合格充电容量记录</Text></View> :
+          capacityHistory ? <EvidenceCurve id="battery-capacity-history" title="充电记录估算容量" unit="kWh" points={capacityHistory.points} valueOf={point => point.capacityKwh} selected={capacityPoint} onSelect={setCapacityPoint} isCurrent={() => pageVisible.current} rangeMode="observed" /> : null}
+      {rangeTrend.length ? <EvidenceCurve id="battery-range-trend" title="归一化额定续航趋势" unit="km" points={rangeTrend} valueOf={point => point.normalizedRangeKm} selected={rangePoint} onSelect={setRangePoint} isCurrent={() => pageVisible.current} rangeMode="observed" /> : null}
     </> : null}
     {car && kind === 'range' ? <>
       <View className="card"><SectionHeading icon="route" title="个性化续航" /><MetricValue label="合格能耗与容量估算" value={range.rangeKm} unit="km" />
@@ -292,7 +305,7 @@ export default function InsightsPage() {
         <MetricValue label="配对电池充入量" value={group.energyKwh} unit="kWh" /><MetricValue label="平均每度" value={costAmount(group.perKwh, estimateIn(group.currency))} unit={`${group.currency}/kWh`} /></View>
         <Text className="muted">单位电量费用只用同次充电的费用与合格电池充入量。</Text>
         {estimateIn(group.currency) ? <Text className="muted">≈ 包含按默认电价估算的费用。</Text> : null}
-        <View hidden={costTab !== 'details'}>
+        <View className={`cost-detail-panel${costTab === 'details' ? '' : ' is-panel-hidden'}`}>
         <Text className="section-title">月度明细</Text>{group.months.map(month => <View className="insight-table-row" key={month.month}><Text>{month.month}</Text><Text>{costAmount(month.cost, estimateIn(group.currency, month.month)) ?? '未知'} {group.currency}</Text><Text className="muted">AC {costAmount(month.ac, estimateIn(group.currency, month.month)) ?? '未知'} / DC {costAmount(month.dc, estimateIn(group.currency, month.month)) ?? '未知'} / 模式未知 {costAmount(month.unknownMode, estimateIn(group.currency, month.month)) ?? '无'} {group.currency}</Text></View>)}
         <Text className="section-title">热门充电地点</Text>{group.locations.length ? group.locations.map(location => <View className="insight-table-row" key={location.address}><Text>{location.address}</Text><Text>{costAmount(location.cost, estimateIn(group.currency, undefined, location.address)) ?? '未知'} {group.currency}</Text></View>) : <Text className="muted">未提供地点报告</Text>}
         </View>

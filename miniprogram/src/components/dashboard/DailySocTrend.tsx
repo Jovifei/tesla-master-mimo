@@ -1,8 +1,12 @@
-import { Button, Canvas, Text, View } from '@tarojs/components'
+import { Button, Text, View } from '@tarojs/components'
 import Taro from '@tarojs/taro'
-import { useEffect } from 'react'
+import { useMemo, useState } from 'react'
+import EvidenceCurve from '../EvidenceCurve'
 import DashboardIcon from './DashboardIcon'
-import type { SocDailyTrendResult } from '../../domain/soc_daily_trend'
+import { consecutiveSocDays, consecutiveSocHours, type SocDailyTrendResult } from '../../domain/soc_daily_trend'
+
+const current = () => true
+const valueOf = (point: { soc: number | null }) => point.soc
 
 /**
  * Inline daily battery-level trend on the dashboard. The App entry opens the
@@ -15,66 +19,31 @@ export default function DailySocTrend({
   windowDays,
   loading,
   onWindowChange,
+  notice,
+  timeWindow,
 }: {
   trend: SocDailyTrendResult
   windowDays: 7 | 30
   loading: boolean
   onWindowChange: (days: 7 | 30) => void
+  notice?: string
+  timeWindow?: { start: string; end: string }
 }) {
   const points = trend.points
-  const values = points.map(point => point.soc)
-  const minimum = values.length ? Math.min(...values) : 0
-  const maximum = values.length ? Math.max(...values) : 0
-
-  useEffect(() => {
-    if (values.length === 0) return
-    if (typeof Taro.createCanvasContext !== 'function' || typeof Taro.createSelectorQuery !== 'function') return
-    let cancelled = false
-    Taro.createSelectorQuery()
-      .select('#dashboard-soc-trend-canvas')
-      .boundingClientRect(result => {
-        if (cancelled || !result || Array.isArray(result)) return
-        const width = result.width
-        const height = result.height
-        if (!width || !height) return
-        const padX = 16
-        const padY = 14
-        const context = Taro.createCanvasContext('dashboard-soc-trend-canvas')
-        context.clearRect(0, 0, width, height)
-        const low = Math.max(0, minimum - 4)
-        const high = Math.min(100, Math.max(maximum + 4, low + 8))
-        const span = high - low || 1
-        const first = Date.parse(points[0]!.date)
-        const last = Date.parse(points[points.length - 1]!.date)
-        const x = (time: number) => padX + (last === first ? (width - padX * 2) / 2 : (time - first) / (last - first) * (width - padX * 2))
-        const y = (soc: number) => padY + (high - soc) / span * (height - padY * 2)
-        context.setStrokeStyle('rgba(21,122,134,0.16)')
-        context.setLineWidth(1)
-        context.beginPath()
-        context.moveTo(padX, height - padY)
-        context.lineTo(width - padX, height - padY)
-        context.stroke()
-        context.setStrokeStyle('#157a86')
-        context.setLineWidth(2)
-        context.beginPath()
-        points.forEach((point, index) => {
-          const px = x(Date.parse(point.date))
-          const py = y(point.soc)
-          if (index === 0) context.moveTo(px, py)
-          else context.lineTo(px, py)
-        })
-        context.stroke()
-        context.setFillStyle('#157a86')
-        points.forEach(point => {
-          context.beginPath()
-          context.arc(x(Date.parse(point.date)), y(point.soc), 2.5, 0, Math.PI * 2)
-          context.fill()
-        })
-        context.draw()
-      })
-      .exec()
-    return () => { cancelled = true }
-  }, [points, minimum, maximum])
+  const [selected, setSelected] = useState(0)
+  const chartPoints = useMemo(() => points.flatMap((point, index) => {
+    const previous = points[index - 1]
+    const consecutive = !previous || (trend.resolution === 'hour'
+      ? consecutiveSocHours(previous.date, point.date)
+      : consecutiveSocDays(previous.day, point.day))
+    const currentPoint = { date: point.date, soc: point.soc, originalIndex: index }
+    if (consecutive || !previous) return [currentPoint]
+    const previousTime = Date.parse(previous.date), nextTime = Date.parse(point.date)
+    const gapDate = Number.isFinite(previousTime) && Number.isFinite(nextTime)
+      ? new Date(previousTime + (nextTime - previousTime) / 2).toISOString() : point.date
+    return [{ date: gapDate, soc: null as number | null, originalIndex: -1 }, currentPoint]
+  }), [points, trend.resolution])
+  const chartSelected = Math.max(0, chartPoints.findIndex(point => point.originalIndex === selected))
 
   const change = trend.change
   const changeText = change == null ? null : `${change > 0 ? '+' : ''}${Math.round(change)}%`
@@ -83,32 +52,32 @@ export default function DailySocTrend({
       <View className="dashboard-soc-trend-head">
         <View className="dashboard-soc-trend-title">
           <DashboardIcon name="bolt" tone="primary" />
-          <Text>每日电量趋势</Text>
+          <Text>{trend.resolution === 'hour' ? '电量趋势' : '每日电量趋势'}</Text>
         </View>
         <View className="dashboard-soc-trend-windows">
-          <Button className={`dashboard-soc-window ${windowDays === 7 ? 'active' : ''}`} onClick={() => onWindowChange(7)}>近7天</Button>
-          <Button className={`dashboard-soc-window ${windowDays === 30 ? 'active' : ''}`} onClick={() => onWindowChange(30)}>近30天</Button>
+          <Button className={`dashboard-soc-window dashboard-soc-window-7 ${windowDays === 7 ? 'active' : ''}`} onClick={() => onWindowChange(7)}>近7天</Button>
+          <Button className={`dashboard-soc-window dashboard-soc-window-30 ${windowDays === 30 ? 'active' : ''}`} onClick={() => onWindowChange(30)}>近30天</Button>
+          {notice ? <Button className="dashboard-soc-window" ariaLabel="查看电量数据说明" onClick={event => { event.stopPropagation(); void Taro.showModal({ title: '电量数据', content: notice, showCancel: false }) }}>!</Button> : null}
         </View>
       </View>
       {loading && points.length === 0 ? (
         <Text className="muted dashboard-soc-empty">正在读取电量记录…</Text>
       ) : points.length === 0 ? (
         <Text className="muted dashboard-soc-empty">
-          {trend.unavailableReason === 'no_history_in_window'
-            ? `近${windowDays}天没有已完成行程，暂无每日电量记录。`
-            : '窗口内的行程没有携带可验证的起止电量，未生成曲线。'}
+          {trend.resolution === 'hour' ? '该时间窗未返回通过校验的电量观测，请查看数据说明。' : trend.unavailableReason === 'no_history_in_window'
+            ? `已读取的行程中没有近${windowDays}天的记录。`
+            : '已读取的窗口内行程没有可用的起止电量，未生成曲线。'}
         </Text>
       ) : (
         <>
           <View className="dashboard-soc-summary">
             <Text className="dashboard-soc-latest">{Math.round(trend.latestSoc ?? points[points.length - 1]!.soc)}%</Text>
             <Text className="dashboard-soc-caption">
-              最近记录 · 共 {points.length} 个记录日
-              {changeText ? ` · 窗口变化 ${changeText}` : ''}
+              {changeText ? `近${windowDays}天变化 ${changeText}` : `近${windowDays}天`}
             </Text>
           </View>
-          <Canvas id="dashboard-soc-trend-canvas" canvasId="dashboard-soc-trend-canvas" className="dashboard-soc-canvas" />
-          <Text className="muted dashboard-soc-note">每点为当日最后一次已完成行程结束时的电量；没有记录的日期不补点。</Text>
+          <EvidenceCurve id="dashboard-soc-trend-canvas" title="电量趋势" unit="%" points={chartPoints} valueOf={valueOf}
+            selected={chartSelected} onSelect={index => { const original = chartPoints[index]?.originalIndex; if (original != null && original >= 0) setSelected(original) }} isCurrent={current} timeWindow={timeWindow} />
         </>
       )}
     </View>

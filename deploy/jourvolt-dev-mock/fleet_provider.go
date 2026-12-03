@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,13 +35,14 @@ func (e *fleetAPIError) Unwrap() error {
 }
 
 type fleetProvider struct {
-	store     *store
-	tokens    fleetAccessTokens
-	cipher    *tokenCipher
-	client    *http.Client
-	baseURL   string
-	registrar *teslaPartnerRegistrar
-	telemetry *telemetryService
+	store      *store
+	tokens     fleetAccessTokens
+	cipher     *tokenCipher
+	client     *http.Client
+	baseURL    string
+	registrar  *teslaPartnerRegistrar
+	telemetry  *telemetryService
+	statusGate fleetStatusGate
 }
 
 type teslaVehicleListEnvelope struct {
@@ -282,6 +284,48 @@ func fleetVehicleCoreDataPath(vin string) string {
 // Core and location are independent capabilities. A successful location-only
 // response is not a complete snapshot and must never replace charge/config data.
 func (p *fleetProvider) vehicleData(ctx context.Context, userID, vin string) (teslaVehicleDataEnvelope, bool, error) {
+	if ctx.Value(freshFleetStatusKey{}) == true {
+		return p.fetchVehicleData(ctx, userID, vin)
+	}
+	authorization, err := p.authorizationScope(ctx, userID)
+	if err != nil {
+		return teslaVehicleDataEnvelope{}, false, err
+	}
+	data, permission, err := p.statusGate.do(ctx, userID, vin, authorization, func() (teslaVehicleDataEnvelope, bool, error) {
+		return p.fetchVehicleData(ctx, userID, vin)
+	})
+	if ctx.Err() != nil {
+		return teslaVehicleDataEnvelope{}, false, ctx.Err()
+	}
+	current, tokenErr := p.authorizationScope(ctx, userID)
+	if tokenErr != nil {
+		return teslaVehicleDataEnvelope{}, false, tokenErr
+	}
+	if current != authorization {
+		return teslaVehicleDataEnvelope{}, false, errTeslaUnavailable
+	}
+	return data, permission, err
+}
+
+func (p *fleetProvider) authorizationScope(ctx context.Context, userID string) (string, error) {
+	token, err := p.tokens.accessToken(ctx, userID, "")
+	if err != nil {
+		return "", err
+	}
+	if p.store == nil || p.store.pool == nil {
+		return token, nil
+	}
+	var access, refresh string
+	var updated time.Time
+	err = p.store.pool.QueryRow(ctx, `SELECT access_ciphertext, refresh_ciphertext, updated_at FROM jourvolt_tesla_tokens WHERE user_id=$1`, userID).Scan(&access, &refresh, &updated)
+	if err != nil {
+		return "", err
+	}
+	parts, _ := json.Marshal([]string{token, access, refresh, updated.UTC().Format(time.RFC3339Nano)})
+	return fmt.Sprintf("%x", sha256.Sum256(parts)), nil
+}
+
+func (p *fleetProvider) fetchVehicleData(ctx context.Context, userID, vin string) (teslaVehicleDataEnvelope, bool, error) {
 	var core teslaVehicleDataEnvelope
 	if err := p.get(ctx, userID, fleetVehicleCoreDataPath(vin), &core); err != nil {
 		return teslaVehicleDataEnvelope{}, false, err
@@ -597,6 +641,8 @@ func fleetEndpointLabel(path string) string {
 		return "vehicles"
 	case strings.HasPrefix(path, "/api/1/vehicles/") && strings.Contains(path, "/vehicle_data"):
 		return "vehicle_data"
+	case strings.HasPrefix(path, "/api/1/vehicles/") && strings.HasSuffix(path, "/nearby_charging_sites"):
+		return "nearby_charging_sites"
 	case path == "/api/1/partner_accounts":
 		return "partner_accounts"
 	default:

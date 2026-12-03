@@ -45,11 +45,26 @@ type historyChargePlace struct {
 // record the same physical drive with different timestamps; a shared window is
 // evidence that both records describe that one drive, never a guess by name.
 type historyDriveWindow struct {
+	InstanceID   string
+	VehicleID    string
 	RecordID     string
 	StartAt      time.Time
 	EndAt        time.Time
 	StartAddress string
 	EndAddress   string
+}
+
+type archiveDriveEvidenceKey struct {
+	instance, vehicle, record string
+	start, end                time.Time
+}
+
+func archiveDriveKey(instance, vehicle, record string, start time.Time, end *time.Time) (archiveDriveEvidenceKey, bool) {
+	instance, vehicle, record = strings.TrimSpace(instance), strings.TrimSpace(vehicle), strings.TrimSpace(record)
+	if instance == "" || vehicle == "" || record == "" || start.IsZero() || end == nil || !end.After(start) {
+		return archiveDriveEvidenceKey{}, false
+	}
+	return archiveDriveEvidenceKey{instance, vehicle, record, start.UTC().Truncate(time.Microsecond), end.UTC().Truncate(time.Microsecond)}, true
 }
 
 type historyPlaceIndex struct {
@@ -76,17 +91,25 @@ const historyRouteFirstPointExpr = historyRoutePointsExpr + `->0`
 const historyRouteLastPointExpr = historyRoutePointsExpr + `->(jsonb_array_length(` + historyRoutePointsExpr + `)-1)`
 
 func historyItemText(item map[string]any, key string) string {
-	value, ok := item[key].(string)
-	if !ok {
-		return ""
+	switch value := item[key].(type) {
+	case string:
+		return strings.TrimSpace(value)
+	case *string:
+		if value != nil {
+			return strings.TrimSpace(*value)
+		}
 	}
-	return strings.TrimSpace(value)
+	return ""
 }
 
 func historyItemInteger(item map[string]any, key string) (int, bool) {
 	switch value := item[key].(type) {
 	case int:
 		return value, true
+	case *int:
+		if value != nil {
+			return *value, true
+		}
 	case int64:
 		return int(value), true
 	case float64:
@@ -101,6 +124,11 @@ func historyItemInteger(item map[string]any, key string) (int, bool) {
 
 func historyItemFloat(item map[string]any, key string) (float64, bool) {
 	switch value := item[key].(type) {
+	case *float64:
+		if value == nil || math.IsNaN(*value) || math.IsInf(*value, 0) {
+			return 0, false
+		}
+		return *value, true
 	case float64:
 		if math.IsNaN(value) || math.IsInf(value, 0) {
 			return 0, false
@@ -186,15 +214,19 @@ func driveEvidenceFromPayload(payload string) (driveBatteryEvidence, bool) {
 
 // driveBatteryEvidenceByRecord loads the archive evidence rows that describe
 // drive endpoints: battery level and rated range at start/end.
-func (s *telemetryService) driveBatteryEvidenceByRecord(ctx context.Context, userID string, vehicleID int, recordIDs []string) (map[string]driveBatteryEvidence, error) {
-	result := make(map[string]driveBatteryEvidence, len(recordIDs))
+func (s *telemetryService) driveBatteryEvidenceByRecord(ctx context.Context, userID string, vehicleID int, recordIDs []string) (map[archiveDriveEvidenceKey]driveBatteryEvidence, error) {
+	result := make(map[archiveDriveEvidenceKey]driveBatteryEvidence, len(recordIDs))
 	if len(recordIDs) == 0 {
 		return result, nil
 	}
 	rows, err := s.store.pool.Query(ctx, `
-SELECT source_record_id, payload_json
-FROM jourvolt_battery_trend_evidence
-WHERE user_id=$1 AND vehicle_id=$2 AND source_record_id = ANY($3)
+SELECT e.source_instance_id, e.source_vehicle_id, e.source_record_id, e.started_at, e.ended_at, e.payload_json
+FROM jourvolt_battery_trend_evidence e
+WHERE e.user_id=$1 AND e.vehicle_id=$2 AND e.source_record_id = ANY($3)
+  AND 1 = (SELECT COUNT(*) FROM jourvolt_telemetry_sessions s WHERE s.user_id=e.user_id AND s.vehicle_id=e.vehicle_id
+    AND s.source='teslamate_archive' AND s.kind='drive' AND s.quality_state <> 'quarantined'
+    AND s.source_instance_id=e.source_instance_id AND s.source_vehicle_id=e.source_vehicle_id AND s.source_record_id=e.source_record_id
+    AND s.started_at=e.started_at AND s.ended_at=e.ended_at)
 `, userID, vehicleID, recordIDs)
 	if err != nil {
 		return nil, err
@@ -204,12 +236,27 @@ WHERE user_id=$1 AND vehicle_id=$2 AND source_record_id = ANY($3)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		var recordID, payload string
-		if err := rows.Scan(&recordID, &payload); err != nil {
+		var instance, vehicle, recordID, payload string
+		var start, end time.Time
+		if err := rows.Scan(&instance, &vehicle, &recordID, &start, &end, &payload); err != nil {
 			return nil, err
 		}
-		if evidence, ok := driveEvidenceFromPayload(payload); ok {
-			result[recordID] = evidence
+		key, valid := archiveDriveKey(instance, vehicle, recordID, start, &end)
+		var identity struct {
+			Record string `json:"source_record_id"`
+			Start  string `json:"started_at"`
+			End    string `json:"ended_at"`
+		}
+		if json.Unmarshal([]byte(payload), &identity) != nil {
+			continue
+		}
+		payloadStart, startErr := time.Parse(time.RFC3339Nano, identity.Start)
+		payloadEnd, endErr := time.Parse(time.RFC3339Nano, identity.End)
+		if startErr != nil || endErr != nil || identity.Record != recordID || !payloadStart.UTC().Truncate(time.Microsecond).Equal(start.UTC().Truncate(time.Microsecond)) || !payloadEnd.UTC().Truncate(time.Microsecond).Equal(end.UTC().Truncate(time.Microsecond)) {
+			continue
+		}
+		if evidence, ok := driveEvidenceFromPayload(payload); ok && valid {
+			result[key] = evidence
 		}
 	}
 	return result, rows.Err()
@@ -277,7 +324,7 @@ func (s *telemetryService) historyChargePlacesPostgres(ctx context.Context, user
 	rows, err := s.store.pool.Query(ctx, `
 SELECT address, started_at, COALESCE(ended_at, started_at), energy_added
 FROM jourvolt_telemetry_sessions
-WHERE user_id=$1 AND vehicle_id=$2 AND kind='charge'
+WHERE user_id=$1 AND vehicle_id=$2 AND kind='charge' AND source='teslamate_archive' AND quality_state <> 'quarantined'
   AND address IS NOT NULL AND address <> ''
   AND ended_at IS NOT NULL
 ORDER BY started_at DESC
@@ -310,7 +357,7 @@ LIMIT $3
 
 func (s *telemetryService) historyDriveWindowsPostgres(ctx context.Context, userID string, vehicleID int) ([]historyDriveWindow, error) {
 	rows, err := s.store.pool.Query(ctx, `
-SELECT COALESCE(source_record_id,''), started_at, COALESCE(ended_at, started_at),
+SELECT COALESCE(source_instance_id,''), COALESCE(source_vehicle_id,''), COALESCE(source_record_id,''), started_at, COALESCE(ended_at, started_at),
        COALESCE(start_address,''), COALESCE(end_address,'')
 FROM jourvolt_telemetry_sessions
 WHERE user_id=$1 AND vehicle_id=$2 AND kind='drive' AND source='teslamate_archive'
@@ -329,7 +376,7 @@ LIMIT $3
 			return nil, err
 		}
 		var window historyDriveWindow
-		if err := rows.Scan(&window.RecordID, &window.StartAt, &window.EndAt, &window.StartAddress, &window.EndAddress); err != nil {
+		if err := rows.Scan(&window.InstanceID, &window.VehicleID, &window.RecordID, &window.StartAt, &window.EndAt, &window.StartAddress, &window.EndAddress); err != nil {
 			return nil, err
 		}
 		if !window.EndAt.After(window.StartAt) {
@@ -466,25 +513,16 @@ func (index *historyPlaceIndex) archiveDriveAt(start time.Time, end *time.Time) 
 	if index == nil || end == nil || !end.After(start) {
 		return nil
 	}
-	bestOverlap := time.Duration(0)
 	var best *historyDriveWindow
 	for position := range index.Drives {
 		window := &index.Drives[position]
 		if historyOverlapShare(start, *end, window.StartAt, window.EndAt) < historyChargeOverlapShare {
 			continue
 		}
-		overlapStart := start
-		if window.StartAt.After(overlapStart) {
-			overlapStart = window.StartAt
+		if best != nil {
+			return nil
 		}
-		overlapEnd := *end
-		if window.EndAt.Before(overlapEnd) {
-			overlapEnd = window.EndAt
-		}
-		if overlap := overlapEnd.Sub(overlapStart); overlap > bestOverlap {
-			bestOverlap = overlap
-			best = window
-		}
+		best = window
 	}
 	return best
 }
@@ -592,7 +630,7 @@ func chargeEnergyEstimateContract(item map[string]any, energyKwh float64, source
 	}
 }
 
-func (s *telemetryService) enrichDriveItem(item map[string]any, session telemetrySession, window *historyDriveWindow, evidence map[string]driveBatteryEvidence, places *historyPlaceIndex, capacityKwh float64) {
+func (s *telemetryService) enrichDriveItem(item map[string]any, session telemetrySession, window *historyDriveWindow, evidence map[archiveDriveEvidenceKey]driveBatteryEvidence, places *historyPlaceIndex, capacityKwh float64) {
 	if window != nil {
 		if historyItemText(item, "start_address") == "" && window.StartAddress != "" {
 			item["start_address"] = window.StartAddress
@@ -603,10 +641,18 @@ func (s *telemetryService) enrichDriveItem(item map[string]any, session telemetr
 			item["end_address_inferred"] = true
 		}
 	}
-	found, hasEvidence := evidence[strings.TrimSpace(session.SourceRecordID)]
+	var found driveBatteryEvidence
+	hasEvidence := false
+	if historySourceOf(session) == "teslamate_archive" {
+		if key, ok := archiveDriveKey(session.SourceInstanceID, session.SourceVehicleID, session.SourceRecordID, session.StartAt, session.EndAt); ok {
+			found, hasEvidence = evidence[key]
+		}
+	}
 	evidenceFromMatchedWindow := false
-	if !hasEvidence && window != nil && window.RecordID != "" {
-		found, hasEvidence = evidence[window.RecordID]
+	if !hasEvidence && window != nil && session.EndAt != nil && session.StartAt.UTC().Truncate(time.Microsecond).Equal(window.StartAt.UTC().Truncate(time.Microsecond)) && session.EndAt.UTC().Truncate(time.Microsecond).Equal(window.EndAt.UTC().Truncate(time.Microsecond)) {
+		if key, ok := archiveDriveKey(window.InstanceID, window.VehicleID, window.RecordID, window.StartAt, &window.EndAt); ok {
+			found, hasEvidence = evidence[key]
+		}
 		evidenceFromMatchedWindow = hasEvidence
 	}
 	if hasEvidence {
@@ -692,6 +738,21 @@ func (s *telemetryService) enrichChargeItem(item map[string]any, session telemet
 	}
 	if place.EnergyAdded != nil && !historyHasNumericEnergy(item) {
 		if contract := chargeEnergyEstimateContract(item, *place.EnergyAdded, historySourceOf(session)); contract != nil {
+			if raw := item["energy_contract"]; raw != nil {
+				existing, ok := raw.(map[string]any)
+				if !ok {
+					return
+				}
+				version, valid := historyItemFloat(existing, "version")
+				if !valid || version != 1 {
+					return
+				}
+				for key, value := range existing {
+					if key != "battery_input" {
+						contract[key] = value
+					}
+				}
+			}
 			item["energy_contract"] = contract
 		}
 	}
@@ -725,7 +786,7 @@ func (s *telemetryService) enrichHistorySessions(ctx context.Context, userID str
 		}
 	}
 
-	evidence := map[string]driveBatteryEvidence{}
+	evidence := map[archiveDriveEvidenceKey]driveBatteryEvidence{}
 	windows := make([]*historyDriveWindow, len(sessions))
 	if kind == "drive" {
 		recordIDs := make([]string, 0, len(sessions))
@@ -771,4 +832,6 @@ func (s *telemetryService) enrichHistorySessions(ctx context.Context, userID str
 			s.enrichChargeItem(item, session, places)
 		}
 	}
+	trustedLocations := s.enrichHistoryChargeLocations(enrichCtx, userID, vehicleID, kind, items, sessions)
+	s.enrichHistoryPlaceNames(enrichCtx, userID, vehicleID, kind, items, sessions, trustedLocations)
 }

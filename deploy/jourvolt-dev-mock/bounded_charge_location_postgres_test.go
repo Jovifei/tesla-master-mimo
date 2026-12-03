@@ -53,6 +53,45 @@ func chargeMapJSONForTest(t *testing.T, value map[string]any) (map[string]any, [
 	return decoded, encoded
 }
 
+func TestChargePlaceIndexExcludesOtherOwnersVehiclesAndUntrustedSources(t *testing.T) {
+	requireIsolatedChargeLocationDB(t)
+	db := boundedHistoryTestStore(t)
+	userA, carA := boundedHistoryTestTenant(t, db, "charge-place-a")
+	userB, carB := boundedHistoryTestTenant(t, db, "charge-place-b")
+	base := time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)
+	fixtures := []struct {
+		user                     string
+		car                      int
+		source, quality, address string
+	}{
+		{userA, carA, "teslamate_archive", "observed", "eligible"},
+		{userA, carA, "teslamate_archive", "quarantined", "quarantined"},
+		{userA, carA, "telemetry_mqtt", "observed", "live"},
+		{userB, carB, "teslamate_archive", "observed", "foreign"},
+	}
+	for index, fixture := range fixtures {
+		id := boundedHistoryInsertSession(t, db, fixture.user, fixture.car, "charge", base.Add(time.Duration(index)*time.Hour),
+			fixture.source, fixture.quality, []telemetryRoutePoint{}, "record-"+mustRandomToken(t))
+		if _, err := db.pool.Exec(context.Background(), `UPDATE jourvolt_telemetry_sessions SET address=$1 WHERE user_id=$2 AND vehicle_id=$3 AND public_id=$4`, fixture.address, fixture.user, fixture.car, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	service := &telemetryService{store: db}
+	places, err := service.historyChargePlacesPostgres(context.Background(), userA, carA)
+	if err != nil || len(places) != 1 || places[0].Address != "eligible" || places[0].EnergyAdded == nil {
+		t.Fatalf("unexpected scoped archive place candidates: count=%d err=%v", len(places), err)
+	}
+	for _, scope := range []struct {
+		user string
+		car  int
+	}{{userA, carB}, {userB, carA}} {
+		places, err := service.historyChargePlacesPostgres(context.Background(), scope.user, scope.car)
+		if err != nil || len(places) != 0 {
+			t.Fatalf("cross-scope candidates=%d err=%v", len(places), err)
+		}
+	}
+}
+
 func TestBoundedChargeLocationListDetailAndTenantIsolation(t *testing.T) {
 	requireIsolatedChargeLocationDB(t)
 	db := boundedHistoryTestStore(t)

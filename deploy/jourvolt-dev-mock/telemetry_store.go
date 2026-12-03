@@ -44,6 +44,36 @@ CREATE TABLE IF NOT EXISTS jourvolt_telemetry_event_buffer (
     expires_at TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (event_id, user_id, vehicle_id)
 );
+CREATE TABLE IF NOT EXISTS jourvolt_soc_observations (
+    user_id TEXT NOT NULL REFERENCES jourvolt_users(id) ON DELETE CASCADE,
+    vehicle_id INTEGER NOT NULL REFERENCES jourvolt_vehicles(id) ON DELETE CASCADE,
+    event_id TEXT NOT NULL,
+    observed_at TIMESTAMPTZ NOT NULL,
+    soc_percent DOUBLE PRECISION NOT NULL CHECK (soc_percent >= 0 AND soc_percent <= 100),
+    source TEXT NOT NULL,
+    time_basis TEXT NOT NULL,
+    PRIMARY KEY (user_id, vehicle_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS jourvolt_soc_observations_lookup_idx
+    ON jourvolt_soc_observations(user_id, vehicle_id, observed_at DESC);
+CREATE TABLE IF NOT EXISTS jourvolt_drive_sensor_samples (
+    user_id TEXT NOT NULL REFERENCES jourvolt_users(id) ON DELETE CASCADE,
+    vehicle_id INTEGER NOT NULL REFERENCES jourvolt_vehicles(id) ON DELETE CASCADE,
+    event_id TEXT NOT NULL,
+    field_name TEXT NOT NULL CHECK (field_name IN ('Soc','PackVoltage','PackCurrent')),
+    observed_at TIMESTAMPTZ NOT NULL,
+    observed_at_text TEXT NOT NULL,
+    value DOUBLE PRECISION,
+    unit TEXT NOT NULL,
+    source TEXT NOT NULL,
+    time_basis TEXT NOT NULL,
+    quality TEXT NOT NULL CHECK (quality IN ('observed','invalid')),
+    reason TEXT NOT NULL DEFAULT '',
+    value_hash TEXT NOT NULL,
+    PRIMARY KEY(user_id,vehicle_id,event_id)
+);
+CREATE INDEX IF NOT EXISTS jourvolt_drive_sensor_samples_lookup_idx
+    ON jourvolt_drive_sensor_samples(user_id,vehicle_id,source,observed_at,field_name,event_id);
 -- TeslaMate archives carry per-drive outside temperature only; live MQTT
 -- InsideTemp/OutsideTemp observations are the only cabin-temperature history.
 -- Each accepted observation is recorded once, so the series is bounded by the
@@ -84,6 +114,19 @@ CREATE TABLE IF NOT EXISTS jourvolt_telemetry_pairing (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (user_id, vehicle_id)
 );
+CREATE TABLE IF NOT EXISTS jourvolt_telemetry_control_events (
+    user_id TEXT NOT NULL REFERENCES jourvolt_users(id) ON DELETE CASCADE,
+    vehicle_id INTEGER NOT NULL REFERENCES jourvolt_vehicles(id) ON DELETE CASCADE,
+    event_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    event_name TEXT NOT NULL,
+    topic_state TEXT NOT NULL,
+    event_at TIMESTAMPTZ NOT NULL,
+    ended_at TIMESTAMPTZ,
+    received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, vehicle_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS jourvolt_telemetry_control_events_received_idx ON jourvolt_telemetry_control_events(received_at);
 CREATE TABLE IF NOT EXISTS jourvolt_telemetry_sessions (
     id TEXT PRIMARY KEY,
 	public_id INTEGER NOT NULL DEFAULT nextval('jourvolt_telemetry_session_public_id_seq') UNIQUE,
@@ -247,6 +290,18 @@ func (s *telemetryService) ingestPostgresWithMapping(ctx context.Context, record
 	}
 	accepted := 0
 	for _, ref := range refs {
+		recordedSensor, err := recordDriveSensorObservation(ctx, tx, ref, record)
+		if err != nil {
+			return telemetryPostgresIngestResult{}, err
+		}
+		recordedSOC, err := recordSOCObservation(ctx, tx, ref, record)
+		if err != nil {
+			return telemetryPostgresIngestResult{}, err
+		}
+		recordedObservation := recordedSOC || recordedSensor
+		if recordedObservation {
+			accepted++
+		}
 		valueHash := hashTelemetryValue(record.Value)
 		var previousHash string
 		var previousObservedAt time.Time
@@ -262,9 +317,9 @@ func (s *telemetryService) ingestPostgresWithMapping(ctx context.Context, record
 		safetyField := record.FieldName == "DCChargingEnergyIn" ||
 			record.FieldName == "ACChargingEnergyIn" ||
 			record.FieldName == "ChargerPhases" ||
-			record.FieldName == "FastChargerPresent"
+			record.FieldName == "FastChargerPresent" || isChargeSensorField(record.FieldName)
 		sameTimeSafetyConflict := safetyField && previousErr == nil &&
-			record.ObservedAt.Equal(previousObservedAt) && previousHash != valueHash
+			record.ObservedAt.UTC().Truncate(time.Microsecond).Equal(previousObservedAt.UTC().Truncate(time.Microsecond)) && previousHash != valueHash
 		if previousErr == nil && !record.ObservedAt.After(previousObservedAt) && !sameTimeSafetyConflict {
 			continue
 		}
@@ -284,8 +339,10 @@ RETURNING true`, record.EventID, ref.UserID, ref.VehicleID, record.FieldName, re
 			// The event-buffer insert above is the idempotence fence. The
 			// observation is persisted as a session point, while latest stays
 			// at its original ambiguous timestamp and value.
-			accepted++
-			if err := applyPostgresSessionEvent(ctx, tx, ref, record, s.config.StopDebounce); err != nil {
+			if !recordedObservation {
+				accepted++
+			}
+			if err := applyPostgresSessionEvent(ctx, tx, ref, record, s.config.StopDebounce, isChargeSensorField(record.FieldName)); err != nil {
 				return telemetryPostgresIngestResult{}, err
 			}
 			continue
@@ -305,11 +362,13 @@ WHERE EXCLUDED.observed_at > jourvolt_telemetry_latest.observed_at`, ref.UserID,
 		if commandTag.RowsAffected() == 0 {
 			continue
 		}
-		accepted++
+		if !recordedObservation {
+			accepted++
+		}
 		if err := recordClimateSample(ctx, tx, ref, record); err != nil {
 			return telemetryPostgresIngestResult{}, err
 		}
-		if err := applyPostgresSessionEvent(ctx, tx, ref, record, s.config.StopDebounce); err != nil {
+		if err := applyPostgresSessionEvent(ctx, tx, ref, record, s.config.StopDebounce, false); err != nil {
 			return telemetryPostgresIngestResult{}, err
 		}
 	}
@@ -366,7 +425,7 @@ ON CONFLICT (user_id, vehicle_id, observed_at) DO UPDATE SET
 	return err
 }
 
-func applyPostgresSessionEvent(ctx context.Context, tx pgx.Tx, ref telemetryVehicleRef, record telemetryRecord, debounce time.Duration) error {
+func applyPostgresSessionEvent(ctx context.Context, tx pgx.Tx, ref telemetryVehicleRef, record telemetryRecord, debounce time.Duration, sampleConflict bool) error {
 	rows, err := tx.Query(ctx, `SELECT id, public_id, kind, started_at, ended_at, stop_candidate_at, odometer_start, odometer_end, energy_added, charge_energy_start, charge_energy_field, route_json, charge_points_json, source, quality_state, quality_reason FROM jourvolt_telemetry_sessions WHERE user_id=$1 AND vehicle_id=$2 AND ended_at IS NULL ORDER BY started_at FOR UPDATE`, ref.UserID, ref.VehicleID)
 	if err != nil {
 		return err
@@ -412,7 +471,7 @@ func applyPostgresSessionEvent(ctx context.Context, tx pgx.Tx, ref telemetryVehi
 		return err
 	}
 	machine := newTelemetrySessionMachineFromSnapshot(debounce, snapshot)
-	machine.apply(telemetrySessionEvent{FieldName: record.FieldName, Value: record.Value, ObservedAt: record.ObservedAt, EventID: record.EventID})
+	machine.apply(telemetrySessionEvent{FieldName: record.FieldName, Value: record.Value, ObservedAt: record.ObservedAt, EventID: record.EventID, SampleConflict: sampleConflict})
 	if record.FieldName == "Location" {
 		var point *telemetryRoutePoint
 		if machine.drive != nil && len(machine.drive.Route) > 0 {

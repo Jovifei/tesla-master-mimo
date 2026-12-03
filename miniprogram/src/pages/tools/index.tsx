@@ -1,7 +1,10 @@
+import InfoTip from '../../components/InfoTip'
 import { PresentationPreferences } from '../../components/PresentationControls'
 import { useAppearance } from '../../services/appearance'
 import { Button, Input, Map, Picker, Slider, Switch, Text, View } from '@tarojs/components'
 const APP_MINIPROGRAM_VERSION: string = process.env.TARO_APP_MINIPROGRAM_VERSION ?? '未确认'
+const APP_BUILD_ID: string = process.env.TARO_APP_BUILD_ID ?? ''
+const APP_BUILD_LABEL = APP_BUILD_ID.length === 64 && /^[0-9a-f]{64}$/i.test(APP_BUILD_ID) ? APP_BUILD_ID.slice(0, 12) : ''
 import Taro, { useDidHide, useDidShow, useRouter, useUnload } from '@tarojs/taro'
 import { useRef, useState } from 'react'
 import MetricValue from '../../components/MetricValue'
@@ -33,6 +36,37 @@ import TpmsSettingsPanel from '../../components/TpmsSettingsPanel'
 import AccountManagementPanel from '../../components/AccountManagementPanel'
 import './index.scss'
 
+// Previous notes are retained for traceability; the page uses concise summaries.
+const ABOUT_VERSION_HISTORY = [
+  { version: "0.7.27", summary: "扩大行程路线地图，保留完整地点名称。", previousNotes: "增加地图可用面积，行程和驻车详情保留小区、社区等具体地点名称。" },
+  { version: "0.7.26", summary: "改进电量历史、充电功率和行程地图。", previousNotes: "电量历史的读取说明放在图表帮助入口，已结束充电优先展示采样功率，行程地图加高并在适配失败后重试。由 App 打开时支持返回原 App。" },
+  { version: "0.7.25", summary: "显示可恢复的片段电耗，并加快行程历史打开。", previousNotes: "保存已读取的历史摘要，进入后优先显示本机记录。覆盖不足的行程单列可估算片段及其时间覆盖，不补入整程统计。" },
+  { version: "0.7.24", summary: "恢复有电池采样的行程能耗估算及功率曲线。", previousNotes: "修复实时电压、电流未进入能耗计算的问题；同车充电数据核验方向与量级，保留时间覆盖与估算标识，列表和详情使用一致合同。" },
+  { version: "0.7.23", summary: "重画曲线与坐标，支持点图读数，改进行程地点、充电与返回。", previousNotes: "修复电量历史读取异常；调整本机历史保存、地点补全、地图标记及充电功率显示；说明改为按需查看。历史缺采样的行程能耗继续追踪。" },
+  { version: "0.7.22", summary: "优化深色界面、充电热力图与行程地点展示。", previousNotes: "深色主题与信息密度修正：深色 token 统一（页面头/详情/卡片/列表/输入框）、字号与间距提升、删除覆盖/配对计数与长说明；P1 ①④ 充电热力图改紧凑多月（月份分组、点格看数值）、时间线中文区域优先地址。1213 测试通过。" },
+  { version: "0.7.21", summary: "优化行程和充电摘要、日期与历史记录。", previousNotes: "行程/充电页对齐 App 2.1.91：摘要四指标与范围下拉、行程数/天渐变柱图与四点分页、扇形日期卡；充电按日分组卡片、电量/费用/SOC 右侧聚合与按日充电量热力图。" },
+  { version: "0.7.20", summary: "修复小程序启动空白。", previousNotes: "修复启动空白：补齐 darkmode 必需的 theme.json，重新构建上传。" },
+  { version: "0.7.19", summary: "优化首页、行程和充电页面。", previousNotes: "对齐安卓 2.1.90：首页控制芯片回到车辆卡内并移除混合来源/预约出发，电量趋势改为折叠卡，最近行程四指标胶囊、胎压四列；行程页新增摘要筛选与四图分页；充电页新增按日充电量热力图与筛选；深色图标对比度修正。" },
+  { version: "0.7.18", summary: "调整行程、充电与分析详情分组。", previousNotes: "P1 剩余：行程/充电详情改为单面板标签，分析能耗与洞察费用按概览/明细标签分组。" },
+  { version: "0.7.17", summary: "优化首页车辆、电量与胎压展示。", previousNotes: "首页 P0：车辆与每日电量趋势合并为主仪表，移除首屏地图，最近行程改为单行，里程/位置/温度合并读数面板，胎压改为 2×2。" },
+  { version: "0.7.16", summary: "优化微信账号绑定入口。", previousNotes: "细节收尾：微信已绑定时只保留解绑操作，不再显示重复绑定入口；本版作为体验版发布。" },
+  { version: "0.7.15", summary: "优化深色界面和筛选操作。", previousNotes: "暗色与触控续修：首页车辆控制/附近充电/我的地点与详情卡改用主题变量，日期/距离筛选胶囊加大，账号卡暗色适配。" },
+  { version: "0.7.14", summary: "优化深色主题及页面触控。", previousNotes: "细节优化：新增组件改用主题变量并补齐暗色语义色，法律目录/授权步骤/电量切换等触控尺寸提升到 40–44px。" },
+  { version: "0.7.13", summary: "优化授权、法律、更新及车辆预览页面。", previousNotes: "优化剩余小页：授权页增加三步状态与主次按钮，法律页增加目录跳转，软件更新显示页码/条数，车辆预览增加视角与示意分组。" },
+  { version: "0.7.12", summary: "优化行程和充电曲线切换。", previousNotes: "优化曲线页：行程与充电曲线改为标签切换，一次只显示一张图，并自动选中第一个有采样的通道。" },
+  { version: "0.7.11", summary: "优化年度报告、导出及电价设置。", previousNotes: "优化工具页：年度报告拆为范围/摘要，导出拆为范围/文件；分时电价按价格、默认估算、时段分组，价格输入改为两列。" },
+  { version: "0.7.10", summary: "调整首页电量趋势、最近行程和快捷入口。", previousNotes: "优化首页仪表盘：每日电量趋势与最近行程前移，新增车辆控制/附近充电/我的地点快捷跳转。" },
+  { version: "0.7.9", summary: "优化设置、本机数据与数据状态页面。", previousNotes: "优化设置与数据状态：设置目录分组并加图标，移除重复退出入口；本机数据说明改为分组短句，关于页历史更新可折叠，数据状态顶部新增证据汇总。" },
+  { version: "0.7.8", summary: "优化电池、费用、分析和洞察页面。", previousNotes: "优化分析与洞察页：电池容量/健康合并为两张卡、费用估算合并，刷新按钮紧凑化；分析页标题统一图标并限制长列表，可展开更多。" },
+  { version: "0.7.7", summary: "优化行程和充电详情摘要与曲线。", previousNotes: "优化行程与充电详情：顶部新增关键指标摘要，无数据的指标分组收敛为一行说明，只为有采样的通道绘制曲线。" },
+  { version: "0.7.6", summary: "整理“更多”页面和账号入口。", previousNotes: "重构「更多」页为导航中心：账号摘要、两列分析磁贴、系统列表；账号管理、微信绑定与退出移至「账号与授权」二级页。" },
+  { version: "0.7.5", summary: "优化首页电量趋势、附近充电与行程筛选。", previousNotes: "数据页对齐安卓端：首页内联每日电量趋势、附近充电与常用地点自动加载，新行程提示移至首页；行程距离筛选改为通勤/日游/公路旅行（10/100km），温度趋势新增车内历史记录。" },
+  { version: "0.7.3", summary: "优化“更多”页面和账号管理布局。", previousNotes: "重构「更多」页面与账号管理布局：移除已登录态顶部冗余条款，底部重构为紧凑横排按钮组与微信快捷进入面板，彻底缩短页面并优化交互。" },
+  { version: "0.7.2", summary: "修复“更多”磁贴样式与箭头。", previousNotes: "修复「更多」磁贴样式与箭头。" },
+  { version: "0.7.1", summary: "完善行程、充电与数据状态展示。", previousNotes: "完善行程、充电与数据状态展示。" },
+  { version: "0.6.7", summary: "更新界面风格。", previousNotes: "全面落地 Apple 风格 UI 重构。" },
+] as const
+
 const titles: Record<string, string> = { account: '账号与授权', settings: '设置', language: '语言与单位', maps: '地图与导航', localData: '本机数据', permissions: '提醒与权限', tariff: '分时电价配置', location: '车辆位置', temperature: '温度趋势', tpms: '胎压趋势', tpmsSettings: '每辆车的冷态胎压设置',
   sentry: '哨兵历史', updates: '软件', export: '导出数据', report: '年度报告', countries: '已到访国家', regions: '已到访地区', whereWasI: '我曾在哪里', about: '关于', vehiclePreview: '3D 车辆' }
 const blankTariff = () => ({ currency: '', peak: '', flat: '', valley: '', enabled: true, defaultPrice: '', peakRanges: DEFAULT_TARIFF_PERIODS.peak, flatRanges: DEFAULT_TARIFF_PERIODS.flat, valleyRanges: DEFAULT_TARIFF_PERIODS.valley })
@@ -55,7 +89,7 @@ export default function ToolsPage() {
   const [temperatureWindow, setTemperatureWindow] = useState<7 | 30>(30), [temperatureSampleIndex, setTemperatureSampleIndex] = useState(0)
   const [temperatureInsideSampleIndex, setTemperatureInsideSampleIndex] = useState(0)
   const [climateSamples, setClimateSamples] = useState<Partial<Record<7 | 30, ClimateSample[]>>>({})
-  const [climateFailed, setClimateFailed] = useState(false)
+  const [temperatureFaults, setTemperatureFaults] = useState<{ status?: string; drives?: string; 7?: string; 30?: string }>({})
   const [showAboutHistory, setShowAboutHistory] = useState(false)
   const [zoom, setZoom] = useState(1), [pan, setPan] = useState({ x: 0, y: 0 })
   const [previewOpen, setPreviewOpen] = useState({ doors: false, frunk: false, port: false })
@@ -75,7 +109,7 @@ export default function ToolsPage() {
     let beforeScope: string | null = null
     try { beforeScope = scopeKey() } catch { /* An invalid origin cannot own the old display. */ }
     if (owner.current && owner.current !== beforeScope) setTariff(blankTariff())
-    if (nextPage === 1) { setStatus(null); setDrives([]); setCharges([]); setUpdates([]); setUpdatesHasMore(false); setCar(null); setComplete(false); setHistoricPosition(null); setHistoricReason(null); setClimateSamples({}); setClimateFailed(false) }
+    if (nextPage === 1) { setStatus(null); setDrives([]); setCharges([]); setUpdates([]); setUpdatesHasMore(false); setCar(null); setComplete(false); setHistoricPosition(null); setHistoricReason(null); setClimateSamples({}); setTemperatureFaults({}) }
     setLoading(true)
     await ensureWechatSession()
     if (epoch.current !== operation) return
@@ -103,7 +137,24 @@ export default function ToolsPage() {
         const result = await analysisApi.getUpdates(selected, nextPage, { isCurrent: valid })
         if (!valid()) return
         setUpdates(result.items); setPage(nextPage); setUpdatesHasMore(result.hasMore)
-      } else if (['location', 'temperature', 'tpms', 'tpmsSettings', 'sentry'].includes(kind)) {
+      } else if (kind === 'temperature') {
+        const temperatureCurrent = () => {
+          try { return valid() && Taro.getStorageSync(carSelectionStorageKey(session.userId)) === preferred } catch { return false }
+        }
+        const fail = (lane: 'status' | 'drives' | 7 | 30, reason: unknown) => {
+          if (!temperatureCurrent()) return
+          const description = reason instanceof ApiError ? reason.message : '读取失败，请重试'
+          setTemperatureFaults(current => ({ ...current, [lane]: description }))
+        }
+        // Each result is published independently so a slow or failed snapshot cannot hide history.
+        await Promise.allSettled([
+          matelinkApi.getCarStatus(selected.id, selected).then(result => { if (temperatureCurrent()) setStatus(result) }).catch(reason => fail('status', reason)),
+          analysisApi.getHistory(selected, 'drives', { isCurrent: temperatureCurrent }).then(result => { if (temperatureCurrent()) setDrives(result.items) }).catch(reason => fail('drives', reason)),
+          ...([7, 30] as const).map(days => matelinkApi.getClimateHistory(selected.id, days, selected)
+            .then(result => { if (temperatureCurrent()) setClimateSamples(current => ({ ...current, [days]: result.samples })) })
+            .catch(reason => fail(days, reason))),
+        ])
+      } else if (['location', 'tpms', 'tpmsSettings', 'sentry'].includes(kind)) {
         const result = await matelinkApi.getCarStatus(selected.id, selected)
         if (!valid()) return
         setStatus(result)
@@ -127,7 +178,6 @@ export default function ToolsPage() {
               7: week?.samples ?? [],
               30: month?.samples ?? [],
             })
-            setClimateFailed(!week && !month)
           } catch { /* dependent surfaces degrade to current-only data */ }
         }
       } else {
@@ -295,7 +345,20 @@ export default function ToolsPage() {
       <Button className="button button-secondary" onClick={() => setTariff({ ...tariff, currency: 'CNY', peak: '1', flat: '.7', valley: '.3', peakRanges: DEFAULT_TARIFF_PERIODS.peak, flatRanges: DEFAULT_TARIFF_PERIODS.flat, valleyRanges: DEFAULT_TARIFF_PERIODS.valley, enabled: true })}>恢复 App 默认时段和参考价格</Button>
       <Button className="button" onClick={saveTariff}>保存本机电价</Button>
     </View> : null}
-    {kind === 'about' ? <View className="card"><SectionHeading icon="info" title="MateLink 车迹" /><Text>小程序 {APP_MINIPROGRAM_VERSION}</Text><Text className="metric-source">构建：{process.env.TARO_APP_SOURCE_REVISION?.slice(0, 12) || '未确认'}{process.env.TARO_APP_SOURCE_REVISION?.endsWith('-dirty') ? ' · 含未提交改动' : ''}</Text><Text className="muted">车辆、行程、充电与历史分析。记录的来源、时间和已知覆盖均单独展示。</Text><SectionHeading icon="update" title="本版更新" /><Text className="muted">0.7.22 深色主题与信息密度修正：深色 token 统一（页面头/详情/卡片/列表/输入框）、字号与间距提升、删除覆盖/配对计数与长说明；P1 ①④ 充电热力图改紧凑多月（月份分组、点格看数值）、时间线中文区域优先地址。1213 测试通过。</Text><Text className="muted">0.7.21 行程/充电页对齐 App 2.1.91：摘要四指标与范围下拉、行程数/天渐变柱图与四点分页、扇形日期卡；充电按日分组卡片、电量/费用/SOC 右侧聚合与按日充电量热力图。</Text><Text className="muted">0.7.20 修复启动空白：补齐 darkmode 必需的 theme.json，重新构建上传。</Text><Text className="muted">0.7.19 对齐安卓 2.1.90：首页控制芯片回到车辆卡内并移除混合来源/预约出发，电量趋势改为折叠卡，最近行程四指标胶囊、胎压四列；行程页新增摘要筛选与四图分页；充电页新增按日充电量热力图与筛选；深色图标对比度修正。</Text><Text className="muted">0.7.18 P1 剩余：行程/充电详情改为单面板标签，分析能耗与洞察费用按概览/明细标签分组。</Text><Text className="muted">0.7.17 首页 P0：车辆与每日电量趋势合并为主仪表，移除首屏地图，最近行程改为单行，里程/位置/温度合并读数面板，胎压改为 2×2。</Text><Text className="muted">0.7.16 细节收尾：微信已绑定时只保留解绑操作，不再显示重复绑定入口；本版作为体验版发布。</Text><Text className="muted">0.7.15 暗色与触控续修：首页车辆控制/附近充电/我的地点与详情卡改用主题变量，日期/距离筛选胶囊加大，账号卡暗色适配。</Text><Text className="muted">0.7.14 细节优化：新增组件改用主题变量并补齐暗色语义色，法律目录/授权步骤/电量切换等触控尺寸提升到 40–44px。</Text><Text className="muted">0.7.13 优化剩余小页：授权页增加三步状态与主次按钮，法律页增加目录跳转，软件更新显示页码/条数，车辆预览增加视角与示意分组。</Text><Text className="muted">0.7.12 优化曲线页：行程与充电曲线改为标签切换，一次只显示一张图，并自动选中第一个有采样的通道。</Text><Text className="muted">0.7.11 优化工具页：年度报告拆为范围/摘要，导出拆为范围/文件；分时电价按价格、默认估算、时段分组，价格输入改为两列。</Text><Text className="muted">0.7.10 优化首页仪表盘：每日电量趋势与最近行程前移，新增车辆控制/附近充电/我的地点快捷跳转。</Text><Text className="muted">0.7.9 优化设置与数据状态：设置目录分组并加图标，移除重复退出入口；本机数据说明改为分组短句，关于页历史更新可折叠，数据状态顶部新增证据汇总。</Text><Text className="muted">0.7.8 优化分析与洞察页：电池容量/健康合并为两张卡、费用估算合并，刷新按钮紧凑化；分析页标题统一图标并限制长列表，可展开更多。</Text><Text className="muted">0.7.7 优化行程与充电详情：顶部新增关键指标摘要，无数据的指标分组收敛为一行说明，只为有采样的通道绘制曲线。</Text><Text className="muted">0.7.6 重构「更多」页为导航中心：账号摘要、两列分析磁贴、系统列表；账号管理、微信绑定与退出移至「账号与授权」二级页。</Text><View hidden={!showAboutHistory}><Text className="muted">0.7.5 数据页对齐安卓端：首页内联每日电量趋势、附近充电与常用地点自动加载，新行程提示移至首页；行程距离筛选改为通勤/日游/公路旅行（10/100km），温度趋势新增车内历史记录。</Text><Text className="muted">0.7.3 重构「更多」页面与账号管理布局：移除已登录态顶部冗余条款，底部重构为紧凑横排按钮组与微信快捷进入面板，彻底缩短页面并优化交互。</Text></View><Button className="button button-secondary" onClick={() => setShowAboutHistory(value => !value)}>{showAboutHistory ? '收起历史更新' : '展开历史更新'}</Button><SectionHeading icon="update" title="历史更新" /><Text className="muted">0.7.2 修复「更多」磁贴样式与箭头。0.7.1 完善行程、充电与数据状态展示。0.6.7 全面落地 Apple 风格 UI 重构。</Text><Button className="button button-secondary" onClick={() => Taro.navigateTo({ url: '/pages/legal/index?kind=privacy' })}>隐私指引</Button><Button className="button button-secondary" onClick={() => Taro.navigateTo({ url: '/pages/legal/index?kind=terms' })}>服务条款</Button><Button className="button button-secondary" onClick={() => { void Taro.setClipboardData({ data: 'https://github.com/Jovifei/tesla-master-mimo/issues' }) }}>复制问题反馈地址</Button></View> : null}
+    {kind === 'about' ? <View className="card about-card">
+      <SectionHeading icon="info" title="MateLink 车迹" />
+      <Text className="about-version">小程序 {APP_MINIPROGRAM_VERSION}</Text>
+      {APP_BUILD_LABEL ? <Text className="muted">{`构建 ${APP_BUILD_LABEL}`}</Text> : null}
+      <Text className="muted">查看车辆状态、行程、充电和历史分析。</Text>
+      <Button className="button button-secondary" ariaLabel={showAboutHistory ? '收起版本历史' : '展开版本历史'} onClick={() => setShowAboutHistory(value => !value)}>{showAboutHistory ? '收起版本历史' : '展开版本历史'}</Button>
+      {showAboutHistory ? <View className="about-history-panel">{ABOUT_VERSION_HISTORY.map(item => <View className="about-history-row" key={item.version}>
+        <Text className="about-history-version">{item.version}</Text><Text className="muted">{item.summary}</Text>
+      </View>)}</View> : null}
+      <Button className="button button-secondary" onClick={() => Taro.navigateTo({ url: '/pages/legal/index?kind=privacy' })}>隐私指引</Button>
+      <Button className="button button-secondary" onClick={() => Taro.navigateTo({ url: '/pages/legal/index?kind=terms' })}>服务条款</Button>
+      <Button className="button button-secondary" onClick={() => { void Taro.setClipboardData({ data: 'https://github.com/Jovifei/tesla-master-mimo/issues' }) }}>复制问题反馈地址</Button>
+    </View> : null}
+
     {kind === 'location' ? coordinate ? <View className="card"><SectionHeading icon="map" title="车辆位置" /><Map onError={() => setError("地图暂时不可用，请检查微信权限后重试")} className="vehicle-map" latitude={coordinate.latitude} longitude={coordinate.longitude} scale={14} markers={[{ id: 1, ...coordinate, iconPath: '/assets/tabs/vehicle-selected.png', width: 24, height: 24, title: car?.displayName || '车辆位置' }]} /><Text className="metric-source">状态报告时间（非位置独立观测时间） · {status?.observedAt || '未提供'}</Text><Text className="muted">地图使用一次转换后的坐标；位置仅在线显示，不写入本机历史缓存。</Text><Button className="button button-secondary" onClick={() => Taro.navigateTo({ url: '/pages/tools/index?kind=whereWasI' })}>查询历史时刻的位置</Button></View> : <View className="card"><SectionHeading icon="map" title="车辆位置" /><Text>暂无有效的位置观测</Text></View> : null}
     {kind === 'whereWasI' ? <View className="card"><SectionHeading icon="clock" title="当时在哪里" /><Text className="muted">查询时刻使用本机显示时区；仅展示已有报告和实际采样，不插值或生成未知位置。{complete ? '已读历史已翻页完成。' : '当前为有界部分历史。'}</Text><View className="tools-actions"><Picker mode="date" value={targetDate} onChange={event => setTargetDate(event.detail.value)}><Text>{targetDate} ⌄</Text></Picker><Picker mode="time" value={targetTime} onChange={event => setTargetTime(event.detail.value)}><Text>{targetTime} ⌄</Text></Picker></View><Button className="button" loading={loading} disabled={!car} onClick={() => { void findHistoricPosition() }}>查询这个时刻</Button>{historicReason ? <Text className="muted">{historicReason}</Text> : null}{historicCoordinate && historicPosition ? <><Map className="vehicle-map" onError={() => setError('地图暂时不可用，位置报告已保留')} latitude={historicCoordinate.latitude} longitude={historicCoordinate.longitude} scale={14} markers={[{ id: 1, ...historicCoordinate, iconPath: '/assets/tabs/vehicle-selected.png', width: 24, height: 24 }]} /><Text className="muted">{historicPosition.label}</Text><Text className="metric-source">{historicPosition.at || '独立位置观测时间未知'} · {historicPosition.source || '来源未标明'}</Text></> : null}</View> : null}
     {kind === 'tpmsSettings' && car && session?.userId ? <TpmsSettingsPanel scope={{ origin: getApiOrigin(), userId: session.userId, stableId: car.stableId }} snapshot={status?.tpms} history={readTpmsCache(Taro, session.userId, getApiOrigin(), car.stableId)} isCurrent={() => { try { return epoch.current === profileEpoch && owner.current === scopeKey() } catch { return false } }} /> : null}
@@ -316,33 +379,42 @@ export default function ToolsPage() {
       }
       return <View className="card">
         <SectionHeading icon="cloud" title="温度趋势" />
-        <View className="metric-grid"><MetricValue label="车内温度" value={status?.insideTemp} unit="°C" /><MetricValue label="车外温度" value={status?.outsideTemp} unit="°C" /></View>
+        {Object.keys(temperatureFaults).length ? <Button className="info-dot-trigger" ariaLabel="查看温度数据说明" onClick={() => {
+          const details = [
+            temperatureFaults.status ? '当前状态读取失败：' + temperatureFaults.status : '',
+            temperatureFaults.drives ? '行程历史读取失败：' + temperatureFaults.drives : '',
+            temperatureFaults[7] ? '近7天气候历史读取失败：' + temperatureFaults[7] : '',
+            temperatureFaults[30] ? '近30天气候历史读取失败：' + temperatureFaults[30] : '',
+          ].filter(Boolean).join('\n')
+          void Taro.showModal({ title: '温度数据说明', content: details + '\n可点击刷新数据重试。', showCancel: false })
+        }}>!</Button> : null}
+        <View className="metric-grid"><MetricValue label="车内温度" value={status?.insideTemp} unit="°C" unavailableLabel="—" /><MetricValue label="车外温度" value={status?.outsideTemp} unit="°C" unavailableLabel="—" /></View>
         <View className="tools-actions"><Button className={temperatureWindow === 7 ? 'button' : 'button-secondary'} onClick={() => chooseWindow(7)}>近7天</Button><Button className={temperatureWindow === 30 ? 'button' : 'button-secondary'} onClick={() => chooseWindow(30)}>近30天</Button></View>
         {insidePoints.length ? (
           <>
             <EvidenceCurve id="temperature-history-inside" title="车内温度历史（持续采样）" unit="°C" points={insidePoints} valueOf={point => point.insideTempC} selected={temperatureInsideSampleIndex} onSelect={setTemperatureInsideSampleIndex} isCurrent={() => true} />
-            <Text className="muted">每小时车内温度取自已保存的车辆采样；没有采样的时段断开，不插值。</Text>
+            <InfoTip title="车内温度" content="每小时车内温度取自已保存的车辆采样；没有采样的时段断开，不插值。" />
           </>
         ) : (
           <Text className="muted">
-            {climateFailed
-              ? '车内温度历史读取失败，请稍后重试；当前车内温度仍来自最新状态报告。'
+            {temperatureFaults[temperatureWindow]
+              ? '车内温度历史读取失败，请查看数据说明并重试。'
               : `车内温度历史从本版本开始由服务端持续记录，近${temperatureWindow}天还没有已保存的采样。本版本之前的行程没有逐点车内温度，不能补造曲线。`}
           </Text>
         )}
         {climateOutside.length ? (
           <>
             <EvidenceCurve id="temperature-history-outside-climate" title="车外温度历史（持续采样）" unit="°C" points={climateOutside} valueOf={point => point.outsideTempC} selected={temperatureSampleIndex} onSelect={setTemperatureSampleIndex} isCurrent={() => true} />
-            <Text className="muted">车外温度同样取自持续采样；窗口内共 {climateOutside.length} 个合格采样点。</Text>
+            <InfoTip title="车外温度" content={`车外温度取自持续采样；窗口内共 ${climateOutside.length} 个合格采样点。`} />
           </>
         ) : trend.points.length ? (
           <>
             <EvidenceCurve id="temperature-history-outside" title="车外温度历史（行程报告）" unit="°C" points={trend.points} valueOf={point => point.outsideTempC} selected={temperatureSampleIndex} onSelect={setTemperatureSampleIndex} isCurrent={() => true} />
-            <Text className="muted">每点为一次行程开始时报告的车外温度；窗口内行程 {trend.drivesInWindow} 条，合格温度点 {trend.points.length} 个。</Text>
+            <InfoTip title="车外温度" content={`每点为一次行程开始时报告的车外温度；窗口内行程 ${trend.drivesInWindow} 条，合格温度点 ${trend.points.length} 个。`} />
           </>
         ) : (
           <Text className="muted">
-            {trend.unavailableReason === 'no_history_in_window'
+            {temperatureFaults[temperatureWindow] || temperatureFaults.drives ? '车外温度历史读取不完整，请查看数据说明并重试。' : trend.unavailableReason === 'no_history_in_window'
               ? `近${temperatureWindow}天内暂无行程记录，无法生成温度历史。`
               : '窗口内行程未提供合格的车外温度记录，无法生成温度历史。'}
             历史温度只取自已记录行程与持续采样，不以状态报告时间伪造曲线。

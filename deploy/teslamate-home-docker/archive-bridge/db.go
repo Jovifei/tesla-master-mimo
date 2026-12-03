@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"strings"
 	"time"
 
@@ -32,14 +33,16 @@ LIMIT $3`
 const chargesQuery = `SELECT process.id, process.start_date, process.end_date,
        process.charge_energy_added, process.cost,
        COALESCE(address.display_name, address.name),
-       COALESCE(jsonb_agg(to_jsonb(charge) ORDER BY charge.date) FILTER (WHERE charge.id IS NOT NULL), '[]'::jsonb)
+       COALESCE(jsonb_agg(to_jsonb(charge) ORDER BY charge.date) FILTER (WHERE charge.id IS NOT NULL), '[]'::jsonb),
+       linked_position.date, linked_position.latitude::double precision, linked_position.longitude::double precision
 FROM charging_processes AS process
 LEFT JOIN addresses AS address ON address.id = process.address_id
+LEFT JOIN positions AS linked_position ON linked_position.id = process.position_id AND linked_position.car_id = process.car_id
 LEFT JOIN charges AS charge ON charge.charging_process_id = process.id
 WHERE process.car_id = $1 AND process.end_date IS NOT NULL AND process.id > $2
 GROUP BY process.id, process.start_date, process.end_date,
          process.charge_energy_added, process.cost,
-         address.display_name, address.name
+         address.display_name, address.name, linked_position.date, linked_position.latitude, linked_position.longitude
 ORDER BY process.id
 LIMIT $3`
 
@@ -88,16 +91,44 @@ func (s *PostgresSource) FetchCharges(ctx context.Context, afterID, limit int64)
 	for rows.Next() {
 		var record ChargeRecord
 		var pointsJSON []byte
-		if err := rows.Scan(&record.ID, &record.StartedAt, &record.EndedAt, &record.EnergyAdded, &record.Cost, &record.Address, &pointsJSON); err != nil {
+		var positionDate *time.Time
+		var latitude, longitude *float64
+		if err := rows.Scan(&record.ID, &record.StartedAt, &record.EndedAt, &record.EnergyAdded, &record.Cost, &record.Address, &pointsJSON, &positionDate, &latitude, &longitude); err != nil {
 			return nil, err
 		}
 		record.ChargePoints, err = decodeChargePoints(pointsJSON)
 		if err != nil {
 			return nil, err
 		}
+		attachLinkedChargePosition(&record, positionDate, latitude, longitude)
 		result = append(result, record)
 	}
 	return result, rows.Err()
+}
+
+func validChargeCoordinates(latitude, longitude *float64) bool {
+	return latitude != nil && longitude != nil && !math.IsNaN(*latitude) && !math.IsInf(*latitude, 0) &&
+		!math.IsNaN(*longitude) && !math.IsInf(*longitude, 0) && *latitude >= -90 && *latitude <= 90 &&
+		*longitude >= -180 && *longitude <= 180 && (*latitude != 0 || *longitude != 0)
+}
+
+func attachLinkedChargePosition(record *ChargeRecord, at *time.Time, latitude, longitude *float64) {
+	if record == nil || at == nil || at.IsZero() || record.StartedAt == nil || record.EndedAt == nil ||
+		at.Before(*record.StartedAt) || at.After(*record.EndedAt) || !validChargeCoordinates(latitude, longitude) {
+		return
+	}
+	match := -1
+	for i, point := range record.ChargePoints {
+		if point.Date != nil && point.Date.Equal(*at) {
+			if match >= 0 {
+				return
+			}
+			match = i
+		}
+	}
+	if match >= 0 && !validChargeCoordinates(record.ChargePoints[match].Latitude, record.ChargePoints[match].Longitude) {
+		record.ChargePoints[match].Latitude, record.ChargePoints[match].Longitude = latitude, longitude
+	}
 }
 
 func selectRows(ctx context.Context, queryer selectQueryer, query string, args ...any) (pgx.Rows, error) {

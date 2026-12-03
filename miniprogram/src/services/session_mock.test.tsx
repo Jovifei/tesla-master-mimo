@@ -64,6 +64,32 @@ it('fixture session and real read APIs use the configured isolated origin withou
   expect(platform.login).not.toHaveBeenCalled()
 })
 
+it('fixture electrical samples remain bounded and available through the real parser for AC and DC with unconfirmed mode', async () => {
+  const { mockPlanned } = await import('./mock_fixture')
+  const api = await import('./api')
+  const { analysisApi } = await import('./analysis_api')
+  const [car] = await api.matelinkApi.getCars()
+  for (const dc of [false, true]) {
+    const row = mockPlanned.charges.find(charge => charge.dc === dc)!
+    expect(row).toBeDefined()
+    const evidence = await analysisApi.getChargeEvidence(car, String(row.id))
+    expect(evidence.source).toBe('mock_fixture')
+    expect(evidence.charge?.energy?.chargeMode).toBeNull()
+    const electrical = evidence.points.filter(point => point.powerKw !== null)
+    expect(electrical).toHaveLength(10)
+    expect(evidence.points.filter(point => point.batteryLevel !== null)).toHaveLength(11)
+    for (const point of electrical) {
+      expect(Date.parse(point.date)).toBeGreaterThanOrEqual(row.start)
+      expect(Date.parse(point.date)).toBeLessThanOrEqual(row.end)
+      expect(point.batteryLevel).toBeNull()
+      expect(point.voltageV).toBe(dc ? 400 : 230)
+      expect(point.currentA).not.toBeNull()
+      expect(point.currentA! * point.voltageV! / 1000).toBeCloseTo(point.powerKw!, 1)
+    }
+  }
+  expect(platform.request).not.toHaveBeenCalled()
+})
+
 it('fixture home renders the synthetic vehicle using isolated session and platform mocks', async () => {
   const Home = (await import('../pages/vehicle/index')).default
   await act(async () => { page = TestRenderer.create(React.createElement(Home)) })
@@ -167,7 +193,7 @@ it('fixture drives page shows verified synthetic parking with unknown energy and
   expect(platform.login).not.toHaveBeenCalled()
 }, 10000)
 
-it('fixture charge detail labels observed synthetic quality without network', async () => {
+it('fixture charge detail identifies synthetic data without network', async () => {
   const { historyCacheKey } = await import('./history_cache')
   const key = historyCacheKey('charges', 'mock-fixture-user', 'mock-vehicle-uid-7', 'https://fixture.invalid')
   platform.values.set(`${key}.query`, { startDate: '', endDate: '', minDistanceKm: 0 })
@@ -176,8 +202,11 @@ it('fixture charge detail labels observed synthetic quality without network', as
   await act(async () => { platform.show(); await new Promise(resolve => setTimeout(resolve, 0)) })
   await vi.waitFor(() => expect(page!.root.findAllByProps({ className: 'history-record' }).length).toBeGreaterThan(0))
   await act(async () => { page!.root.findAllByProps({ className: 'history-record' })[0].props.onClick(); await new Promise(resolve => setTimeout(resolve, 0)) })
-  expect(JSON.stringify(page!.toJSON())).toContain('合成观测')
-  expect(page!.root.findByProps({ ariaLabel: '充电详情' }).findAllByProps({ className: 'card fixture-data-notice' })).toHaveLength(1)
+  const detail = page!.root.findByProps({ ariaLabel: '充电详情' })
+  expect(detail.findByProps({ className: 'history-detail-heading' }).findAllByProps({ ariaLabel: '展开数据说明' })).toHaveLength(0)
+  expect(detail.findAllByProps({ className: 'detail-notes-panel' })).toHaveLength(0)
+  expect(detail.findAllByProps({ className: 'card fixture-data-notice' })).toHaveLength(1)
+  expect(detail.findAllByType('text' as React.ElementType).some(node => node.children.join('').includes('合成测试数据'))).toBe(true)
   expect(platform.request).not.toHaveBeenCalled()
   expect(platform.login).not.toHaveBeenCalled()
 })

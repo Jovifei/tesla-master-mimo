@@ -14,6 +14,7 @@ import {
 import type { TpmsHistory } from '../services/tpms_cache'
 import MetricValue from './MetricValue'
 import TpmsHistoryChart from './TpmsHistoryChart'
+import InfoTip from './InfoTip'
 
 const wheelNames = { fl: '左前轮', fr: '右前轮', rl: '左后轮', rr: '右后轮' }
 type Props = { snapshot?: TpmsSnapshot | null; report?: TpmsReport | null; history?: TpmsHistory | null; cacheReason?: string | null; now?: number; trendDrives?: readonly TpmsTrendDrive[]; profile?: TpmsProfile | null }
@@ -40,9 +41,11 @@ export default function TpmsPanel({ snapshot, report, history, cacheReason, now 
         {ruleLabel ? <Text className="tpms-age">{ruleLabel}</Text> : null}
       </View>
     })}</View>
-    {validTpmsProfile(profile) && (profile.enabled || profile.changeEnabled) ? <Text className="metric-source">按本机保存的阈值比较，不代表车辆原厂告警。</Text> : null}
-    {history?.limited ? <Text className="metric-source">本机胎压记录已按保留上限截取。</Text> : null}
-    {cacheReason === 'cache_budget' || cacheReason === 'storage_unavailable' || cacheReason === 'ambiguous_archive' ? <Text className="metric-source">本次胎压观测未保存；已有本机记录保留。</Text> : null}
+    <InfoTip title="胎压" content={[
+      validTpmsProfile(profile) && (profile.enabled || profile.changeEnabled) ? '按本机阈值比较，不代表车辆原厂告警。' : '',
+      history?.limited ? '本机胎压历史已达到保留上限。' : '',
+      cacheReason === 'cache_budget' || cacheReason === 'storage_unavailable' || cacheReason === 'ambiguous_archive' ? '本次保存失败，已有记录保留。' : '',
+    ].filter(Boolean).join('\n')} />
     <Button className="tpms-evidence-toggle" onClick={() => setEvidenceExpanded(!evidenceExpanded)}>{evidenceExpanded ? '收起观测依据与本机历史' : '观测依据与本机历史'}</Button>
     {evidenceExpanded ? <View className="tpms-evidence">
       <Text className="muted">时间为各轮遥测到达采集端的时间；超过15分钟标记旧观测，不代表轮胎传感器采样时间。</Text>

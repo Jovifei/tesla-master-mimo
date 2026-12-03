@@ -2,20 +2,23 @@ import React from 'react'
 import TestRenderer, { act, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const platform = vi.hoisted(() => ({ request: vi.fn(), values: new Map<string, unknown>(), params: {} as Record<string, string>,
+const platform = vi.hoisted(() => ({ request: vi.fn(), values: new Map<string, unknown>(), params: {} as Record<string, string>, failHistoryStorage: false,
   show: (() => {}) as () => void, hide: (() => {}) as () => void, unload: (() => {}) as () => void,
-  navigateTo: vi.fn(), navigateBack: vi.fn(), context: { beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(), setStrokeStyle: vi.fn(), setLineWidth: vi.fn(), setFillStyle: vi.fn(), fillText: vi.fn(), clearRect: vi.fn(), arc: vi.fn(), fill: vi.fn(), draw: vi.fn() },
+  navigateTo: vi.fn(), navigateBack: vi.fn(), showModal: vi.fn(), context: { beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(), scale: vi.fn(), setLineDash: vi.fn(), clearRect: vi.fn(), arc: vi.fn(), fill: vi.fn(), fillText: vi.fn(), setStrokeStyle: vi.fn() },
 }))
+Object.defineProperty(platform.context, 'strokeStyle', { set: (value: string) => platform.context.setStrokeStyle(value) })
 vi.mock('@tarojs/components', () => ({ View: 'view', Text: 'text', Button: 'button', Picker: 'picker', Canvas: 'canvas', Slider: 'slider', Image: 'image' }))
 vi.mock('@tarojs/taro', () => ({ default: {
-  request: platform.request, navigateTo: platform.navigateTo, navigateBack: platform.navigateBack,
-  getStorageSync: (key: string) => platform.values.get(key), setStorageSync: (key: string, value: unknown) => { platform.values.set(key, value) }, removeStorageSync: (key: string) => platform.values.delete(key),
+  request: platform.request, navigateTo: platform.navigateTo, navigateBack: platform.navigateBack, showModal: platform.showModal,
+  getStorageSync: (key: string) => platform.values.get(key), setStorageSync: (key: string, value: unknown) => { if (platform.failHistoryStorage && key.startsWith('matelink.history.')) throw new Error('synthetic storage quota'); platform.values.set(key, value) }, removeStorageSync: (key: string) => platform.values.delete(key),
   getStorageInfoSync: () => ({ keys: [...platform.values.keys()] }),
-  createCanvasContext: () => platform.context,
-  createSelectorQuery: () => { const query = { select: () => query, boundingClientRect: (callback: (rect: { width: number; height: number }) => void) => { callback({ width: 280, height: 180 }); return query }, exec: () => {} }; return query },
+  getWindowInfo: () => ({ pixelRatio: 2 }),
+  createSelectorQuery: () => { const query = { select: () => query, fields: (_options: unknown, callback: (result: unknown) => void) => { callback({ width: 280, height: 180, node: { getContext: () => platform.context } }); return query }, boundingClientRect: (callback: (rect: unknown) => void) => { callback({ left: 0, width: 280 }); return query }, exec: () => {} }; return query },
 }, useDidShow: (fn: () => void) => { platform.show = fn }, useDidHide: (fn: () => void) => { platform.hide = fn }, useUnload: (fn: () => void) => { platform.unload = fn }, useRouter: () => ({ params: platform.params }) }))
 
 let renderer: ReactTestRenderer | null = null
+const countsInEachPaint = (orders: number[]) => platform.context.clearRect.mock.invocationCallOrder.map((start, index, starts) =>
+  orders.filter(order => order > start && order < (starts[index + 1] ?? Infinity)).length)
 const start = '2026-10-14T00:00:00Z', end = '2026-10-14T00:10:00Z'
 const car = { car_id: 7, vehicle_uid: 'analysis-car', name: 'Analysis car' }
 const raw = (id: number, kwh: number | null = -0.5) => ({ drive_id: id, session_id: `analysis-${id}`, start_date: start, end_date: end,
@@ -23,6 +26,38 @@ const raw = (id: number, kwh: number | null = -0.5) => ({ drive_id: id, session_
   battery_details: { start_battery_level: 80, end_battery_level: 79 }, energy_contract: { version: 1, net_energy: {
     value_kwh: kwh, unit: 'kWh', method: 'api_reported_net', measurement_point: 'reported_net', source: 'telemetry_mqtt', quality: kwh == null ? 'unknown' : 'reported', start_date: start, end_date: end,
   } } })
+it('opens independent sensor curves through the actual detailed curve entry without inventing power or energy', async () => {
+  const samples = [
+    { observed_at: start, field: 'Soc', value: 0, unit: '%', quality: 'observed' },
+    { observed_at: '2026-10-14T00:00:01Z', field: 'PackCurrent', value: -12, unit: 'A', quality: 'observed' },
+    { observed_at: '2026-10-14T00:00:02Z', field: 'Soc', value: null, unit: '%', quality: 'invalid' },
+    { observed_at: '2026-10-14T00:00:03Z', field: 'PackVoltage', value: 380, unit: 'V', quality: 'observed' },
+    { observed_at: end, field: 'Soc', value: 1, unit: '%', quality: 'observed' },
+  ].map(s => ({ ...s, source: 'telemetry_mqtt', time_basis: 'collector_received_at', precision: 'nanosecond', origin: 'drive_sensor_observation' }))
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return respond({ cars: [car] })
+    if (url.endsWith('/drives/1')) return respond({ drive: { ...raw(1, null), drive_details: [{ date: start, speed: 10, battery_level: 99 }], drive_sensor_samples: samples,
+      drive_sensor_samples_meta: { window_start: start, window_end: end, source: 'telemetry_mqtt', time_basis: 'collector_received_at', scope: 'same_owner_car_source_completed_drive_window', partial: true, reason: 'invalid_observations', returned_count: samples.length, rejected_count: 0, conflict_count: 0, cutoff_at: null, missing_channels: [] } } })
+    return respond({ drives: [raw(1, null)], meta: { page: 1, show: 20, total_pages: 1 } })
+  })
+  const page = await mount('curves', { id: '1' })
+  await curveTab(page, '电量')
+  const soc = page.root.findAllByProps({ id: 'analysis-soc' }).find(node => node.props.points)
+  expect(soc?.props.points.map((s: any) => [s.date, s.value])).toEqual([[start, 0], ['2026-10-14T00:00:02Z', null], [end, 1]])
+  expect(JSON.stringify(page.toJSON())).toContain('0 %')
+  await curveTab(page, '功率')
+  const current = page.root.findAllByProps({ id: 'analysis-pack-current' }).find(node => node.props.points)
+  expect(current?.props.points).toEqual([{ date: '2026-10-14T00:00:01Z', value: -12 }])
+  expect(JSON.stringify(page.toJSON())).toContain('-12 A')
+  expect(JSON.stringify(page.toJSON())).toContain('380 V')
+  expect(page.root.findAllByType('button').some(node => node.children.join('') === '数据来源')).toBe(false)
+  const tip = page.root.findByProps({ ariaLabel: '查看传感采样说明' })
+  expect(JSON.stringify(page.toJSON())).not.toContain('尚未标定')
+  await act(async () => { tip.props.onClick({ stopPropagation() {} }) })
+  expect(platform.showModal.mock.lastCall?.[0].content).toContain('存在无效采样')
+  expect(platform.showModal.mock.lastCall?.[0].content).toContain('尚未标定')
+  expect(JSON.stringify([...platform.values.values()])).not.toMatch(/drive_sensor_samples|PackCurrent|PackVoltage/)
+})
 const respond = (data: unknown) => ({ statusCode: 200, data: { data }, header: {} })
 async function flush() { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) }) }
 async function mount(kind: string, extra: Record<string, string> = {}) {
@@ -44,8 +79,8 @@ async function curveTab(page: ReactTestRenderer, label: string) {
 }
 beforeEach(() => {
   vi.resetModules(); vi.stubEnv('TARO_APP_API_BASE_URL', 'https://api.example.test')
-  platform.values.clear(); platform.request.mockReset(); platform.navigateTo.mockReset()
-  Object.values(platform.context).forEach(fn => fn.mockClear())
+  platform.values.clear(); platform.failHistoryStorage = false; platform.request.mockReset(); platform.navigateTo.mockReset(); platform.showModal.mockReset()
+  Object.values(platform.context).forEach(value => { if (vi.isMockFunction(value)) value.mockClear() })
   platform.values.set('matelink.wechat.session.v1', { apiOrigin: 'https://api.example.test', accessToken: 'synthetic', refreshToken: null, userId: 'analysis-user', expiresAt: null, linkRequired: false })
   platform.request.mockImplementation(async ({ url }: { url: string }) => {
     if (url.endsWith('/cars')) return respond({ cars: [car] })
@@ -56,6 +91,18 @@ beforeEach(() => {
   })
 })
 afterEach(async () => { if (renderer) await act(async () => { platform.unload(); renderer!.unmount() }); renderer = null; vi.unstubAllEnvs() })
+
+it('keeps online energy visible when storage fails and exposes recovery through the information icon', async () => {
+  platform.failHistoryStorage = true
+  const page = await mount('efficiency')
+  const text = JSON.stringify(page.toJSON())
+  expect(text).toContain('kWh/100km')
+  expect(text).not.toContain('未完整保存到本机')
+  expect(text).not.toContain('未完整写入离线记录')
+  expect(page.root.findAllByProps({ className: 'error' })).toHaveLength(0)
+  await act(async () => { page.root.findByProps({ ariaLabel: '查看离线记录说明' }).props.onClick({ stopPropagation() {} }) })
+  expect(platform.showModal.mock.lastCall?.[0].content).toContain('可刷新重试')
+})
 
 it.each([true, false])('analysis fixture=%s labels synthetic content without changing real wording', async fixture => {
   vi.stubEnv('TARO_APP_MOCK_FIXTURE', fixture ? 'true' : 'false')
@@ -73,6 +120,33 @@ it.each([true, false])('analysis fixture=%s labels synthetic content without cha
 })
 
 describe('advanced App entry pages through actual authenticated consumers', () => {
+  it('initializes charging SOC at the first actual SOC raw index and selects a real raw index by touching the curve', async () => {
+    const charge = { charge_id: 4, source: 'telemetry_mqtt', quality_state: 'observed', start_date: start, end_date: end,
+      charge_details: [
+        { date: start, charge_energy_added: 0 },
+        { date: '2026-10-14T00:01:00Z', battery_level: null },
+        { date: '2026-10-14T00:02:00Z', charger_details: { charger_power: 20 } },
+        { date: '2026-10-14T00:03:00Z', battery_level: 11 },
+        { date: '2026-10-14T00:04:00Z' },
+        { date: end, battery_level: 50 },
+      ] }
+    platform.request.mockImplementation(async ({ url }: { url: string }) => {
+      if (url.endsWith('/cars')) return respond({ cars: [car] })
+      if (url.endsWith('/charges/4')) return respond({ charge })
+      if (url.includes('/charges')) return respond({ charges: [{ ...charge, charge_details: undefined }], meta: { page: 1, show: 20, total_pages: 1 } })
+      return respond({ drives: [], meta: { page: 1, show: 20, total_pages: 1 } })
+    })
+    const page = await mount('chargeCurves', { chargeId: '4' })
+    const curve = () => page.root.findAllByProps({ id: 'charge-soc' }).find(node => node.props.points)!
+    expect(curve().props.selected).toBe(3)
+    const container = page.root.findByProps({ className: 'card analysis-curve' })
+    expect(container.findByProps({ className: 'analysis-cursor' }).children.join('')).toContain('11 %')
+    expect(container.findAllByType('slider' as React.ElementType)).toHaveLength(0)
+    await act(async () => container.findByProps({ id: 'charge-soc-plot' }).props.onTouchStart({ touches: [{ clientX: 270 }] }))
+    expect(curve().props.selected).toBe(5)
+    expect(page.root.findByProps({ className: 'analysis-cursor' }).children.join('')).toContain('50 %')
+  })
+
   it('explains when ambiguous cached history is preserved but excluded from analysis', async () => {
     const { normalizeDrive } = await import('../../services/api')
     const { historyCacheKey, writeHistoryCache } = await import('../../services/history_cache')
@@ -85,7 +159,8 @@ describe('advanced App entry pages through actual authenticated consumers', () =
       throw new Error('offline history')
     })
     const page = await mount('stats')
-    expect(JSON.stringify(page.toJSON())).toContain('来源身份未确认的历史记录已保留')
+    await act(async () => { page.root.findByProps({ ariaLabel: '查看历史记录说明' }).props.onClick({ stopPropagation() {} }) })
+    expect(platform.showModal.mock.lastCall?.[0].content).toContain('来源身份未确认的历史记录已保留')
     expect(page.root.findByProps({ ariaLabel: '行程次数 0 次' })).toBeDefined()
   })
   it('counts a charge with conflicting AC and fast-charger evidence as unknown mode', async () => {
@@ -247,8 +322,14 @@ describe('advanced App entry pages through actual authenticated consumers', () =
     })
     const page = await mount('curves', { id: '1' })
     expect(page.root.findAllByType('canvas' as React.ElementType)).toHaveLength(1)
-    expect(platform.context.arc).toHaveBeenCalledTimes(3)
-    expect(platform.context.lineTo).toHaveBeenCalledTimes(2) // baseline and cursor only, no source-gap bridge.
+    expect(countsInEachPaint(platform.context.arc.mock.invocationCallOrder)).not.toHaveLength(0)
+    for (const count of countsInEachPaint(platform.context.arc.mock.invocationCallOrder)) expect(count).toBe(3)
+    const context = platform.context
+    const index = context.setStrokeStyle.mock.calls.findIndex(args => args[0] === '#157a86')
+    expect(index).toBeGreaterThanOrEqual(0)
+    const graphStart = context.setStrokeStyle.mock.invocationCallOrder[index]
+    const graphEnd = context.stroke.mock.invocationCallOrder.find(order => order > graphStart)!
+    expect(context.lineTo.mock.invocationCallOrder.filter(order => order > graphStart && order < graphEnd)).toHaveLength(0)
   })
 
   it('switches five actual nested charging curves with same-response Fahrenheit conversion and no sample persistence', async () => {
@@ -272,7 +353,7 @@ describe('advanced App entry pages through actual authenticated consumers', () =
     expect(curve().findByProps({ className: 'section-title' }).children.join('')).toBe('充电电量变化')
     await curveTab(page, '功率')
     expect(curve().findByProps({ className: 'analysis-cursor' }).children.join('')).toContain('-2 kW')
-    await act(async () => { curve().findByType('slider' as React.ElementType).props.onChange({ detail: { value: 1 } }) })
+    await act(async () => { curve().findByProps({ id: 'charge-power-plot' }).props.onTouchStart({ touches: [{ clientX: 161 }] }) })
     expect(curve().findByProps({ className: 'analysis-cursor' }).children.join('')).toContain('0 kW')
     await curveTab(page, '电压')
     expect(curve().findByProps({ className: 'analysis-cursor' }).children.join('')).toContain('230 V')
@@ -281,7 +362,8 @@ describe('advanced App entry pages through actual authenticated consumers', () =
     await curveTab(page, '温度')
     expect(curve().findByProps({ className: 'analysis-cursor' }).children.join('')).toContain('10 °C')
     expect(page.root.findByProps({ ariaLabel: '费用 ≈3.42 CNY' })).toBeDefined()
-    expect(JSON.stringify(page.toJSON())).toContain('按默认电价估算')
+    await act(async () => { page.root.findByProps({ ariaLabel: '查看充电概览说明' }).props.onClick({ stopPropagation() {} }) })
+    expect(platform.showModal.mock.lastCall?.[0].content).toContain('按默认电价估算')
     expect(JSON.stringify([...platform.values.values()])).not.toMatch(/charge_details|charger_actual_current|outside_temp/)
   })
   it('keeps missing charging samples unknown and rejects a late hidden charge waveform', async () => {
@@ -308,7 +390,8 @@ describe('advanced App entry pages through actual authenticated consumers', () =
     })
     let page = await mount('chargeCurves', { chargeId: '4' })
     expect(page.root.findAllByType('canvas' as React.ElementType)).toHaveLength(0)
-    expect(JSON.stringify(page.toJSON())).toContain('缺少合格的')
+    await act(async () => { page.root.findByProps({ ariaLabel: '查看充电电量变化说明' }).props.onClick({ stopPropagation() {} }) })
+    expect(platform.showModal.mock.lastCall?.[0].content).toContain('采样')
     await act(async () => { platform.unload(); renderer!.unmount() }); renderer = null
     platform.request.mockImplementation(async ({ url }: { url: string }) => {
       if (url.endsWith('/cars')) return respond({ cars: [car] })
@@ -359,13 +442,16 @@ describe('advanced App entry pages through actual authenticated consumers', () =
     })
     const page = await mount('curves', { id: '1' })
     expect(page.root.findAllByType('canvas' as React.ElementType)).toHaveLength(1)
-    expect(platform.context.moveTo.mock.calls.length + platform.context.lineTo.mock.calls.length).toBeLessThanOrEqual(604)
-    expect(page.root.findAllByProps({ className: 'muted analysis-plot-thinned' })).toHaveLength(1)
+    const counts = countsInEachPaint([...platform.context.moveTo.mock.invocationCallOrder, ...platform.context.lineTo.mock.invocationCallOrder])
+    expect(counts).not.toHaveLength(0)
+    for (const count of counts) expect(count).toBeLessThanOrEqual(620)
+    const explanation = page.root.findByProps({ ariaLabel: '查看速度曲线说明' })
+    await act(async () => { explanation.props.onClick({ stopPropagation() {} }) })
+    expect(platform.showModal.mock.lastCall?.[0].content).toContain('真实采样点')
     await curveTab(page, '功率')
     const power = page.root.findByProps({ className: 'card analysis-curve' })
-    const slider = power.findByType('slider' as React.ElementType)
-    expect(slider.props.max).toBe(19999)
-    await act(async () => { slider.props.onChange({ detail: { value: 19000 } }) })
+    expect(power.findAllByType('slider' as React.ElementType)).toHaveLength(0)
+    await act(async () => { power.findByProps({ id: 'analysis-power-plot' }).props.onTouchStart({ touches: [{ clientX: 52 + 218 * 19000 / 19999 }] }) })
     expect(power.findByProps({ className: 'analysis-cursor' }).children.join('')).toContain('0 kW')
     expect(JSON.stringify([...platform.values.values()])).not.toContain('drive_details')
   })
@@ -382,18 +468,22 @@ describe('advanced App entry pages through actual authenticated consumers', () =
     })
     const page = await mount('curves', { id: '1' })
     expect(page.root.findAllByType('canvas' as React.ElementType)).toHaveLength(1)
-    expect(platform.context.draw).toHaveBeenCalledTimes(1)
+    expect(platform.context.clearRect).toHaveBeenCalledWith(0, 0, 280, 180)
     const tabs = page.root.findAllByType('button').filter(node => String(node.props.className).includes('analysis-curve-tab'))
-    expect(tabs.map(node => node.children.join(''))).toEqual(['速度', '距离', '功率', '电量', '海拔'])
+    expect(tabs.map(node => node.children.join(''))).toEqual(['速度', '距离', '功率', '能耗', '电量', '海拔'])
     expect(page.root.findByProps({ className: 'card analysis-curve' }).findByProps({ className: 'section-title' }).children.join('')).toBe('速度曲线')
     expect(page.root.findByProps({ ariaLabel: '距离 10 km' })).toBeDefined()
     expect(page.root.findByProps({ ariaLabel: '最大值 60 km/h' })).toBeDefined()
     expect(page.root.findByProps({ ariaLabel: '已用 1%' })).toBeDefined()
     expect(page.root.findByProps({ ariaLabel: '采样均值 0 kW' })).toBeDefined()
+    await curveTab(page, '能耗')
+    const consumption = page.root.findAllByProps({ id: 'analysis-consumption' }).find(node => node.props.points)!
+    expect(consumption.props.unit).toBe('kWh/100km')
+    expect(consumption.props.points.map((point: { value: number | null }) => point.value)).toEqual([null, 0, 5 / 60 * 100])
     await curveTab(page, '功率')
     const power = page.root.findByProps({ className: 'card analysis-curve' })
     expect(power.findByProps({ className: 'analysis-cursor' }).children.join('')).toContain('-5 kW')
-    await act(async () => { power.findByType('slider' as React.ElementType).props.onChange({ detail: { value: 1 } }) })
+    await act(async () => { power.findByProps({ id: 'analysis-power-plot' }).props.onTouchStart({ touches: [{ clientX: 161 }] }) })
     expect(power.findByProps({ className: 'analysis-cursor' }).children.join('')).toContain('0 kW')
     const cursorTimes = page.root.findAllByProps({ className: 'analysis-cursor' }).map(node => node.children.join('').split(' · ')[0])
     expect(new Set(cursorTimes).size).toBe(1)
@@ -483,7 +573,7 @@ describe('advanced App entry pages through actual authenticated consumers', () =
     const page = await mount('efficiency')
     expect(page.root.findByProps({ ariaLabel: '平均能耗 -5 kWh/100km' })).toBeDefined()
     expect(page.root.findByProps({ ariaLabel: '合格行程 1 次' })).toBeDefined()
-    expect(page.root.findByProps({ className: 'analysis-coverage' }).findAllByType('text').map(node => node.children.join('')).join(' ')).toBe('数据读取完成')
+    expect(page.root.findAllByProps({ ariaLabel: '查看数据范围说明' })).toHaveLength(0)
     const { historyCacheKey, readHistoryCache } = await import('../../services/history_cache')
     const cached = readHistoryCache<{ id: string }>({ getStorageSync: (key: string) => platform.values.get(key), setStorageSync() {} }, historyCacheKey('drives', 'analysis-user', 'analysis-car', 'https://api.example.test'))
     expect(cached).toHaveLength(2)
@@ -508,7 +598,8 @@ describe('advanced App entry pages through actual authenticated consumers', () =
     await act(async () => { platform.hide(); renderer!.unmount() }); renderer = null
     platform.request.mockRejectedValue(new Error('offline'))
     page = await mount('stats')
-    expect(JSON.stringify(page.toJSON())).toContain('本机缓存')
+    await act(async () => { page.root.findByProps({ ariaLabel: '查看数据范围说明' }).props.onClick({ stopPropagation() {} }) })
+    expect(platform.showModal.mock.lastCall?.[0].content).toContain('本机缓存')
     expect(page.root.findByProps({ ariaLabel: '平均能耗 -5 kWh/100km' })).toBeDefined()
     await act(async () => { platform.unload(); renderer!.unmount() }); renderer = null
     let release: ((value: unknown) => void) | null = null
@@ -534,4 +625,75 @@ describe('advanced App entry pages through actual authenticated consumers', () =
     expect(JSON.stringify(page.toJSON())).toContain('Current vehicle route')
     expect(JSON.stringify(page.toJSON())).not.toContain('Stale vehicle route')
   })
+})
+
+it('renders same-owner cached curve summary while verified vehicles are still loading without issuing detail requests', async () => {
+  const { writeCarsCache } = await import('../../services/cars_cache')
+  const { writeHistoryCache, historyCacheKey } = await import('../../services/history_cache')
+  const { normalizeDrive } = await import('../../services/api')
+  const storage = { getStorageSync: (key: string) => platform.values.get(key), setStorageSync: (key: string, value: unknown) => platform.values.set(key, value), getStorageInfoSync: () => ({ keys: [...platform.values.keys()] }) }
+  const cachedCar = { id: 7, stableId: 'analysis-car', name: 'Cached car', model: null, trim: null, exteriorColor: null, wheelType: null, displayName: null }
+  expect(writeCarsCache(storage, 'analysis-user', 'https://api.example.test', [cachedCar])).toBe(true)
+  expect(writeHistoryCache(storage, historyCacheKey('drives', 'analysis-user', 'analysis-car', 'https://api.example.test'), [normalizeDrive(raw(1))!])).toBe(true)
+  let release!: (value: unknown) => void
+  platform.request.mockImplementation(({ url }: { url: string }) => url.endsWith('/cars') ? new Promise(resolve => { release = resolve }) : Promise.resolve(respond({ drives: [], meta: { page: 1, show: 20, total_pages: 1 } })))
+  const page = await mount('curves', { id: '1' })
+  expect(page.root.findByProps({ ariaLabel: '距离 10 km' })).toBeDefined()
+  expect(JSON.stringify(page.toJSON())).toContain('正在读取行程采样')
+  expect(JSON.stringify(page.toJSON())).not.toContain('暂无可验证的行程采样')
+  expect(platform.request.mock.calls.some(([request]) => request.url.endsWith('/drives/1'))).toBe(false)
+  await act(async () => { platform.hide(); release(respond({ cars: [car] })) }); await flush()
+  expect(platform.request.mock.calls.some(([request]) => request.url.endsWith('/drives/1'))).toBe(false)
+})
+
+it.each(['curves', 'chargeCurves'] as const)('loads %s detail while historical list is pending', async kind => {
+  let release!: (value: unknown) => void
+  const charge = { charge_id: 4, source: 'telemetry_mqtt', quality_state: 'observed', start_date: start, end_date: end,
+    charge_details: [{ date: start, battery_level: 20 }, { date: end, battery_level: 30 }] }
+  platform.request.mockImplementation(({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return Promise.resolve(respond({ cars: [car] }))
+    if (url.endsWith('/drives/1')) return Promise.resolve(respond({ drive: { ...raw(1), drive_details: [{ date: start, speed: 10 }, { date: end, speed: 20 }] } }))
+    if (url.endsWith('/charges/4')) return Promise.resolve(respond({ charge }))
+    return new Promise(resolve => { release = resolve })
+  })
+  const page = await mount(kind, kind === 'curves' ? { id: '1' } : { chargeId: '4' })
+  expect(page.root.findAllByType('canvas' as React.ElementType)).toHaveLength(1)
+  expect(page.root.findByProps({ className: 'analysis-cursor' }).children.join('')).toContain(kind === 'curves' ? '10 km/h' : '20 %')
+  expect(release).toBeDefined()
+  await act(async () => { platform.hide(); release(respond({ [kind === 'curves' ? 'drives' : 'charges']: [], meta: { page: 1, show: 20, total_pages: 1 } })) }); await flush()
+})
+
+it('withdraws a cached curve summary when the verified detail is quarantined', async () => {
+  const { writeCarsCache } = await import('../../services/cars_cache')
+  const { writeHistoryCache, historyCacheKey } = await import('../../services/history_cache')
+  const { normalizeDrive } = await import('../../services/api')
+  const storage = { getStorageSync: (key: string) => platform.values.get(key), setStorageSync: (key: string, value: unknown) => platform.values.set(key, value), getStorageInfoSync: () => ({ keys: [...platform.values.keys()] }) }
+  const cachedCar = { id: 7, stableId: 'analysis-car', name: 'Cached car', model: null, trim: null, exteriorColor: null, wheelType: null, displayName: null }
+  expect(writeCarsCache(storage, 'analysis-user', 'https://api.example.test', [cachedCar])).toBe(true)
+  expect(writeHistoryCache(storage, historyCacheKey('drives', 'analysis-user', 'analysis-car', 'https://api.example.test'), [normalizeDrive(raw(1))!])).toBe(true)
+  platform.request.mockImplementation(({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return Promise.resolve(respond({ cars: [car] }))
+    if (url.endsWith('/drives/1')) return Promise.resolve(respond({ drive: { ...raw(1), quality_state: 'quarantined' } }))
+    return new Promise(() => {})
+  })
+  const page = await mount('curves', { id: '1' })
+  expect(JSON.stringify(page.toJSON())).toContain('该行程当前被隔离')
+  expect(page.root.findAllByProps({ className: 'card analysis-curve-summary' })).toHaveLength(0)
+  expect(page.root.findAllByType('canvas' as React.ElementType)).toHaveLength(0)
+})
+
+
+it('clears a cached curve summary when online verification returns no vehicles', async () => {
+  const { writeCarsCache } = await import('../../services/cars_cache')
+  const { writeHistoryCache, historyCacheKey } = await import('../../services/history_cache')
+  const { normalizeDrive } = await import('../../services/api')
+  const storage = { getStorageSync: (key: string) => platform.values.get(key), setStorageSync: (key: string, value: unknown) => platform.values.set(key, value), getStorageInfoSync: () => ({ keys: [...platform.values.keys()] }) }
+  const cachedCar = { id: 7, stableId: 'analysis-car', name: 'Cached car', model: null, trim: null, exteriorColor: null, wheelType: null, displayName: null }
+  expect(writeCarsCache(storage, 'analysis-user', 'https://api.example.test', [cachedCar])).toBe(true)
+  expect(writeHistoryCache(storage, historyCacheKey('drives', 'analysis-user', 'analysis-car', 'https://api.example.test'), [normalizeDrive(raw(1))!])).toBe(true)
+  platform.request.mockImplementation(({ url }: { url: string }) => Promise.resolve(respond(url.endsWith('/cars') ? { cars: [] } : {})))
+  const page = await mount('curves', { id: '1' })
+  expect(JSON.stringify(page.toJSON())).toContain('当前账号尚未绑定车辆')
+  expect(page.root.findAllByProps({ className: 'card analysis-curve-summary' })).toHaveLength(0)
+  expect(platform.request.mock.calls.some(([request]) => request.url.endsWith('/drives/1'))).toBe(false)
 })

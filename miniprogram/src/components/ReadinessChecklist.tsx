@@ -1,5 +1,6 @@
 import { Button, Text, View } from '@tarojs/components'
 import { useState } from 'react'
+import Taro from '@tarojs/taro'
 import { diagnosticSteps, type DiagnosticInput } from '../domain/diagnostic'
 import { readinessViewFor, toReadinessView } from '../domain/readiness'
 import { sourceLabel } from '../domain/data_labels'
@@ -20,9 +21,10 @@ type Props = {
   pairing?: TelemetryPairing | null
   sessionReady?: boolean
   diagnostics?: Omit<DiagnosticInput, 'items' | 'pairing' | 'sessionReady'>
+  requestFailures?: Partial<Record<'status' | 'readiness' | 'pairing', string>>
 }
 
-export default function ReadinessChecklist({ items = [], pairing, sessionReady = false, diagnostics }: Props) {
+export default function ReadinessChecklist({ items = [], pairing, sessionReady = false, diagnostics, requestFailures = {} }: Props) {
   const [expanded, setExpanded] = useState<string | null>(null)
   const [showSetup, setShowSetup] = useState(false), [showItems, setShowItems] = useState(false)
   const steps = diagnosticSteps({ ...diagnostics, items, pairing, sessionReady })
@@ -34,7 +36,13 @@ export default function ReadinessChecklist({ items = [], pairing, sessionReady =
   const pairingLabel = pairing?.status === 'available' ? '服务端报告就绪' : pairing?.status === 'pairing_required' ? '需要确认' : '待服务端确认'
   return (
     <View className="card readiness-compact">
-      <View className="visual-heading"><VisualIcon name="cloud" /><Text className="section-title">数据状态</Text></View>
+      <View className="visual-heading"><VisualIcon name="cloud" /><Text className="section-title">数据状态</Text>
+        {Object.keys(requestFailures).length ? <Button className="readiness-toggle" ariaLabel="查看请求失败详情" onClick={() => {
+          const labels = { status: '车辆状态', readiness: '数据能力', pairing: '配对状态' }
+          void Taro.showModal({ title: '读取失败详情', content: (Object.keys(requestFailures) as (keyof typeof labels)[])
+            .map(key => `${labels[key]}：${requestFailures[key]}`).join('\n'), showCancel: false })
+        }}>!</Button> : null}
+      </View>
       <Text className="muted">只读诊断：各项证据独立，点开条目查看原因；未核验不等于故障，也不代表没有记录。</Text>
       <View className="readiness-summary">
         <Text className="readiness-summary-pill ready">{readyCount} 项已有证据</Text>
@@ -54,7 +62,7 @@ export default function ReadinessChecklist({ items = [], pairing, sessionReady =
         </View> : null}
       </View>)}
       <Button className="readiness-toggle" onClick={() => setShowSetup(!showSetup)} ariaLabel="连接与授权详情">连接与授权详情 {showSetup ? '−' : '+'}</Button>
-      <View hidden={!showSetup} className="readiness-setup-details">
+      <View className={`readiness-setup-details${showSetup ? '' : ' is-panel-hidden'}`}>
       <Text className="muted">胎压为有界本机前台观测历史；行程与充电提示仅在前台。订阅通知尚未接入（UNSUPPORTED）。</Text>
       <View className="status">
         <View className="visual-heading"><VisualIcon name="account" /><Text className="status-label">微信会话</Text></View>
@@ -77,7 +85,7 @@ export default function ReadinessChecklist({ items = [], pairing, sessionReady =
       {readiness.lastObservedAt ? <Text className="muted">最近观测：{reportTime(readiness.lastObservedAt)}</Text> : null}
       </View>
       <Button className="readiness-toggle" onClick={() => setShowItems(!showItems)} ariaLabel="服务端能力报告">服务端能力报告 {showItems ? '−' : '+'}</Button>
-      <View hidden={!showItems} className="readiness-capability-details">
+      <View className={`readiness-capability-details${showItems ? '' : ' is-panel-hidden'}`}>
       {items.length ? <Text className="readiness-count">服务端返回 {items.length} 项 · 数据可用 {items.filter(item => toReadinessView(item.status).ready).length} 项</Text> : null}
       {items.filter(item => item.key !== 'telemetry').map((item, index) => {
         const state = toReadinessView(item.status, item)

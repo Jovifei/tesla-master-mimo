@@ -2,6 +2,7 @@ import React from 'react'
 import renderer, { act } from 'react-test-renderer'
 import { expect, it, vi } from 'vitest'
 vi.mock('@tarojs/components', () => ({ Text: 'text', View: 'view', Image: 'image', Button: 'button' }))
+vi.mock('@tarojs/taro', () => ({ default: { showModal: vi.fn() } }))
 import ReadinessChecklist from './ReadinessChecklist'
 it('renders six independent evidence steps with read-only collapsible details and explicit unsupported capabilities', () => {
   const tree = renderer.create(<ReadinessChecklist />)
@@ -42,10 +43,12 @@ it('shows actual readiness rows without confusing live TPMS with stored history 
 
 it('keeps setup and capability details collapsed until requested instead of presenting a long unknown checklist', () => {
   const tree = renderer.create(<ReadinessChecklist />)
-  const setup = () => tree.root.findByProps({ className: 'readiness-setup-details' })
-  expect(setup().props.hidden).toBe(true)
-  expect(tree.root.findByProps({ className: 'readiness-capability-details' }).props.hidden).toBe(true)
+  const panel = (name: string) => tree.root.find(node => typeof node.props.className === 'string' && node.props.className.split(' ').includes(name))
+  expect(panel('readiness-setup-details').props.className).toContain('is-panel-hidden')
+  expect(panel('readiness-capability-details').props.className).toContain('is-panel-hidden')
   act(() => tree.root.findByProps({ ariaLabel: '连接与授权详情' }).props.onClick())
-  expect(setup().props.hidden).toBe(false)
+  expect(panel('readiness-setup-details').props.className).not.toContain('is-panel-hidden')
+  act(() => tree.root.findByProps({ ariaLabel: '服务端能力报告' }).props.onClick())
+  expect(panel('readiness-capability-details').props.className).not.toContain('is-panel-hidden')
   tree.unmount()
 })

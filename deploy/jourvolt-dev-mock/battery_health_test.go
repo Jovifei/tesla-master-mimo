@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func batteryHealthTestCapacities() []batteryCapacitySample {
@@ -20,6 +22,69 @@ func batteryHealthTestCapacities() []batteryCapacitySample {
 		})
 	}
 	return samples
+}
+
+func TestBatteryHealthCapacityHistoryUsesQualifiedRecentSamples(t *testing.T) {
+	base := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	samples := []batteryCapacitySample{{At: base.Add(time.Hour), CapacityKwh: 151}}
+	for i := 101; i >= 0; i-- {
+		samples = append(samples, batteryCapacitySample{At: base.Add(-time.Duration(i) * time.Hour), CapacityKwh: 60.123456})
+	}
+	report := deriveBatteryHealthReport(nil, samples, nil)
+	service := &telemetryService{store: &store{pool: &pgxpool.Pool{}}}
+	service.batteryHealthCache.Store("user\x001", batteryHealthCacheEntry{report: report, expires: time.Now().Add(time.Minute)})
+	a := &app{telemetry: service}
+	recorder := httptest.NewRecorder()
+	a.batteryHealth(recorder, httptest.NewRequest(http.MethodGet, "/v1/cars/1/battery-health", nil), "user", 1)
+	var body struct {
+		Data struct {
+			History []struct {
+				StartedAt   time.Time `json:"started_at"`
+				CapacityKwh float64   `json:"capacity_kwh"`
+			} `json:"capacity_history"`
+			Meta map[string]string `json:"capacity_history_meta"`
+		} `json:"data"`
+	}
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d", recorder.Code)
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Data.History) != 100 {
+		t.Fatalf("history length = %d, want 100", len(body.Data.History))
+	}
+	for i, point := range body.Data.History {
+		if !point.StartedAt.Equal(base.Add(-time.Duration(i)*time.Hour)) || point.CapacityKwh != 60.123456 {
+			t.Fatalf("point %d = %+v", i, point)
+		}
+	}
+	for key, want := range map[string]string{"unit": "kWh", "source": "teslamate_archive", "method": "charge_energy_delta_over_soc_delta", "quality_state": "derived", "time_basis": "session_started_at"} {
+		if body.Data.Meta[key] != want {
+			t.Fatalf("history meta %s = %q, want %q", key, body.Data.Meta[key], want)
+		}
+	}
+}
+
+func TestBatteryHealthCapacityHistoryEmptyWhenUnavailable(t *testing.T) {
+	for _, service := range []*telemetryService{nil, {store: &store{pool: &pgxpool.Pool{}}}} {
+		if service != nil {
+			service.batteryHealthCache.Store("user\x001", batteryHealthCacheEntry{expires: time.Now().Add(time.Minute)})
+		}
+		recorder := httptest.NewRecorder()
+		(&app{telemetry: service}).batteryHealth(recorder, httptest.NewRequest(http.MethodGet, "/v1/cars/1/battery-health", nil), "user", 1)
+		var body struct {
+			Data struct {
+				History json.RawMessage `json:"capacity_history"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if string(body.Data.History) != "[]" {
+			t.Fatalf("history = %s, want []", body.Data.History)
+		}
+	}
 }
 
 func TestDeriveBatteryHealthReportUsesRecentCapacityAndFreshestTelemetry(t *testing.T) {

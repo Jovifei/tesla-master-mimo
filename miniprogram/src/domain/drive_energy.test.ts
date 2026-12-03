@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { Car, Charge, Drive, EnergyContract, EnergyMetric, RawDrive } from '../services/types'
-import { driveEnergyReceipt, mergeChargeEnergyRecord, mergeDriveEnergyRecord, resolveChargeEnergy, resolveDriveEnergy, sameEnergyInstant } from './drive_energy'
+import { driveEnergyReceipt, mergeChargeEnergyRecord, mergeDriveEnergyRecord, readCoveredDriveEnergy, resolveChargeEnergy, resolveDriveEnergy, sameEnergyInstant } from './drive_energy'
 
 const start = '2026-10-14T00:00:00.000000001Z', end = '2026-10-14T00:01:00.000000001Z'
 const raw = (extra: Partial<RawDrive> = {}): RawDrive => ({ drive_id: 4, start_date: start, end_date: end,
@@ -16,6 +16,17 @@ const drive = (input: RawDrive, vehicle?: Car): Drive => {
     energyConsumedKwh: energy.energyKwh, efficiencyWhKm: energy.efficiencyWhKm, energy, energyReceipt,
     startLatitude: null, startLongitude: null, endLatitude: null, endLongitude: null, qualityState: 'observed', qualityReason: null }
 }
+
+it('accepts an exact drive-local covered estimate without promoting it into net energy', () => {
+  const covered = { value_kwh: -0.12, unit: 'kWh', source: 'telemetry_mqtt', method: 'pack_power_integral',
+    measurement_point: 'battery_terminal', start_date: start, end_date: end, coverage_seconds: 45, coverage_ratio: 0.75 }
+  const input = raw({ covered_net_energy: covered, battery_details: null })
+  expect(readCoveredDriveEnergy(input)).toEqual({ energyKwh: -0.12, coverageRatio: 0.75 })
+  expect(resolveDriveEnergy(driveEnergyReceipt(input)).energyKwh).toBeNull()
+  expect(readCoveredDriveEnergy(raw({ covered_net_energy: { ...covered, coverage_seconds: 22 } }))).toBeNull()
+  expect(readCoveredDriveEnergy(raw({ covered_net_energy: { ...covered, start_date: start.replace('001Z', '002Z') } }))).toBeNull()
+  expect(readCoveredDriveEnergy(raw({ covered_net_energy: { ...covered, value_kwh: 0 } }))).toEqual({ energyKwh: 0, coverageRatio: 0.75 })
+})
 
 describe('qualified per-drive energy inputs', () => {
   it('estimates independently when Fleet explicitly lacks a verified net-energy value', () => {
@@ -411,4 +422,65 @@ describe('canonical drive and charge energy merge', () => {
     const revoked = mergeChargeEnergyRecord(refreshed, unknown, refreshed)
     expect(mergeChargeEnergyRecord(revoked, weak, revoked).energy).toMatchObject({ acInputKwh: null, inputEnergyKwh: null })
   })
+})
+
+const calibratedPack = (value: number) => ({ value_kwh: value, unit: 'kWh', method: 'pack_power_integral', measurement_point: 'battery_terminal',
+  source: 'telemetry_mqtt', source_field: 'PackVoltage*PackCurrent', quality: 'estimated', start_date: start, end_date: end,
+  time_basis: 'collector_received_at', coverage_kind: 'time', coverage_seconds: 55, coverage_ratio: 55 / 60, covered_energy_kwh: value,
+  max_pair_skew_seconds: 2, integration_max_gap_seconds: 5, current_polarity: 'negative_current_charging', calibration_basis: 'same_vehicle_charge_counter_soc',
+  calibration_sample_count: 20, calibration_agreement_ratio: 0.98, calibration_counter_kwh: 1, calibration_integral_ratio: 0.75,
+  calibration_coverage_seconds: 60, calibration_start_date: '2026-10-13T23:58:00Z', calibration_end_date: '2026-10-13T23:59:00Z' })
+
+it('qualifies calibrated battery terminal energy and preserves signed or zero values across receipt serialization', () => {
+  for (const value of [-0.25, 0, 1.2]) {
+    const input = raw({ energy_contract: { version: 1, net_energy: calibratedPack(value) } })
+    for (const receipt of [driveEnergyReceipt(input), JSON.parse(JSON.stringify(driveEnergyReceipt(input)))]) {
+      expect(resolveDriveEnergy(receipt)).toMatchObject({ energyKwh: value, efficiencyWhKm: value * 500, quality: 'estimated', source: 'power_samples', evidence: { method: 'pack_power_integral', current_polarity: 'negative_current_charging' } })
+    }
+  }
+})
+it.each([
+  { unit: 'Wh' }, { source: 'other' }, { source_field: 'PackCurrent' }, { measurement_point: 'drive_power' },
+  { quality: 'reported' }, { time_basis: 'vehicle_time' }, { coverage_kind: 'endpoints' },
+  { coverage_ratio: 0.849 }, { coverage_ratio: 1.001 }, { coverage_seconds: -1 }, { coverage_seconds: 0 },
+  { coverage_seconds: 61 }, { coverage_ratio: 0.95 }, { covered_energy_kwh: null }, { covered_energy_kwh: 1.01 },
+  { max_pair_skew_seconds: 3 }, { integration_max_gap_seconds: 6 }, { current_polarity: 'unknown' },
+  { calibration_basis: 'other' }, { calibration_sample_count: 19 }, { calibration_sample_count: 20.5 },
+  { calibration_agreement_ratio: 0.979 }, { calibration_agreement_ratio: 1.01 }, { calibration_counter_kwh: 0.99 },
+  { calibration_integral_ratio: 0.74 }, { calibration_integral_ratio: 1.26 }, { calibration_coverage_seconds: 59 }, { calibration_coverage_seconds: 61 },
+  { calibration_start_date: '2026-10-10T23:58:00Z', calibration_end_date: '2026-10-10T23:59:00Z' },
+  { calibration_start_date: '2026-10-13T23:59:00Z', calibration_end_date: '2026-10-13T23:58:00Z' },
+  { calibration_start_date: '2026-10-13T23:58:00' }, { start_date: '2026-10-14T00:00:01Z' },
+  { value_kwh: Number.NaN },
+])('rejects pack energy when calibration or coverage is invalid: %j', change => {
+  const input = raw({ energy_contract: { version: 1, net_energy: { ...calibratedPack(1), ...change } } })
+  expect(resolveDriveEnergy(input, car).energyKwh).toBeNull()
+})
+it('does not qualify pack energy with missing version or mismatched raw source, and honors explicit revocation', () => {
+  const proof = calibratedPack(1)
+  expect(resolveDriveEnergy(raw({ energy_contract: { net_energy: proof } }), car).energyKwh).toBeNull()
+  expect(resolveDriveEnergy(raw({ source: 'teslamate_archive', energy_contract: { version: 1, net_energy: proof } }), car).energyKwh).toBeNull()
+  const prior = drive(raw({ energy_contract: { version: 1, net_energy: proof } }), car)
+  const revoked = drive(raw({ energy_contract: { version: 1, net_energy: { ...proof, value_kwh: null, quality: 'unknown' } } }), car)
+  expect(mergeDriveEnergyRecord(prior, revoked, revoked).energy?.energyKwh).toBeNull()
+})
+it('retains a validated battery-terminal estimate across same-window sparse refresh but rejects changed scope', () => {
+  const proof = calibratedPack(-0.25)
+  const prior = drive(raw({ energy_contract: { version: 1, net_energy: proof } }), car)
+  const reopened = JSON.parse(JSON.stringify(prior)) as Drive
+  const weak = drive(raw({ energy_contract: null, battery_details: null, odometer_details: null }))
+  const retained = mergeDriveEnergyRecord(reopened, weak, reopened)
+  expect(retained.energy).toMatchObject({ energyKwh: -0.25, quality: 'estimated', evidence: { method: 'pack_power_integral' } })
+  const moved = drive(raw({ end_date: '2026-10-14T00:02:00.000000001Z', energy_contract: null, battery_details: null }))
+  expect(mergeDriveEnergyRecord(reopened, moved, moved).energy?.energyKwh).toBeNull()
+  const wrongVersion = { ...reopened, energyReceipt: { ...reopened.energyReceipt, energy_contract: { version: 2, net_energy: proof } } }
+  expect(mergeDriveEnergyRecord(wrongVersion, { ...weak, energyReceipt: undefined }, wrongVersion).energy?.energyKwh).toBeNull()
+})
+
+it('rejects a calibration ending after the current clock even when near the drive', () => {
+  vi.useFakeTimers()
+  try {
+    vi.setSystemTime(new Date('2026-10-13T23:58:30Z'))
+    expect(resolveDriveEnergy(raw({ energy_contract: { version: 1, net_energy: calibratedPack(1) } }), car).energyKwh).toBeNull()
+  } finally { vi.useRealTimers() }
 })

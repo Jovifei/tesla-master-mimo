@@ -1,3 +1,5 @@
+import { driveConsumptionPoints } from '../../domain/drive_consumption'
+import InfoTip from '../../components/InfoTip'
 import { useAppearance } from '../../services/appearance'
 import { Button, Canvas, Picker, Slider, Text, View } from '@tarojs/components'
 import Taro, { useDidHide, useDidShow, useRouter, useUnload } from '@tarojs/taro'
@@ -5,7 +7,7 @@ import { useEffect, useRef, useState } from 'react'
 import MetricValue, { displayNumber, peakSpeedKmh } from '../../components/MetricValue'
 import HistoryDateChips from '../../components/HistoryDateChips'
 import LoadingIndicator from '../../components/LoadingIndicator'
-import EvidenceCurve, { chargeCurveProvenance } from '../../components/EvidenceCurve'
+import EvidenceCurve, { chargeCurveProvenance, initialChargeCurveIndex } from '../../components/EvidenceCurve'
 import SectionHeading from '../../components/SectionHeading'
 import SubpageHeader from '../../components/SubpageHeader'
 import { analysisDay, analysisGroups, analysisKind, analysisTitles, buildParkedWindows, calendarCells, distanceCurveEstimates, efficiencyDistribution, efficiencySpeedGroups, selectCurveSamples } from '../../domain/analysis'
@@ -15,7 +17,7 @@ import { acceptHistoryDetail } from '../../domain/history_controller'
 import { emptyHistoryQuery, filterHistory, historyDateTime, historyDetailDateTime, normalizeHistoryQuery, selectHistoryDate, type HistoryQuery } from '../../domain/history_query'
 import { sourceLabel } from '../../domain/data_labels'
 import { toChineseDisplayAddress } from '../../domain/address_display'
-import { analysisApi } from '../../services/analysis_api'
+import { analysisApi, driveSensorPoints } from '../../services/analysis_api'
 import { createParkedProofVerifier, parkedProofKey } from '../../services/parked_proof'
 import type { ChargeEvidence, DriveEvidence, ParkedDetail } from '../../services/analysis_types'
 import { ApiError, ensureWechatSession, getApiOrigin, getApiSessionGeneration, matelinkApi } from '../../services/api'
@@ -61,14 +63,16 @@ export default function AnalysisPage() {
   const [parkingDrives, setParkingDrives] = useState<Drive[]>([])
   const [parkingProofs, setParkingProofs] = useState<Set<string>>(() => new Set()), [parkingLimit, setParkingLimit] = useState(30), [checkingParking, setCheckingParking] = useState(false)
   const [status, setStatus] = useState<HistoryStatus>(initialStatus), [loading, setLoading] = useState(false), [error, setError] = useState<string | null>(null)
+  const [cacheSaveFailed, setCacheSaveFailed] = useState(false)
   const [query, setQuery] = useState<HistoryQuery>(emptyHistoryQuery())
   const [year, setYear] = useState<string | null>(targetDay ? targetDay.slice(0, 4) : null), [month, setMonth] = useState<string | null>(targetDay ? targetDay.slice(0, 7) : null), [day, setDay] = useState<string | null>(targetDay || null)
   const [eventKind, setEventKind] = useState<'all' | 'drive' | 'charge' | 'parked'>('all')
   const [evidence, setEvidence] = useState<DriveEvidence | null>(null), [parked, setParked] = useState<ParkedDetail | null>(null), [standby, setStandby] = useState<ParkedDetail[]>([])
   const [chargeEvidence, setChargeEvidence] = useState<ChargeEvidence | null>(null)
   const [chargeDetail, setChargeDetail] = useState<Charge | null>(null), [detailLoading, setDetailLoading] = useState(false)
+  const [detailQuarantined, setDetailQuarantined] = useState(false)
   const [sampleIndex, setSampleIndex] = useState(0), [recordCategory, setRecordCategory] = useState<'distance' | 'duration' | 'energy' | 'charge'>('distance')
-  const [curveTab, setCurveTab] = useState<'speed' | 'distance' | 'power' | 'soc' | 'elevation'>('speed')
+  const [curveTab, setCurveTab] = useState<'speed' | 'distance' | 'power' | 'consumption' | 'soc' | 'elevation'>('speed')
   const [chargeCurveTab, setChargeCurveTab] = useState<'soc' | 'power' | 'voltage' | 'current' | 'temperature'>('soc')
   useEffect(() => {
     const points = evidence?.points ?? []
@@ -88,10 +92,10 @@ export default function AnalysisPage() {
     try { const token = owner.current; return Boolean(token && token.epoch === requestEpoch.current && token.generation === getApiSessionGeneration() && token.origin === getApiOrigin() && token.user === readAppSession(Taro)?.userId) } catch { return false }
   }
   const invalidate = () => { requestEpoch.current++; detailEpoch.current++; owner.current = null; setLoading(false); setDetailLoading(false) }
-  const clear = () => { setCars([]); setCar(null); setDrives([]); setCharges([]); setParkingDrives([]); setParkingProofs(new Set()); setParkingLimit(30); setCheckingParking(false); parkingVerifier.current = null; drivesRef.current = []; chargesRef.current = []; setEvidence(null); setChargeEvidence(null); evidenceEpoch.current = null; setSampleIndex(0); setParked(null); setStandby([]); setChargeDetail(null); setStatus(initialStatus) }
+  const clear = () => { setCars([]); setCar(null); setDrives([]); setCharges([]); setParkingDrives([]); setParkingProofs(new Set()); setParkingLimit(30); setCheckingParking(false); parkingVerifier.current = null; drivesRef.current = []; chargesRef.current = []; setEvidence(null); setChargeEvidence(null); setDetailQuarantined(false); evidenceEpoch.current = null; setSampleIndex(0); setParked(null); setStandby([]); setChargeDetail(null); setStatus(initialStatus) }
   const updateQuery = (patch: Partial<HistoryQuery>) => setQuery(previous => normalizeHistoryQuery({ ...previous, ...patch }))
   const load = async () => {
-    invalidate(); clear(); setError(null)
+    invalidate(); clear(); setError(null); setCacheSaveFailed(false)
     const epoch = requestEpoch.current
     setLoading(true)
     await ensureWechatSession()
@@ -103,6 +107,7 @@ export default function AnalysisPage() {
     owner.current = { user: session.userId, origin, generation: getApiSessionGeneration(), epoch }
     const active = () => requestEpoch.current === epoch && current()
     setLoading(true)
+    setDetailLoading(Boolean(kind === 'curves' && params.id || kind === 'chargeCurves' && params.chargeId))
     const restore = (vehicle: Car) => {
       const driveRows = needsDrives ? readHistoryCache<Drive>(Taro, historyCacheKey('drives', session.userId!, vehicle.stableId, origin)) : []
       const chargeRows = needsCharges ? readHistoryCache<Charge>(Taro, historyCacheKey('charges', session.userId!, vehicle.stableId, origin)) : []
@@ -111,16 +116,40 @@ export default function AnalysisPage() {
       if (driveRows.length || chargeRows.length) setLoading(false)
     }
     try {
+      const cachedCars = readCarsCache(Taro, session.userId, origin)
+      const stored = selectedStable.current ?? String(Taro.getStorageSync(carSelectionStorageKey(session.userId)) ?? '')
+      const cachedCar = cachedCars.find(item => item.stableId === stored) ?? cachedCars[0]
+      if (cachedCar && active()) { setCars(cachedCars); setCar(cachedCar); restore(cachedCar) }
+    } catch { /* Scoped cached data remains optional and grants no online vehicle authority. */ }
+    try {
       const vehicles = await matelinkApi.getCars()
       if (!active()) return
       setCars(vehicles)
       const stored = selectedStable.current ?? String(Taro.getStorageSync(carSelectionStorageKey(session.userId)) ?? '')
       const selected = vehicles.find(item => item.stableId === stored) ?? vehicles[0]
-      if (!selected) { setError('当前账号尚未绑定车辆'); return }
+      if (!selected) { clear(); setDetailLoading(false); setError('当前账号尚未绑定车辆'); return }
       setCar(selected); selectedStable.current = selected.stableId
       parkingVerifier.current = createParkedProofVerifier(selected, active)
       try { Taro.setStorageSync(carSelectionStorageKey(session.userId), selected.stableId) } catch { /* online use remains available */ }
       restore(selected)
+      if (kind === 'curves' && params.id) {
+        setDetailLoading(true)
+        void analysisApi.getDriveEvidence(selected, params.id, { isCurrent: active }).then(detail => {
+          if (!active()) return
+          if (isHistoryQuarantined(detail.drive)) { setEvidence(null); setDetailQuarantined(true); setError('该行程当前被隔离，未展示采样或统计。') }
+          else { setDetailQuarantined(false); evidenceEpoch.current = epoch; setEvidence(detail) }
+        }).catch(reason => { if (active()) setError(reason instanceof ApiError ? reason.message : '无法读取当前行程曲线') })
+          .finally(() => { if (active()) setDetailLoading(false) })
+      }
+      if (kind === 'chargeCurves' && params.chargeId) {
+        setDetailLoading(true)
+        void analysisApi.getChargeEvidence(selected, params.chargeId, { isCurrent: active }).then(detail => {
+          if (!active()) return
+          if (isHistoryQuarantined(detail.charge)) { setChargeEvidence(null); setError('该充电记录当前被隔离，未展示采样或统计。') }
+          else { evidenceEpoch.current = epoch; setChargeEvidence(detail); setSampleIndex(initialChargeCurveIndex(detail.points)) }
+        }).catch(reason => { if (active()) setError(reason instanceof ApiError ? reason.message : '当前充电采样暂时不可用。') })
+          .finally(() => { if (active()) setDetailLoading(false) })
+      }
       const results = await Promise.allSettled([
         needsDrives ? analysisApi.getHistory(selected, 'drives', { isCurrent: active }) : Promise.resolve(null),
         needsCharges ? analysisApi.getHistory(selected, 'charges', { isCurrent: active }) : Promise.resolve(null),
@@ -148,16 +177,7 @@ export default function AnalysisPage() {
         offline: false, cached: retainedD || retainedC || remoteDrives.status === 'rejected' || remoteCharges.status === 'rejected',
         reason: remoteDrives.status === 'rejected' || remoteCharges.status === 'rejected' ? 'request_failed'
           : retainedD || retainedC ? 'cached' : remoteD?.reason ?? remoteC?.reason ?? null })
-      if (!saved) setError('在线数据可读，但本次结果未完整保存到本机。')
-      if (kind === 'curves' && params.id) {
-        setDetailLoading(true)
-        try { const detail = await analysisApi.getDriveEvidence(selected, params.id, { isCurrent: active }); if (active()) {
-          if (isHistoryQuarantined(detail.drive)) { setEvidence(null); setError('该行程当前被隔离，未展示采样或统计。') }
-          else { evidenceEpoch.current = epoch; setEvidence(detail) }
-        } }
-        catch (reason) { if (active()) setError(reason instanceof ApiError ? reason.message : '无法读取当前行程曲线') }
-        finally { if (active()) setDetailLoading(false) }
-      }
+      setCacheSaveFailed(!saved)
       if (kind === 'timeline' && params.chargeId) {
         try {
           const detail = await matelinkApi.getChargeDetail(selected.id, params.chargeId, selected)
@@ -168,17 +188,6 @@ export default function AnalysisPage() {
             } else setError('当前充电详情尚无可验证记录。')
           }
         } catch (reason) { if (active()) setError(reason instanceof ApiError ? reason.message : '当前充电详情暂时不可用。') }
-      }
-      if (kind === 'chargeCurves' && params.chargeId) {
-        setDetailLoading(true)
-        try {
-          const detail = await analysisApi.getChargeEvidence(selected, params.chargeId, { isCurrent: active })
-          if (active()) {
-            if (isHistoryQuarantined(detail.charge)) { setChargeEvidence(null); setError('该充电记录当前被隔离，未展示采样或统计。') }
-            else { evidenceEpoch.current = epoch; setChargeEvidence(detail) }
-          }
-        } catch (reason) { if (active()) setError(reason instanceof ApiError ? reason.message : '当前充电采样暂时不可用。') }
-        finally { if (active()) setDetailLoading(false) }
       }
       if (kind === 'parked' && params.olderId && params.newerId) {
         const candidate = remoteD?.complete
@@ -200,6 +209,7 @@ export default function AnalysisPage() {
       }
     } catch (reason) {
       if (!active()) return
+      setDetailLoading(false)
       const cachedCars = readCarsCache(Taro, session.userId, origin)
       setCars(cachedCars)
       const stored = selectedStable.current ?? String(Taro.getStorageSync(carSelectionStorageKey(session.userId)) ?? '')
@@ -285,12 +295,13 @@ export default function AnalysisPage() {
   const estimatedDistances = distanceCurveEstimates(evidence?.points ?? [], evidence?.drive?.distanceKm)
   const distanceByPoint = new Map((evidence?.points ?? []).map((point, index) => [point, estimatedDistances[index]]))
   const curveProps = { selected: sampleIndex, onSelect: setSampleIndex, isCurrent: () => evidenceEpoch.current === requestEpoch.current && current() }
-  const curveDrive = evidence?.drive ?? null
+  const cachedCurveMatches = kind === 'curves' && params.id ? drives.filter(row => row.id === params.id && !isHistoryQuarantined(row) && !isHistoryIdentityAmbiguous(row)) : []
+  const curveDrive = detailQuarantined ? null : evidence ? evidence.drive : (cachedCurveMatches.length === 1 ? cachedCurveMatches[0] : null)
   const curveSoc = (value: number | null | undefined) => value != null && Number.isFinite(value) && value >= 0 && value <= 100 ? value : null
   const curveSocAt = (boundary: string | null | undefined) => {
     const at = Date.parse(boundary ?? ''), start = Date.parse(curveDrive?.startDate ?? ''), end = Date.parse(curveDrive?.endDate ?? '')
     if (!Number.isFinite(at)) return null
-    const samples = (evidence?.points ?? []).map(point => ({ at: Date.parse(point.date), value: curveSoc(point.batteryLevel) }))
+    const samples = driveSensorPoints(evidence, 'Soc').map(point => ({ at: Date.parse(point.date), value: curveSoc(point.value) }))
       .filter((point): point is { at: number; value: number } => Number.isFinite(point.at) && point.value != null)
     const exact = samples.filter(point => point.at === at).map(point => point.value)
     if (exact.length) return new Set(exact).size === 1 ? exact[0] : null
@@ -338,25 +349,11 @@ export default function AnalysisPage() {
       <Button className="button-secondary" loading={loading} onClick={() => { void load() }}>刷新</Button>
     </View></View> : null}
     {loading ? <LoadingIndicator label="正在读取当前车辆分析…" compact /> : null}
-    {car ? <View className="analysis-coverage"><Text>{status.offline ? '本机缓存' : status.cached ? '缓存数据' : status.drivesComplete && status.chargesComplete ? '数据读取完成' : status.reason === 'request_failed' ? '部分数据读取失败' : '数据正在补全'}</Text></View> : null}
-    {[...drives, ...charges].some(isHistoryIdentityAmbiguous) ? (
-      <View
-        className="history-identity-badge"
-        onClick={() => {
-          void Taro.showModal({
-            title: '历史记录提示',
-            content: '来源身份未确认的历史记录已保留，但未计入当前展示或统计。',
-            showCancel: false,
-            confirmText: '我知道了',
-          })
-        }}
-        ariaLabel="来源身份未确认的历史记录已保留，但未计入当前展示或统计"
-      >
-        <Text className="identity-badge-icon">ℹ</Text>
-        <Text className="history-identity-note">来源身份未确认的历史记录已保留，但未计入当前展示或统计。</Text>
-      </View>
-    ) : null}
+    {car && status.reason === 'request_failed' ? <Text className="error">部分数据读取失败，请重试。</Text> : null}
+    {car && (status.offline || status.cached || !status.drivesComplete || !status.chargesComplete) ? <InfoTip title="数据范围" content={status.offline ? '当前使用本机缓存。' : status.cached ? '当前包含缓存数据。' : '数据尚未全部读取，统计仅覆盖已读取的记录。'} /> : null}
+    {[...drives, ...charges].some(isHistoryIdentityAmbiguous) ? <InfoTip title="历史记录" content="来源身份未确认的历史记录已保留，但未计入当前展示或统计。" /> : null}
     {error ? <Text className="error">{error}</Text> : null}
+    {cacheSaveFailed ? <InfoTip title="离线记录" content="本次数据已正常显示，但未完整写入离线记录；可刷新重试或在设置中检查本机存储。" /> : null}
     {car && ['timeline', 'vampire', 'parked'].includes(kind) && parkingCandidates.length ? <View className="card">
       <Text className="muted">{checkingParking ? '正在核验驻车窗口…' : `已核验 ${windows.length}/${Math.min(parkingLimit, parkingCandidates.length)} 个驻车窗口；未确认的窗口不显示。`}</Text>
       {parkingLimit < parkingCandidates.length ? <Button className="button-secondary" onClick={() => setParkingLimit(previous => previous + 30)}>核验更多驻车窗口</Button> : null}
@@ -401,15 +398,15 @@ export default function AnalysisPage() {
       <View className="detail-tabs history-date-chips">
         {([['overview', '概览'], ['distribution', '分布'], ['records', '记录']] as const).map(([key, label]) => <Button key={key} className={`history-chip detail-tab ${efficiencyTab === key ? 'history-chip-selected' : ''}`} onClick={() => setEfficiencyTab(key)}>{label}</Button>)}
       </View>
-      <View hidden={efficiencyTab !== 'overview'}>
+      <View className={`efficiency-panel efficiency-panel-overview${efficiencyTab === 'overview' ? '' : ' is-panel-hidden'}`}>
       <View className="card"><SectionHeading icon="clock" title="时间窗口" /><View className="metric-grid">{[{ label: '近90天', rows: efficiencyDrives.filter(row => { const at = Date.parse(row.startDate ?? ''), now = Date.now(); return at >= now - 90 * 86400000 && at <= now }) },
         { label: '夏季（6–8月）', rows: efficiencyDrives.filter(row => [6, 7, 8].includes(new Date(row.startDate ?? '').getMonth() + 1)) }, { label: '冬季（12–2月）', rows: efficiencyDrives.filter(row => [12, 1, 2].includes(new Date(row.startDate ?? '').getMonth() + 1)) }].map(window => <MetricValue key={window.label} label={window.label} value={aggregateDriveHistory(window.rows).efficiency.value} unit="kWh/100km" icon="energy" />)}</View></View>
       </View>
-      <View hidden={efficiencyTab !== 'distribution'}>
+      <View className={`efficiency-panel efficiency-panel-distribution${efficiencyTab === 'distribution' ? '' : ' is-panel-hidden'}`}>
       <View className="card"><SectionHeading icon="chart" title="个人历史位置" /><View className="metric-grid"><MetricValue label="最低能耗" value={distribution.min} unit="kWh/100km" /><MetricValue label="中位数" value={distribution.median} unit="kWh/100km" /><MetricValue label="最高能耗" value={distribution.max} unit="kWh/100km" /></View></View>
       <View className="card"><SectionHeading icon="speed" title="按行程平均速度" />{efficiencySpeedGroups(efficiencyDrives).map(group => <MetricValue key={group.label} label={group.label} value={group.value} unit="kWh/100km" />)}</View>
       </View>
-      <View hidden={efficiencyTab !== 'records'}>
+      <View className={`efficiency-panel efficiency-panel-records${efficiencyTab === 'records' ? '' : ' is-panel-hidden'}`}>
       <View className="card"><SectionHeading icon="route" title="个人行程记录" />{distribution.trips.slice(0, efficiencyShown).map(trip => <View key={historyRowKey(trip.row)}><Text className="muted">P{trip.percentile} · {shown(trip.value, 'kWh/100km')}</Text><View className="analysis-percentile-track"><View style={{ width: `${trip.percentile}%` }} /></View>{driveRows([trip.row])}</View>)}</View>
 {distribution.trips.length > efficiencyShown ? <Button className="button-secondary" onClick={() => setEfficiencyShown(previous => previous + 10)}>查看更多行程</Button> : null}
       </View>
@@ -437,22 +434,30 @@ export default function AnalysisPage() {
     {car && kind === 'curves' ? <>
       {!params.id ? <View className="card"><Text className="section-title">选择行程</Text>{driveRows(visibleDrives)}</View> : null}
       {detailLoading ? <LoadingIndicator label="正在读取行程采样…" compact /> : null}
-      {evidence?.drive ? <View className="card analysis-curve-summary">
+      {curveDrive ? <View className="card analysis-curve-summary">
         <Text className="analysis-curve-route">{curveStart} → {curveEnd}</Text>
         <View className="analysis-curve-kpis">{curveKpis.map(item => <View className="analysis-curve-kpi" key={item.label} ariaLabel={`${item.label} ${item.value == null ? '暂无数据' : `${displayNumber(item.value, 1)}${item.unit ? `${item.unit === '%' ? '' : ' '}${item.unit}` : ''}`}`}>
           <Text className="analysis-curve-kpi-label">{item.label}</Text><Text className="analysis-curve-kpi-value">{item.value == null ? '暂无数据' : displayNumber(item.value, 1)}{item.value != null && item.unit ? <Text className="analysis-curve-kpi-unit">{`${item.unit === '%' ? '' : ' '}${item.unit}`}</Text> : null}</Text>
         </View>)}</View>
-        <Text className="muted">{sourceLabel(evidence.source)}</Text>
       </View> : null}
       {evidence ? <>
         <View className="analysis-curve-tabs history-date-chips">
-          {([['speed', '速度'], ['distance', '距离'], ['power', '功率'], ['soc', '电量'], ['elevation', '海拔']] as const).map(([key, label]) => <Button key={key} className={`history-chip analysis-curve-tab ${curveTab === key ? 'history-chip-selected' : ''}`} onClick={() => setCurveTab(key)}>{label}</Button>)}
+          {([['speed', '速度'], ['distance', '距离'], ['power', '功率'], ['consumption', '能耗'], ['soc', '电量'], ['elevation', '海拔']] as const).map(([key, label]) => <Button key={key} className={`history-chip analysis-curve-tab ${curveTab === key ? 'history-chip-selected' : ''}`} onClick={() => setCurveTab(key)}>{label}</Button>)}
         </View>
         {curveTab === 'speed' ? <EvidenceCurve {...curveProps} id="analysis-speed" title="速度曲线" unit="km/h" points={evidence.points} valueOf={point => point.speedKmh} /> : null}
-        {curveTab === 'distance' ? <><EvidenceCurve {...curveProps} id="analysis-distance" title="行程距离曲线 · 预估" unit="km" points={evidence.points} valueOf={point => distanceByPoint.get(point) ?? null} /><View className="analysis-distance-basis"><Text className="muted">距离分布按实际时间间隔积分速度，并以合格总距离归一；属于估算，缺失速度不作均匀分配。</Text></View></> : null}
-        {curveTab === 'power' ? <EvidenceCurve {...curveProps} id="analysis-power" title="功率曲线" unit="kW" points={evidence.points} valueOf={point => point.powerKw} /> : null}
-        {curveTab === 'soc' ? <EvidenceCurve {...curveProps} id="analysis-soc" title="电量" unit="%" points={evidence.points} valueOf={point => point.batteryLevel} /> : null}
+        {curveTab === 'distance' ? <><EvidenceCurve {...curveProps} id="analysis-distance" title="行程距离曲线 · 预估" unit="km" points={evidence.points} valueOf={point => distanceByPoint.get(point) ?? null} /><InfoTip title="距离估算" content="距离分布按实际时间间隔积分速度，并以合格总距离归一；属于估算，缺失速度不作均匀分配。" /></> : null}
+        {curveTab === 'power' ? <><EvidenceCurve {...curveProps} id="analysis-power" title={evidence.powerMeasurementPoint === 'battery_terminal' ? '电池功率（估算）' : '功率曲线'} unit="kW" points={evidence.points} valueOf={point => point.powerKw} />
+          {evidence.sensorMeta || evidence.sensorReason ? <><EvidenceCurve {...curveProps} id="analysis-pack-voltage" title="电池侧电压" unit="V" points={driveSensorPoints(evidence, 'PackVoltage')} valueOf={point => point.value} rangeMode="observed" />
+          <EvidenceCurve {...curveProps} id="analysis-pack-current" title="电池侧原始电流" unit="A" points={driveSensorPoints(evidence, 'PackCurrent')} valueOf={point => point.value} rangeMode="observed" /></> : null}</> : null}
+        {curveTab === 'consumption' ? <>{(() => { const points = driveConsumptionPoints(evidence.points); return points.some(point => point.value != null) ? <EvidenceCurve {...curveProps} id="analysis-consumption" title={evidence.powerMeasurementPoint === 'battery_terminal' ? '瞬时能耗（估算）' : '瞬时能耗'} unit="kWh/100km" points={points} valueOf={point => point.value} /> : <Text className="muted">暂无可用能耗采样</Text> })()}<InfoTip title="瞬时能耗" content={evidence.powerMeasurementPoint === 'battery_terminal' ? '电池端功率为标定后估算，按采集接收时间与路线采样对齐；每点为瞬时值，不是整次行程平均能耗。' : '每点根据同次采样的功率和速度计算，不是整次行程平均能耗；缺少合格数据或速度为零时不计算。'} /></> : null}
+        {curveTab === 'soc' ? <EvidenceCurve {...curveProps} id="analysis-soc" title="电量" unit="%" points={driveSensorPoints(evidence, 'Soc')} valueOf={point => point.value} /> : null}
         {curveTab === 'elevation' ? <EvidenceCurve {...curveProps} id="analysis-elevation" title="海拔曲线" unit="m" points={evidence.points} valueOf={point => point.elevationM} /> : null}
+        {curveTab === 'soc' || curveTab === 'power' ? <InfoTip title="传感采样" content={[
+          evidence.sensorReason ? '独立传感采样校验失败，未绘制。' : '',
+          evidence.sensorMeta?.rejectedCount || evidence.sensorMeta?.reason === 'invalid_observations' ? '存在无效采样，已排除并断开曲线。' : '',
+          evidence.sensorMeta?.conflictCount || evidence.sensorMeta?.reason === 'conflicting_observations' ? '存在冲突采样，已排除并断开曲线。' : '',
+          evidence.powerMeasurementPoint === 'battery_terminal' ? '电池端功率为标定后估算，按采集接收时间与路线采样对齐；电流曲线保留原始符号。' : '各通道按各自采样时间绘制，间隔内采样未知。电池侧电流保留原符号，尚未标定，不用于推算功率或全程电耗。',
+        ].filter(Boolean).join('\n')} /> : null}
       </> : params.id && !detailLoading ? <View className="card"><Text className="muted">暂无可验证的行程采样；离线缓存不保存精确位置或轨迹。</Text></View> : null}
     </> : null}
     {car && kind === 'parked' ? <>
@@ -462,12 +467,12 @@ export default function AnalysisPage() {
         {parked?.linkedChargeId ? <Button className="button-secondary" onClick={() => { void Taro.navigateTo({ url: `/pages/analysis/index?kind=timeline&chargeId=${encodeURIComponent(parked.linkedChargeId!)}` }) }}>查看关联充电</Button> : null}
       </View>
       <View className="card"><SectionHeading icon="battery" title="驻车时间与电量" /><View className="metric-grid"><MetricValue label="开始电量" value={parked ? parked.startBatteryLevel : selectedWindow?.startSoc} unit="%" /><MetricValue label="结束电量" value={parked ? parked.endBatteryLevel : selectedWindow?.endSoc} unit="%" /><MetricValue label="电量变化" value={parked ? parkedDelta(parked) : selectedWindow?.socDelta} unit="%" /><MetricValue label="合格储能变化" value={parked?.energyKwh} unit="kWh" /><MetricValue label="平均功率" value={parked?.averagePowerW} unit="W" /><MetricValue label="峰值功率" value={parked?.peakPowerW != null ? parked.peakPowerW / 1000 : null} unit="kW" /></View></View>
-      <View className="card"><SectionHeading icon="cloud" title="环境与数据" /><View className="metric-grid"><MetricValue label="车内温度" value={parked?.insideTempC} unit="°C" /><MetricValue label="车外温度" value={parked?.outsideTempC} unit="°C" /><MetricValue label="采样数" value={parked?.sampleCount} unit="个" /><MetricValue label="覆盖率" value={parked?.coverageRatio != null ? parked.coverageRatio * 100 : null} unit="%" /></View><Text className="muted">数据来源：{sourceLabel(parked?.source ?? selectedWindow?.source)}。{parked?.energyKwh == null ? '缺少合格储能证据；不由SOC变化猜容量或能量。' : '储能变化只适用于已验证采样窗口。'}</Text></View>
+      <View className="card"><SectionHeading icon="cloud" title="环境与数据" /><View className="metric-grid"><MetricValue label="车内温度" value={parked?.insideTempC} unit="°C" /><MetricValue label="车外温度" value={parked?.outsideTempC} unit="°C" /><MetricValue label="采样数" value={parked?.sampleCount} unit="个" /><MetricValue label="覆盖率" value={parked?.coverageRatio != null ? parked.coverageRatio * 100 : null} unit="%" /></View><InfoTip title="驻车数据" content={`数据来源：${sourceLabel(parked?.source ?? selectedWindow?.source)}。${parked?.energyKwh == null ? '缺少合格储能证据；不由SOC变化猜容量或能量。' : '储能变化只适用于已验证采样窗口。'}`} /></View>
     </> : null}
     {car && kind === 'chargeCurves' ? <>
       {!params.chargeId ? <View className="card"><Text className="section-title">选择充电记录</Text>{visibleCharges.map(row => <View className="analysis-record" key={historyRowKey(row)}><Text>{historyDateTime(row.startDate)} · {row.address || '地点未知'}</Text><Button className="button-secondary" onClick={() => { void Taro.navigateTo({ url: `/pages/analysis/index?kind=chargeCurves&chargeId=${encodeURIComponent(row.id)}` }) }}>查看充电曲线 {row.id}</Button></View>)}</View> : null}
       {detailLoading ? <LoadingIndicator label="正在读取充电采样…" compact /> : null}
-      {chargeEvidence?.charge && displayedCurveCharge ? <View className="card"><SectionHeading icon="energy" title="充电概览" /><Text>开始 {historyDetailDateTime(chargeEvidence.charge.startDate)} · 结束 {historyDetailDateTime(chargeEvidence.charge.endDate)}</Text><Text>{chargeEvidence.charge.address || '地点未知'}</Text><View className="metric-grid"><MetricValue label="电池充入" value={chargeEvidence.charge.energyAddedKwh} unit="kWh" /><MetricValue label="时长" value={chargeEvidence.charge.durationMinutes} unit="分钟" /><MetricValue label="费用" value={costValue(displayedCurveCharge)} unit={displayedCurveCharge.currency || '币种未知'} /><MetricValue label="采样数" value={chargeEvidence.points.length} unit="个" /></View><Text className="muted">{sourceLabel(chargeEvidence.source)} · {costSource(displayedCurveCharge)} · 响应采样部分覆盖；不把功率、电压或电流冒充充入电量。</Text></View> : null}
+      {chargeEvidence?.charge && displayedCurveCharge ? <View className="card"><SectionHeading icon="energy" title="充电概览" /><Text>开始 {historyDetailDateTime(chargeEvidence.charge.startDate)} · 结束 {historyDetailDateTime(chargeEvidence.charge.endDate)}</Text><Text>{chargeEvidence.charge.address || '地点未知'}</Text><View className="metric-grid"><MetricValue label="电池充入" value={chargeEvidence.charge.energyAddedKwh} unit="kWh" /><MetricValue label="时长" value={chargeEvidence.charge.durationMinutes} unit="分钟" /><MetricValue label="费用" value={costValue(displayedCurveCharge)} unit={displayedCurveCharge.currency || '币种未知'} /></View><InfoTip title="充电概览" content={`${sourceLabel(chargeEvidence.source)} · ${costSource(displayedCurveCharge)} · 响应采样部分覆盖；不把功率、电压或电流冒充充入电量。`} /></View> : null}
       {chargeEvidence ? <>
         <View className="analysis-curve-tabs history-date-chips">
           {([['soc', '电量'], ['power', '功率'], ['voltage', '电压'], ['current', '电流'], ['temperature', '温度']] as const).map(([key, label]) => <Button key={key} className={`history-chip analysis-curve-tab ${chargeCurveTab === key ? 'history-chip-selected' : ''}`} onClick={() => setChargeCurveTab(key)}>{label}</Button>)}

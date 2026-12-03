@@ -299,7 +299,7 @@ func (a *app) executeVehicleCommand(w http.ResponseWriter, r *http.Request, user
 		return
 	}
 	// One status fetch serves both the scope gate and the pre-state guards.
-	preStatus, err := a.provider.Status(r.Context(), userID, carID)
+	preStatus, err := a.provider.Status(context.WithValue(r.Context(), freshFleetStatusKey{}, true), userID, carID)
 	if err != nil {
 		a.providerError(w, err)
 		return
@@ -352,7 +352,7 @@ func (a *app) executeVehicleCommand(w http.ResponseWriter, r *http.Request, user
 	// is reported honestly as unverified; it never rewrites an accepted
 	// command into a failure.
 	verified, applicable := false, false
-	if postStatus, statusErr := a.provider.Status(r.Context(), userID, carID); statusErr == nil {
+	if postStatus, statusErr := a.provider.Status(context.WithValue(r.Context(), freshFleetStatusKey{}, true), userID, carID); statusErr == nil {
 		verified, applicable = verifyCommandReadback(name, postStatus)
 	}
 	outcome := "accepted"

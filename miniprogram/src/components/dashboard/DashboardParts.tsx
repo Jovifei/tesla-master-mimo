@@ -1,6 +1,7 @@
 import { APP_DISPLAY_CONTRACT } from '../../domain/app_display_contract'
 import { createElement } from 'react'
 import { Button, Text, View } from '@tarojs/components'
+import type { LastObservations } from '../../domain/last_observations'
 import type { Car, CarStatus, Drive } from '../../services/types'
 import { recentDriveCardModel } from '../../domain/recent_drive'
 import { restoreTpmsSnapshot, TPMS_WHEELS, type TpmsReport, type TpmsSnapshot } from '../../domain/tpms'
@@ -64,10 +65,12 @@ export function DashboardVehicleArt({ car, imageSrc, imageLoading, imageError, o
     </View>
 }
 
-export function DashboardHero({ car, status, imageSrc, imageLoading, imageError, onRetryImage, onOpenBattery, onManagePhoto, appearanceLabel, onCommand, commandBusy, commandReady = true }: {
-  car: Car; status: CarStatus; imageSrc: string | null; imageLoading: boolean; imageError: boolean; onRetryImage: () => void; onOpenBattery: () => void; onManagePhoto?: () => void; appearanceLabel?: string | null
-  onCommand?: (command: string) => void; commandBusy?: string | null; commandReady?: boolean
+export function DashboardHero({ car, status, imageSrc, imageLoading, imageError, onRetryImage, onOpenBattery, onOpenRange, onRefresh, refreshing = false, onManagePhoto, appearanceLabel, onCommand, commandBusy, commandReady = true, last }: {
+  car: Car; status: CarStatus; imageSrc: string | null; imageLoading: boolean; imageError: boolean; onRetryImage: () => void; onOpenBattery: () => void; onOpenRange?: () => void; onRefresh?: () => void; refreshing?: boolean; onManagePhoto?: () => void; appearanceLabel?: string | null
+  onCommand?: (command: string) => void; commandBusy?: string | null; commandReady?: boolean; last?: LastObservations['fields']
 }) {
+  const oldBattery = status.batteryLevel == null && typeof last?.battery_level?.value === 'number' ? last.battery_level : undefined
+  const oldRange = dashboardRange(status) == null ? last?.estimated_range_km ?? last?.rated_range_km : undefined
   const power = dashboardPower(status.power), shift = dashboardShift(status.shiftState), driving = status.state?.toLowerCase() === 'driving'
   const updatedAt = status.observedAt ? new Date(status.observedAt) : null
   const updatedText = updatedAt && !Number.isNaN(updatedAt.getTime())
@@ -81,15 +84,15 @@ export function DashboardHero({ car, status, imageSrc, imageLoading, imageError,
     ? [targets.driver, targets.passenger].filter(v => v != null).map(v => Number.isInteger(v) ? String(v) : (v as number).toFixed(1)).join(' / ')
     : null
   return <View className="dashboard-hero" onClick={onOpenBattery}>
-    <View className="dashboard-hero-heading"><View><DashboardIcon name="car" /><Text>车辆</Text></View><View className="dashboard-hero-meta">{updatedText ? <Text className="dashboard-update-time">{updatedText}</Text> : null}<Text className="dashboard-vehicle-state">{dashboardState(status.state)}</Text></View></View>
+    <View className="dashboard-hero-heading"><View><DashboardIcon name="car" /><Text>车辆</Text></View><View className="dashboard-hero-meta">{updatedText ? <Text className="dashboard-update-time">{updatedText}</Text> : null}<Button className="dashboard-vehicle-state" ariaLabel="刷新车辆" disabled={refreshing} onClick={event => { event?.stopPropagation?.(); onRefresh?.() }}>{dashboardState(status.state)}</Button></View></View>
     <DashboardVehicleArt car={car} imageSrc={imageSrc} imageLoading={imageLoading} imageError={imageError} onRetryImage={onRetryImage} onManagePhoto={onManagePhoto} appearanceLabel={appearanceLabel} />
     {driving ? <View className="dashboard-driving-strip">
       {status.speed != null ? <View ariaLabel={`速度 ${dashboardMetric(status.speed, 'km/h', 0)}`}><DashboardIcon name="speed" /><Text>{dashboardMetric(status.speed, 'km/h', 0)}</Text><Text>速度</Text></View> : null}
       {status.power != null ? <View ariaLabel={`${power.label} ${dashboardMetric(power.value, 'kW')}，原始功率 ${status.power} kW`}><DashboardIcon name="bolt" tone={status.power < 0 ? 'primary' : 'warning'} /><Text>{dashboardMetric(power.value, 'kW')}</Text><Text>{power.label}</Text></View> : null}
       {shift ? <View ariaLabel={`挡位 ${shift}`}><DashboardIcon name="car" /><Text>{shift}</Text><Text>挡位</Text></View> : null}
     </View> : null}
-    <View className="dashboard-battery-row"><View><Text className="dashboard-soc-value">{status.batteryLevel == null ? '--' : `${dashboardNumber(status.batteryLevel, 0)}%`}</Text><Text className="dashboard-soc-label">电量</Text></View>
-      <View className="dashboard-range" ariaLabel={`续航 ${dashboardMetric(dashboardRange(status), 'km', 0)}`}><Text>{dashboardRange(status) == null ? '--' : dashboardMetric(dashboardRange(status), 'km', 0)}</Text><Text>续航</Text></View>
+    <View className="dashboard-battery-row"><Button className="dashboard-metric-link dashboard-battery-link" ariaLabel="查看电池健康" onClick={event => { event.stopPropagation(); onOpenBattery() }}><Text className="dashboard-soc-value">{status.batteryLevel == null ? oldBattery ? `${dashboardNumber(oldBattery.value as number, 0)}%` : '--' : `${dashboardNumber(status.batteryLevel, 0)}%`}</Text><Text className="dashboard-soc-label">电量 · 健康 ›</Text>{car.capacityKwh != null ? <Text className="dashboard-capacity-value">当前容量 {dashboardMetric(car.capacityKwh, 'kWh')} ›</Text> : null}</Button>
+      <Button className="dashboard-range dashboard-metric-link" ariaLabel={`续航 ${dashboardMetric(dashboardRange(status) ?? (typeof oldRange?.value === 'number' ? oldRange.value : null), 'km', 0)}${oldRange ? ' 上次观测' : ''}`} onClick={event => { event.stopPropagation(); (onOpenRange ?? onOpenBattery)() }}><Text>{dashboardRange(status) == null ? oldRange && typeof oldRange.value === 'number' ? dashboardMetric(oldRange.value, 'km', 0) : '--' : dashboardMetric(dashboardRange(status), 'km', 0)}</Text><Text>续航 ›</Text></Button>
     </View>
     {status.batteryLevel != null ? <View className="dashboard-battery-track"><View style={{ width: `${Math.max(0, Math.min(100, status.batteryLevel))}%` }} /></View> : null}
     {status.chargeLimitSoc != null ? <Text className="dashboard-charge-target">{status.batteryLevel != null ? `当前 ${dashboardNumber(status.batteryLevel, 0)}% · 充电目标 ${dashboardNumber(status.chargeLimitSoc, 0)}%` : `限制: ${dashboardNumber(status.chargeLimitSoc, 0)}%`}</Text> : null}
@@ -133,16 +136,17 @@ export function DashboardHero({ car, status, imageSrc, imageLoading, imageError,
   </View>
 }
 
-export function DashboardTpms({ snapshot, report, warnings, readiness, onOpen }: { snapshot?: TpmsSnapshot; report?: TpmsReport; warnings: readonly TpmsAlert[]; readiness?: { status: string; lastObservedAt: string | null } | null; onOpen: () => void }) {
+export function DashboardTpms({ snapshot, report, warnings, readiness, onOpen, last }: { snapshot?: TpmsSnapshot; report?: TpmsReport; warnings: readonly TpmsAlert[]; readiness?: { status: string; lastObservedAt: string | null } | null; onOpen: () => void; last?: LastObservations['fields'] }) {
   const current = restoreTpmsSnapshot(snapshot), names = { fl: '左前轮', fr: '右前轮', rl: '左后轮', rr: '右后轮' }
   return <View className="dashboard-tpms"><Text className="dashboard-section-title">胎压</Text><View className="dashboard-tpms-row">{TPMS_WHEELS.map(wheel => {
     const row = current.wheels[wheel], warning = warnings.find(item => item.wheel === wheel)
     const pressure = row.pressureBar ?? report?.[wheel] ?? null
+    const fallback = pressure == null ? last?.[`tpms_pressure_${wheel}`] : undefined
     const hint = warning ? '请检查胎压' : row.state === 'stale' ? '旧观测' : null
     // An available readiness with no per-wheel value stays "暂无数据"; any other
     // readiness shows the accurate status wording — never a fabricated reason.
     const missing = readiness && readiness.status !== 'available' ? dashboardTpmsPlaceholder(readiness) : '暂无数据'
-    return <DashboardInfoCard key={wheel} label={names[wheel]} value={pressure == null ? missing : dashboardMetric(pressure, 'bar')} onClick={onOpen} warning={Boolean(warning)} hint={hint} />
+    return <DashboardInfoCard key={wheel} label={names[wheel]} value={pressure == null ? fallback && typeof fallback.value === 'number' ? dashboardMetric(fallback.value, 'bar') : missing : dashboardMetric(pressure, 'bar')} onClick={onOpen} warning={Boolean(warning)} hint={hint} />
   })}</View></View>
 }
 

@@ -141,8 +141,12 @@ func TestHistorySampleMetricsPostgres200kScalarResourcesAndDeadline(t *testing.T
 	if err != nil || total != 1 || len(rows) != 1 {
 		t.Fatalf("200k read failed %v", err)
 	}
-	if rows[0]["speed_sample_count"] != 200000 || rows[0]["speed_max"] != 80 || rows[0]["outside_temp_avg"] != -4.0 || !reflect.DeepEqual(rows[0]["battery_details"], map[string]any{"start_battery_level": 80, "end_battery_level": 0}) {
+	// All points share the start timestamp; one conflicts and no point is at the end.
+	if rows[0]["speed_sample_count"] != 200000 || rows[0]["speed_max"] != 80 || rows[0]["outside_temp_avg"] != -4.0 || rows[0]["battery_details"] != nil {
 		t.Fatalf("200k scalars lost %v", rows[0])
+	}
+	if historyHasNumericEnergy(rows[0]) {
+		t.Fatal("oversized route must not invent energy")
 	}
 	if len(rows[0]["drive_details"].([]map[string]any)) > 2 {
 		t.Fatal("full route crossed DB connection")

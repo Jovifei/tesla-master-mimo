@@ -1,5 +1,5 @@
 import React from 'react'
-import TestRenderer, { act, type ReactTestRenderer } from 'react-test-renderer'
+import TestRenderer, { act, type ReactTestRenderer, type ReactTestInstance } from 'react-test-renderer'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Charge, Drive } from '../services/types'
 import { historyCacheKey } from '../services/history_cache'
@@ -12,8 +12,8 @@ const sharedCases = (JSON.parse(readFileSync(resolve(process.cwd(), '../fixtures
 }).cases
 
 const platform = vi.hoisted(() => ({
-  request: vi.fn(), values: new Map<string, unknown>(), failStorage: false,
-  navigateTo: vi.fn(),
+  request: vi.fn(), values: new Map<string, unknown>(), failStorage: false, writes: [] as string[],
+  navigateTo: vi.fn(), showModal: vi.fn().mockResolvedValue({ confirm: true, cancel: false }),
   hideTabBar: vi.fn(), showTabBar: vi.fn(), pageScrollTo: vi.fn(), scroll: ((_event: { scrollTop: number }) => {}) as (event: { scrollTop: number }) => void,
   show: (() => {}) as () => void, hide: (() => {}) as () => void, unload: (() => {}) as () => void,
 }))
@@ -22,9 +22,10 @@ vi.mock('@tarojs/taro', () => ({
   default: {
     request: platform.request,
     navigateTo: platform.navigateTo,
+    showModal: platform.showModal,
     hideTabBar: platform.hideTabBar, showTabBar: platform.showTabBar, pageScrollTo: platform.pageScrollTo,
     getStorageSync: (key: string) => platform.values.get(key),
-    setStorageSync: (key: string, value: unknown) => { if (platform.failStorage) throw new Error('synthetic quota'); platform.values.set(key, value) },
+    setStorageSync: (key: string, value: unknown) => { if (platform.failStorage) throw new Error('synthetic quota'); platform.writes.push(key); platform.values.set(key, value) },
     removeStorageSync: (key: string) => platform.values.delete(key),
     getStorageInfoSync: () => ({ keys: [...platform.values.keys()] }),
   },
@@ -37,8 +38,9 @@ vi.mock('@tarojs/taro', () => ({
 let renderer: ReactTestRenderer | null = null
 beforeEach(() => {
   vi.resetModules(); vi.stubEnv('TARO_APP_API_BASE_URL', 'https://api.example.test')
-  platform.values.clear(); platform.failStorage = false; platform.request.mockReset()
+  platform.values.clear(); platform.writes = []; platform.failStorage = false; platform.request.mockReset()
   platform.navigateTo.mockReset()
+  platform.showModal.mockClear()
   platform.hideTabBar.mockReset(); platform.showTabBar.mockReset(); platform.pageScrollTo.mockReset()
   platform.values.set('matelink.wechat.session.v1', { apiOrigin: 'https://api.example.test', accessToken: 'synthetic-access', refreshToken: null, expiresAt: null, userId: 'user-a', linkRequired: false })
   // These fixtures describe fixed October 14 history; keep the historical tests
@@ -79,12 +81,264 @@ async function mount(kind: 'drives' | 'charges') {
 async function click(record: ReactTestRenderer, text: string) {
   const button = record.root.findAllByType('button').find(node => node.children.join('') === text)
   expect(button, text).toBeDefined()
-  await act(async () => { button!.props.onClick() }); await flush()
+  await act(async () => { button!.props.onClick({ stopPropagation: vi.fn() }) }); await flush()
+}
+
+async function expectSummaryNotice(page: ReactTestRenderer, expected: string, kind: 'drives' | 'charges' = 'drives') {
+  expect(JSON.stringify(page.toJSON())).not.toContain(expected)
+  await act(async () => { page.root.findByProps({ ariaLabel: '查看汇总说明' }).props.onClick({ stopPropagation() {} }) })
+  expect(platform.showModal.mock.lastCall?.[0].content).toContain(expected)
+  expect(page.root.findAllByProps({ ariaLabel: kind === 'drives' ? '查看行程数据来源' : '查看充电数据来源' })).toHaveLength(0)
 }
 
 /** Actual pages -> actual API adapter -> fake Taro transport -> actual controllers/scoped storage.
  * No controller, API, energy projection or React page is mocked. */
 describe('history pages consume canonical data across layers', () => {
+  it('shows same-owner cached drives while vehicle verification is delayed', async () => {
+    let delayCars = false
+    let releaseCars: ((response: unknown) => void) | undefined
+    platform.request.mockImplementation(({ url }: { url: string }) => {
+      if (url.endsWith('/cars')) return delayCars ? new Promise(resolve => { releaseCars = resolve }) : Promise.resolve(respond({ cars }))
+      return Promise.resolve(respond({ drives: [reported], meta: { page: 1, show: 20, total_pages: 1 } }))
+    })
+    const page = await mount('drives')
+    expect(page.root.findAllByProps({ className: 'history-record' })).toHaveLength(1)
+    delayCars = true
+    await act(async () => { page.root.findAllByType('button').find(node => node.children.join('') === '刷新')!.props.onClick() }); await flush()
+    expect(releaseCars).toBeDefined()
+    expect(page.root.findAllByProps({ className: 'history-record' })).toHaveLength(1)
+    const before = platform.request.mock.calls.length
+    await act(async () => { page.root.findByProps({ className: 'history-record' }).props.onClick() }); await flush()
+    expect(platform.request.mock.calls.slice(before).some(([request]) => (request as { url: string }).url.includes('/drives/1'))).toBe(false)
+    delayCars = false
+    await act(async () => { releaseCars!(respond({ cars })) }); await flush()
+  })
+
+  it.each(['drives', 'charges'] as const)('writes a one-page $kind response only once', async kind => {
+    const row = kind === 'drives' ? reported : { charge_id: 1, session_id: 'single-charge', start_date: start, end_date: end, source: 'teslamate_archive', quality_state: 'observed', charge_energy_added: 2 }
+    platform.request.mockImplementation(async ({ url }: { url: string }) => {
+      if (url.endsWith('/cars')) return respond({ cars })
+      if (url.endsWith('/current')) return respond({ charge: null })
+      return respond({ [kind]: [row], meta: { page: 1, show: 20, total_pages: 1 } })
+    })
+    await mount(kind)
+    const key = historyCacheKey(kind, 'user-a', 'uid7', 'https://api.example.test')
+    expect(platform.writes.filter(item => item === key)).toHaveLength(1)
+  })
+
+  it.each(['drives', 'charges'] as const)('persists accepted background $kind pages without advancing visible list', async kind => {
+    const raw = (id: number) => kind === 'drives' ? { ...reported, drive_id: id, session_id: `persist-${id}` } :
+      { charge_id: id, session_id: `persist-${id}`, start_date: start, end_date: end, source: 'teslamate_archive', quality_state: 'observed', charge_energy_added: id }
+    platform.request.mockImplementation(async ({ url }: { url: string }) => {
+      if (url.endsWith('/cars')) return respond({ cars })
+      if (url.endsWith('/current')) return respond({ charge: null })
+      const page = Number(new URL(url).searchParams.get('page') || 1)
+      return respond({ [kind]: [raw(page)], meta: { page, show: 20, total_pages: 2 } })
+    })
+    const page = await mount(kind)
+    expect(page.root.findAllByProps({ className: 'history-record' })).toHaveLength(1)
+    const { readHistoryCache } = await import('../services/history_cache')
+    const storage = { getStorageSync: (key: string) => platform.values.get(key), setStorageSync: (key: string, value: unknown) => { platform.values.set(key, value) } }
+    const cached = readHistoryCache<Drive | Charge>(storage, historyCacheKey(kind, 'user-a', 'uid7', 'https://api.example.test'))
+    expect(cached.map(row => row.id).sort()).toEqual(['1', '2'])
+  })
+
+  it.each(['drives', 'charges'] as const)('keeps online $kind results when background cache persistence fails', async kind => {
+    let releasePage: ((response: unknown) => void) | undefined
+    const raw = (id: number) => kind === 'drives' ? { ...reported, drive_id: id, session_id: `quota-${id}` } :
+      { charge_id: id, session_id: `quota-${id}`, start_date: start, end_date: end, source: 'teslamate_archive', quality_state: 'observed', charge_energy_added: id }
+    platform.request.mockImplementation(({ url }: { url: string }) => {
+      if (url.endsWith('/cars')) return Promise.resolve(respond({ cars }))
+      if (url.endsWith('/current')) return Promise.resolve(respond({ charge: null }))
+      const page = Number(new URL(url).searchParams.get('page') || 1)
+      return page === 2 ? new Promise(resolve => { releasePage = resolve }) : Promise.resolve(respond({ [kind]: [raw(1)], meta: { page, show: 20, total_pages: 2 } }))
+    })
+    const page = await mount(kind)
+    expect(releasePage).toBeDefined()
+    platform.failStorage = true
+    await act(async () => { releasePage!(respond({ [kind]: [raw(2)], meta: { page: 2, show: 20, total_pages: 2 } })) }); await flush()
+    expect(page.root.findAllByProps({ className: 'history-record' })).toHaveLength(1)
+    const label = kind === 'drives' ? '总行程数 2 次' : '充电次数 2 次'
+    expect(page.root.findByProps({ ariaLabel: label })).toBeDefined()
+    platform.failStorage = false
+  })
+
+  it.each(['drives', 'charges'] as const)('does not persist delayed $kind pages after hide', async kind => {
+    let releasePage: ((response: unknown) => void) | undefined
+    const raw = (id: number) => kind === 'drives' ? { ...reported, drive_id: id, session_id: `stale-${id}` } :
+      { charge_id: id, session_id: `stale-${id}`, start_date: start, end_date: end, source: 'teslamate_archive', quality_state: 'observed', charge_energy_added: id }
+    platform.request.mockImplementation(({ url }: { url: string }) => {
+      if (url.endsWith('/cars')) return Promise.resolve(respond({ cars }))
+      if (url.endsWith('/current')) return Promise.resolve(respond({ charge: null }))
+      const page = Number(new URL(url).searchParams.get('page') || 1)
+      return page === 2 ? new Promise(resolve => { releasePage = resolve }) : Promise.resolve(respond({ [kind]: [raw(1)], meta: { page, show: 20, total_pages: 2 } }))
+    })
+    await mount(kind)
+    expect(releasePage).toBeDefined()
+    await act(async () => { platform.hide() })
+    await act(async () => { releasePage!(respond({ [kind]: [raw(2)], meta: { page: 2, show: 20, total_pages: 2 } })) }); await flush()
+    const { readHistoryCache } = await import('../services/history_cache')
+    const storage = { getStorageSync: (key: string) => platform.values.get(key), setStorageSync: (key: string, value: unknown) => { platform.values.set(key, value) } }
+    expect(readHistoryCache<Drive | Charge>(storage, historyCacheKey(kind, 'user-a', 'uid7', 'https://api.example.test')).map(row => row.id)).toEqual(['1'])
+  })
+
+  it.each(['drives', 'charges'] as const)('keeps the scoped $kind cache visible during a delayed refresh', async kind => {
+    let delayed = false
+    let release: ((value: unknown) => void) | undefined
+    const rows = kind === 'drives' ? [reported] : [{
+      charge_id: 1, session_id: 'charge-1', source: 'teslamate_archive', quality_state: 'observed',
+      start_date: start, end_date: end, charge_energy_added: 2,
+    }]
+    const history = () => respond({ [kind]: rows, meta: { page: 1, show: 20, total_pages: 1 } })
+    platform.request.mockImplementation(({ url }: { url: string }) => {
+      if (url.endsWith('/cars')) return Promise.resolve(respond({ cars }))
+      if (url.endsWith('/current')) return Promise.resolve(respond({ charge: null }))
+      if (delayed && url.includes(`/${kind}?page=1`)) return new Promise(resolve => { release = resolve })
+      return Promise.resolve(history())
+    })
+    const page = await mount(kind)
+    expect(page.root.findAllByProps({ className: 'history-record' })).toHaveLength(1)
+    delayed = true
+    await act(async () => { platform.show() }); await flush()
+    const content = JSON.stringify(page.toJSON())
+    await expectSummaryNotice(page, '本机缓存 · 更新中', kind)
+    expect(content).not.toContain(kind === 'drives' ? '正在读取行程…' : '正在读取充电记录…')
+    expect(page.root.findByProps({ className: 'card history-interval' })).toBeDefined()
+    expect(page.root.findAllByProps({ className: 'history-record' })).toHaveLength(1)
+    expect(release).toBeDefined()
+    delayed = false
+    await act(async () => { release!(history()) }); await flush()
+  })
+
+  it.each(['drives', 'charges'] as const)('labels partial $kind totals while later pages are pending', async kind => {
+    let refreshing = false
+    let release: ((value: unknown) => void) | undefined
+    const record = (id: number) => kind === 'drives'
+        ? { ...reported, drive_id: id, session_id: `drive-${id}` }
+        : { charge_id: id, session_id: `charge-${id}`, source: 'teslamate_archive', quality_state: 'observed',
+            start_date: start, end_date: end, charge_energy_added: 2 }
+    const history = (page: number) => {
+      const rows = refreshing ? [record(page)] : [record(1), record(99)]
+      return respond({ [kind]: rows, meta: { page, show: 20, total_pages: refreshing ? 2 : 1 } })
+    }
+    platform.request.mockImplementation(({ url }: { url: string }) => {
+      if (url.endsWith('/cars')) return Promise.resolve(respond({ cars }))
+      if (url.endsWith('/current')) return Promise.resolve(respond({ charge: null }))
+      const page = Number(new URL(url).searchParams.get('page') || 1)
+      if (refreshing && page === 2) return new Promise(resolve => { release = resolve })
+      return Promise.resolve(history(page))
+    })
+    const page = await mount(kind)
+    refreshing = true
+    await act(async () => { platform.show() }); await flush()
+    const content = JSON.stringify(page.toJSON())
+    await expectSummaryNotice(page, '部分记录 · 汇总中', kind)
+    expect(content).not.toContain('正在读取汇总')
+    const interval = page.root.findByProps({ className: 'card history-interval' })
+    expect(interval.findByProps({ ariaLabel: `${kind === 'drives' ? '总行程数' : '充电次数'} 1 次` })).toBeDefined()
+    expect(release).toBeDefined()
+    const chart = kind === 'drives' ? page.root.findByProps({ className: 'card drive-charts-card' }) : null
+    if (chart) {
+      expect(content).not.toContain('单位：次 · 部分数据')
+      const notice = page.root.findByProps({ ariaLabel: '查看图表汇总说明' })
+      await act(async () => { notice.props.onClick() })
+      expect(platform.showModal).toHaveBeenLastCalledWith(expect.objectContaining({ content: '正在汇总已读取的行程。', showCancel: false }))
+    }
+    await act(async () => { release!(history(2)) }); await flush()
+    if (chart) expect(page.root.findByProps({ className: 'card drive-charts-card' })).toBe(chart)
+  })
+
+  it.each(['drives', 'charges'] as const)('retains the $kind cache label after an invalid first page', async kind => {
+    let invalid = false
+    const row = kind === 'drives' ? reported : {
+      charge_id: 1, session_id: 'charge-1', source: 'teslamate_archive', quality_state: 'observed',
+      start_date: start, end_date: end, charge_energy_added: 2,
+    }
+    platform.request.mockImplementation(async ({ url }: { url: string }) => {
+      if (url.endsWith('/cars')) return respond({ cars })
+      if (url.endsWith('/current')) return respond({ charge: null })
+      return respond({ [kind]: [row], meta: { page: invalid ? 2 : 1, show: 20, total_pages: 2 } })
+    })
+    const page = await mount(kind)
+    invalid = true
+    await act(async () => { platform.show() }); await flush()
+    const content = JSON.stringify(page.toJSON())
+    await expectSummaryNotice(page, '本机缓存 · 未在线验证', kind)
+    expect(content).toContain('分页响应不完整')
+    expect(page.root.findByProps({ className: 'card history-interval' })).toBeDefined()
+    expect(page.root.findAllByProps({ className: 'history-record' })).toHaveLength(1)
+  })
+
+  it('keeps missing drive detail metrics and a back-only heading', async () => {
+    const sparse = { ...summary, battery_details: null, energy_contract: null }
+    platform.request.mockImplementation(async ({ url }: { url: string }) => {
+      if (url.endsWith('/cars')) return respond({ cars })
+      if (url.includes('/drives/1')) return respond({ drive: sparse })
+      return respond({ drives: [sparse], meta: { page: 1, show: 20, total_pages: 1 } })
+    })
+    const page = await mount('drives')
+    await act(async () => { page.root.findByProps({ className: 'history-record' }).props.onClick() }); await flush()
+    const detail = page.root.findByProps({ className: 'history-detail-overlay' })
+    for (const [tab, label] of [['速度', '最高速度'], ['功率', '峰值输出'], ['电量', '起始电量'], ['电量', '总电耗']]) {
+      await click(page, tab)
+      const metric = detail.findByProps({ ariaLabel: `${label} 暂无数据` })
+      expect(metric.findByProps({ className: 'metric-value' }).children.join('')).toBe('—')
+    }
+    const buttons = detail.findAllByType('button' as React.ElementType).map(node => node.children.join(''))
+    expect(buttons).not.toContain('详细曲线')
+    expect(buttons).not.toContain('行程曲线 ›')
+    const heading = detail.findByProps({ className: 'history-detail-heading' })
+    expect(heading.findAllByProps({ className: 'section-title' })).toHaveLength(0)
+    expect(heading.findAllByProps({ ariaLabel: '查看行程数据来源' })).toHaveLength(0)
+    expect(detail.findAllByProps({ className: 'muted drive-energy-explanation' })).toHaveLength(0)
+    expect(detail.findByProps({ title: '行程能耗' }).props.content).toContain('当前记录尚无合格的整程电耗结果')
+    expect(JSON.stringify(page.toJSON())).not.toContain('本次响应未提供')
+  })
+
+  it.each([null, 0])('explains missing efficiency with valid energy when detail distance is %s', async distance => {
+    const detailRecord = { ...reported, odometer_details: { odometer_distance: distance } }
+    platform.request.mockImplementation(async ({ url }: { url: string }) => {
+      if (url.endsWith('/cars')) return respond({ cars })
+      if (url.includes('/drives/1')) return respond({ drive: detailRecord })
+      return respond({ drives: [distance === null ? detailRecord : reported], meta: { page: 1, show: 20, total_pages: 1 } })
+    })
+    const page = await mount('drives')
+    await act(async () => { page.root.findByProps({ className: 'history-record' }).props.onClick() }); await flush()
+    const detail = page.root.findByProps({ className: 'history-detail-overlay' })
+    expect(detail.findAllByProps({ className: 'muted drive-energy-explanation' })).toHaveLength(0)
+    expect(detail.findByProps({ title: '行程能耗' }).props.content).toContain(distance === 0 ? '行程里程为零' : '缺少有效行程里程')
+    expect(detail.findByProps({ ariaLabel: '行程总电耗 -0.25 kWh' })).toBeDefined()
+    expect(detail.findByProps({ ariaLabel: '平均能耗 暂无数据' })).toBeDefined()
+    await click(page, '电量')
+    expect(detail.findByProps({ ariaLabel: '总电耗 -0.25 kWh' })).toBeDefined()
+  })
+
+  it('shows route locations once with a direction arrow and a back-only detail heading', async () => {
+    const trip = { ...reported, start_address: '起始公园', end_address: '终点广场' }
+    platform.request.mockImplementation(async ({ url }: { url: string }) => {
+      if (url.endsWith('/cars')) return respond({ cars })
+      if (url.includes('/drives/1')) return respond({ drive: trip })
+      return respond({ drives: [trip], meta: { page: 1, show: 20, total_pages: 1 } })
+    })
+    const page = await mount('drives')
+    const row = page.root.findByProps({ className: 'history-record' })
+    expect(row.findByProps({ className: 'history-route-start' }).children.join('')).toBe('起始公园')
+    expect(row.findByProps({ className: 'history-route-end' }).children.join('')).toBe('终点广场')
+    expect(row.findByProps({ className: 'route-indicator-dots' }).findAllByProps({ className: 'dot-start' })).toHaveLength(1)
+    expect(row.findByProps({ className: 'route-indicator-dots' }).findAllByProps({ className: 'dot-end' })).toHaveLength(1)
+    await act(async () => { row.props.onClick() }); await flush()
+    const detail = page.root.findByProps({ className: 'history-detail-overlay' })
+    expect(detail.findByProps({ className: 'history-route-start' }).children.join('')).toBe('起始公园')
+    expect(detail.findByProps({ className: 'history-route-end' }).children.join('')).toBe('终点广场')
+    expect(detail.findByProps({ className: 'route-indicator-dots' }).findAllByProps({ className: 'dot-start' })).toHaveLength(1)
+    expect(detail.findByProps({ className: 'route-indicator-dots' }).findAllByProps({ className: 'dot-end' })).toHaveLength(1)
+    expect(detail.findByProps({ ariaLabel: '行程总电耗 -0.25 kWh' })).toBeDefined()
+    expect(detail.findByProps({ ariaLabel: '平均能耗 -12.5 kWh/100km' })).toBeDefined()
+    const heading = detail.findByProps({ className: 'history-detail-heading' })
+    expect(heading.findAllByProps({ className: 'section-title' })).toHaveLength(0)
+    expect(heading.findAll(node => node.props.className === 'detail-back' || node.props.className === 'detail-back history-back-space')).toHaveLength(1)
+  })
+
   it.each(['drives', 'charges'] as const)('exposes and preserves the $kind advanced filters when expanded and collapsed', async kind => {
     platform.request.mockImplementation(async ({ url }: { url: string }) => {
       if (url.endsWith('/cars')) return respond({ cars })
@@ -106,6 +360,34 @@ describe('history pages consume canonical data across layers', () => {
     await click(page, '清除筛选')
     expect(page.root.findByProps({ className: 'history-actions' }).findAllByType('picker' as React.ElementType).filter(node => node.props.mode === 'date').map(node => node.props.value)).toEqual(['', ''])
   })
+  it.each([
+    { name: 'time and duration', startDate: start as string | null, duration: 61 as number | null },
+    { name: 'time without duration', startDate: start as string | null, duration: null as number | null },
+    { name: 'date only', startDate: '2026-10-14' as string | null, duration: null as number | null },
+    { name: 'unknown date', startDate: null as string | null, duration: null as number | null },
+    { name: 'unknown date with duration', startDate: null as string | null, duration: 61 as number | null },
+  ])('keeps charge row $name text intact when grouping time and duration', async ({ startDate, duration }) => {
+    const row = { charge_id: 91, session_id: 'date-row', source: 'teslamate_archive', quality_state: 'observed',
+      start_date: startDate, end_date: null, duration_min: duration, charge_energy_added: 2 }
+    platform.request.mockImplementation(async ({ url }: { url: string }) => {
+      if (url.endsWith('/cars')) return respond({ cars })
+      if (url.endsWith('/current')) return respond({ charge: null })
+      return respond({ charges: [row], meta: { page: 1, show: 20, total_pages: 1 } })
+    })
+    const { historyEditorialDate } = await import('./history_query')
+    const page = await mount('charges')
+    const meta = page.root.findByProps({ className: 'charge-row-meta' })
+    const text = (node: ReactTestInstance | string): string => typeof node === 'string'
+      ? node : node.children.map(text).join('')
+    const date = historyEditorialDate(startDate, false)
+    const durationLabel = duration == null ? '' : ' · 01:01'
+    expect(text(meta)).toBe(date + durationLabel)
+    const grouped = meta.findAllByProps({ className: 'charge-row-time' })
+    const groupText = (startDate === start ? ' · ' + date.split(' · ').pop() : '') + durationLabel
+    expect(grouped).toHaveLength(groupText ? 1 : 0)
+    if (groupText) expect(text(grouped[0])).toBe(groupText)
+  })
+
   it.each((['drives', 'charges'] as const).flatMap(kind => (['unchanged', 'otherRow', 'missing'] as const).map(cacheChange => ({ kind, cacheChange }))))('keeps current $kind public ID after quota failure with $cacheChange old disk evidence', async ({ kind, cacheChange }) => {
     let phase: 'old' | 'current' | 'otherOnly' = 'old'
     const record = (id: number, canonical = true) => kind === 'drives' ? { ...reported, drive_id: id, session_id: canonical ? 'selected-canonical' : `orphan-${id}`, energy_contract: { version: 1, net_energy: { ...reported.energy_contract.net_energy, value_kwh: 2 } } }
@@ -120,7 +402,16 @@ describe('history pages consume canonical data across layers', () => {
     const page = await mount(kind)
     phase = 'current'; platform.failStorage = true
     await click(page, '刷新')
+    {
+      await expectSummaryNotice(page, '在线数据已读取，但尚未保存到本机。', kind)
+      expect(page.root.findAllByProps({ ariaLabel: kind === 'drives' ? '查看行程数据来源' : '查看充电数据来源' })).toHaveLength(0)
+    }
     await act(async () => { page.root.findByProps({ className: 'history-record' }).props.onClick() }); await flush()
+    {
+      const detail = page.root.findByProps({ className: 'history-detail-overlay' })
+      expect(detail.findAllByType('text').map(node => node.children.join('')).join('\n')).not.toContain('数据尚未保存到本机。')
+      expect(detail.findAllByProps({ className: 'detail-notes-panel' })).toHaveLength(0)
+    }
     const { historyCacheKey, readHistoryCache, writeHistoryCache } = await import('../services/history_cache')
     const { mergeHistoryByKey, historyRowKey } = await import('../domain/history')
     const storage = { getStorageSync: (key: string) => platform.values.get(key), setStorageSync: (key: string, value: unknown) => { platform.values.set(key, value) }, getStorageInfoSync: () => ({ keys: [...platform.values.keys()] }) }
@@ -137,10 +428,11 @@ describe('history pages consume canonical data across layers', () => {
       expect(writeHistoryCache(storage, key, mergeHistoryByKey(readHistoryCache<Drive | Charge>(storage, key), incoming.items, historyRowKey).items)).toBe(true)
     }
     await act(async () => { platform.show() }); await flush()
+    if (kind === 'drives') await click(page, '电量')
     expect(page.root.findByProps({ className: 'history-detail-overlay' }).findByProps({ ariaLabel: `${kind === 'drives' ? '总电耗' : '电池充入'} 2 kWh` })).toBeDefined()
     if (kind === 'drives') {
-      await click(page, '详细曲线')
-      expect(platform.navigateTo).toHaveBeenLastCalledWith({ url: '/pages/analysis/index?kind=curves&id=2' })
+      expect(page.root.findAllByType('button' as React.ElementType).some(node => node.children.join('') === '详细曲线')).toBe(false)
+      expect(platform.request.mock.calls.some(([request]) => (request as { url: string }).url.endsWith('/drives/2'))).toBe(true)
     } else {
       // Charge curves render inline in the detail now (App parity); the
       // old jump-to-analysis entry no longer exists.
@@ -178,6 +470,7 @@ describe('history pages consume canonical data across layers', () => {
     const date = page.root.findAllByType('picker' as React.ElementType).find(node => node.props.mode === 'date')!
     await act(async () => { date.props.onChange({ detail: { value: fixtureDay() } }); platform.scroll({ scrollTop: 640 }) })
     await act(async () => { page.root.findAllByProps({ className: 'history-record' })[0].props.onClick() }); await flush()
+    if (kind === 'drives') await click(page, '电量')
     expect(page.root.findByProps({ className: 'history-detail-overlay' }).findByProps({ ariaLabel: `${kind === 'drives' ? '总电耗' : '电池充入'} 2 kWh` })).toBeDefined()
     await act(async () => { page.root.findByProps({ className: 'history-detail-overlay' }).props.onScroll({ detail: { scrollTop: 180 } }); platform.hide() })
     changed = true
@@ -197,12 +490,12 @@ describe('history pages consume canonical data across layers', () => {
     } else {
       const panel = page.root.findByProps({ className: 'history-detail-overlay' })
       const amount = change === 'unknown' || change === 'aliasUnknown' ? '暂无数据' : change === 'correction' ? '3' : '2'
-       expect(panel.findByProps({ ariaLabel: `${kind === 'drives' ? '总电耗' : '电池充入'} ${amount === '暂无数据' ? amount : `${amount} kWh`}` })).toBeDefined()
+       expect(panel.findByProps({ ariaLabel: `${kind === 'drives' ? '总电耗' : '电池充入'} ${amount === '暂无数据' ? kind === 'drives' ? amount : '未取得详情' : `${amount} kWh`}` })).toBeDefined()
       expect(panel.props.scrollTop).toBe(180)
       if (change === 'aliasUnknown') {
         if (kind === 'drives') {
-          await click(page, '详细曲线')
-          expect(platform.navigateTo).toHaveBeenLastCalledWith({ url: '/pages/analysis/index?kind=curves&id=11' })
+          expect(panel.findAllByType('button' as React.ElementType).some(node => node.children.join('') === '详细曲线')).toBe(false)
+          expect(panel.findByProps({ ariaLabel: '总电耗 暂无数据' })).toBeDefined()
         } else {
           expect(page.root.findAllByType('button' as React.ElementType).some(node => node.children.join('') === '查看SOC、功率、电压、电流、温度曲线')).toBe(false)
         }
@@ -232,7 +525,10 @@ describe('history pages consume canonical data across layers', () => {
     await click(page, '加载更多')
     const filter = page.root.findAllByType('picker' as React.ElementType).find(node => node.props.mode === 'date')!
     await act(async () => { filter.props.onChange({ detail: { value: fixtureDay() } }); platform.scroll({ scrollTop: 640 }) })
-    await act(async () => { page.root.findAllByProps({ className: 'history-record' })[0].props.onClick() }); await flush()
+    const recordAction = page.root.findAllByProps({ className: 'history-record-action' })[0]
+    await act(async () => { recordAction.props.onClick({ stopPropagation: vi.fn() }) }); await flush()
+    expect(recordAction.props.className).toBe('history-record-back detail-back')
+    expect(page.root.findAllByProps({ className: 'history-list-under-detail' })).toHaveLength(1)
     const panel = page.root.findByProps({ className: 'history-detail-overlay' })
     expect(panel.props.scrollY).toBe(true)
     expect(panel.props.style).toMatchObject({ position: 'fixed', top: 0 })
@@ -245,6 +541,8 @@ describe('history pages consume canonical data across layers', () => {
     expect(platform.request.mock.calls.filter(([request]) => /\/(drives|charges)\?/.test(request.url))).toHaveLength(historyCalls)
     await click(page, '‹ 返回')
     expect(page.root.findAllByProps({ className: 'history-detail-overlay' })).toHaveLength(0)
+    expect(recordAction.props.className).toBe('history-record-action')
+    expect(page.root.findAllByProps({ className: 'history-list-under-detail' })).toHaveLength(0)
     expect(page.root.findAllByProps({ className: 'history-record' })).toHaveLength(2)
     expect(page.root.findAllByType('picker' as React.ElementType).some(node => node.props.mode === 'date' && node.props.value === fixtureDay())).toBe(true)
     expect(platform.pageScrollTo).toHaveBeenCalledWith({ scrollTop: 640, duration: 0 })
@@ -314,14 +612,14 @@ describe('history pages consume canonical data across layers', () => {
       expect(saved.energy?.quality).toBe(fixture.expected.quality)
       const card = page.root.findByProps({ className: 'history-record' })
       const avg = fixture.expected.averageKwh100km
-      expect(card.findByProps({ ariaLabel: `能耗 ${avg == null ? '暂无数据' : `${Number(avg.toFixed(1))} kWh/100km`}` })).toBeDefined()
+      expect(card.findByProps({ ariaLabel: `平均能耗 ${avg == null ? '暂无数据' : `${Number(avg.toFixed(1))} kWh/100km`}` })).toBeDefined()
     }
     assertConsumer()
     await act(async () => { platform.unload(); page.unmount() }); renderer = null
     offline = true
     page = await mount('drives')
     assertConsumer()
-    expect(JSON.stringify(page.toJSON())).toContain('本机缓存')
+    await expectSummaryNotice(page, '本机缓存')
   })
 
   it('consumes normalized miles, qualified negative net and genuine zero in independent and paired interval totals', async () => {
@@ -335,8 +633,8 @@ describe('history pages consume canonical data across layers', () => {
     })
     const page = await mount('drives')
     const cards = page.root.findAllByProps({ className: 'history-record' })
-    expect(cards[0].findByProps({ ariaLabel: '能耗 12.4 kWh/100km' })).toBeDefined()
-    expect(cards[1].findByProps({ ariaLabel: '能耗 -5 kWh/100km' })).toBeDefined()
+    expect(cards[0].findByProps({ ariaLabel: '平均能耗 12.4 kWh/100km' })).toBeDefined()
+    expect(cards[1].findByProps({ ariaLabel: '平均能耗 -5 kWh/100km' })).toBeDefined()
     expect(cards).toHaveLength(3) // The App hides the zero-distance parking manoeuvre.
     expect(cards.some(card => card.findAllByProps({ ariaLabel: '里程 0 km' }).length > 0)).toBe(false)
     const interval = page.root.findByProps({ className: 'card history-interval' })
@@ -361,7 +659,7 @@ describe('history pages consume canonical data across layers', () => {
     if (kind === 'drives') {
       expect(sections.slice(0, 2)).toEqual(['history-drive-top', 'history-record-metrics'])
       expect(record.findByProps({ className: 'history-record-metrics' }).findAllByProps({ className: 'metric-label' }).map(node => node.children.join('')))
-        .toEqual(['能耗', '里程', '时长', '最高速度'])
+        .toEqual(['平均能耗', '里程', '时长', '最高速度'])
     } else {
       expect(sections.slice(0, 4)).toEqual(['charge-row-icon', 'history-charge-location', 'charge-row-right', 'history-chevron'])
       const text = record.findAllByType('text' as React.ElementType).map(node => node.children.join('')).join(' ')
@@ -374,7 +672,7 @@ describe('history pages consume canonical data across layers', () => {
     expect(headerClasses).toContain('card history-interval')
   })
 
-  it('applies short-session filtering to qualified summary and chart while retaining incomplete list records', async () => {
+  it('counts visible incomplete sessions while keeping incomplete energy out of summary and chart', async () => {
     const charge = (id: number, energy: number | null | undefined, quality = 'observed', reason?: string) => ({
       charge_id: id, session_id: `projection-${id}`, source: 'teslamate_archive', quality_state: quality,
       quality_reason: reason, start_date: start, end_date: end, cost: 0, currency: 'CNY',
@@ -391,7 +689,7 @@ describe('history pages consume canonical data across layers', () => {
     const page = await mount('charges')
     expect(page.root.findAllByProps({ className: 'history-record' })).toHaveLength(3)
     const interval = page.root.findByProps({ className: 'card history-interval' })
-    expect(interval.findByProps({ ariaLabel: '充电次数 2 次' })).toBeDefined()
+    expect(interval.findByProps({ ariaLabel: '充电次数 3 次' })).toBeDefined()
     expect(interval.findByProps({ ariaLabel: '充电量 2 kWh' })).toBeDefined()
     expect(page.root.findAllByProps({ className: 'charge-chart-tabs' })).toHaveLength(0)
     expect(page.root.findAllByType('button').some(node => node.props.ariaLabel?.includes('2.00 kWh'))).toBe(true)
@@ -406,7 +704,7 @@ describe('history pages consume canonical data across layers', () => {
     expect(list.props.className).not.toContain('card')
     await click(page, '显示短充')
     expect(page.root.findAllByProps({ className: 'history-record' })).toHaveLength(6)
-    expect(interval.findByProps({ ariaLabel: '充电次数 5 次' })).toBeDefined()
+    expect(interval.findByProps({ ariaLabel: '充电次数 6 次' })).toBeDefined()
   })
 
   it('shows each newly detected event as a normal row and leaves new-trip notices to the dashboard', async () => {
@@ -485,6 +783,9 @@ describe('history pages consume canonical data across layers', () => {
     await act(async () => { release!(respond({ drives: [], meta: { page: 2, show: 20, total_pages: 2 } })) }); await flush()
     const interval = page.root.findByProps({ className: 'card history-interval' })
     expect(interval.findByProps({ ariaLabel: '总距离 2 km' })).toBeDefined()
+    const { readHistoryCache } = await import('../services/history_cache')
+    const storage = { getStorageSync: (key: string) => platform.values.get(key), setStorageSync: (key: string, value: unknown) => { platform.values.set(key, value) } }
+    expect(readHistoryCache<Drive>(storage, historyCacheKey('drives', 'user-a', 'uid7', 'https://api.example.test'))[0].energy?.energyKwh).toBeNull()
   })
 
   it('renders all-unknown interval totals as unknown and stops automatic statistics at 25 pages while manual paging remains', async () => {
@@ -518,9 +819,10 @@ describe('history pages consume canonical data across layers', () => {
     expect(JSON.stringify(page.toJSON())).toContain('里程 2 km')
     await act(async () => { page.root.findByProps({ className: 'history-record' }).props.onClick() }); await flush()
     expect(page.root.findAllByProps({ ariaLabel: '时长 130 分钟' })).toHaveLength(2)
+    await click(page, '电量')
     expect(JSON.stringify(page.toJSON())).toContain('总电耗 -0.25 kWh')
-    await click(page, '详细曲线')
-    expect(platform.navigateTo).toHaveBeenCalledWith({ url: '/pages/analysis/index?kind=curves&id=1' })
+    expect(page.root.findAllByType('button' as React.ElementType).some(node => node.children.join('') === '详细曲线')).toBe(false)
+    expect(platform.request.mock.calls.some(([request]) => (request as { url: string }).url.includes('/drives/1'))).toBe(true)
   })
   it('renders the four qualified trip metrics and actual partial chart, retains proof on weak refresh and rejects incompatible peak units', async () => {
     let phase: 'initial' | 'weak' | 'mph' | 'unsupported' | 'zero' = 'initial'
@@ -536,11 +838,11 @@ describe('history pages consume canonical data across layers', () => {
     const card = () => page.root.findAllByProps({ className: 'history-record' })[0]
     const assertCard = (speed: string) => {
       const labels = card().findAllByProps({ className: 'metric-label' }).map(node => node.children.join(''))
-      expect(labels).toEqual(['能耗', '里程', '时长', '最高速度'])
+      expect(labels).toEqual(['平均能耗', '里程', '时长', '最高速度'])
       const semantics = card().findAllByProps({ className: 'metric' }).map(node => node.props.ariaLabel)
       expect(semantics).toContain('时长 1 分钟')
        expect(semantics).toContain(`最高速度 ${speed === '暂无数据' ? speed : `${speed} km/h`}`)
-      expect(semantics).toContain('能耗 -12.5 kWh/100km')
+      expect(semantics).toContain('平均能耗 -12.5 kWh/100km')
       expect(semantics).not.toContain('总电耗 -0.25 kWh')
     }
     assertCard('82')
@@ -557,6 +859,7 @@ describe('history pages consume canonical data across layers', () => {
     expect(page.root.findAllByProps({ className: 'history-record' })).toHaveLength(2)
     expect(JSON.stringify(page.toJSON())).toContain('drive-charts-card')
     await act(async () => { card().props.onClick() }); await flush()
+    await click(page, '电量')
     expect(JSON.stringify(page.toJSON())).toContain('总电耗 -0.25 kWh')
     await click(page, '‹ 返回')
     expect(JSON.stringify(page.toJSON())).not.toContain('总电耗 -0.25 kWh')
@@ -671,10 +974,13 @@ describe('history pages consume canonical data across layers', () => {
     await act(async () => { platform.unload(); page.unmount() }); renderer = null
     page = await mount('charges')
     await click(page, '显示短充')
-    expect(page.root.findAllByProps({ className: 'history-record' })).toHaveLength(0)
+    // The safe second page is now persisted by background collection.
+    expect(page.root.findAllByProps({ className: 'history-record' })).toHaveLength(1)
     expect(JSON.stringify(page.toJSON())).not.toContain('6 kWh')
+    expect(JSON.stringify(page.toJSON())).toContain('0 kWh')
     await click(page, '加载更多')
     expect(page.root.findAllByProps({ className: 'history-record' })).toHaveLength(1)
+    expect(JSON.stringify(page.toJSON())).not.toContain('6 kWh')
     expect(JSON.stringify(page.toJSON())).toContain('0 kWh')
   })
   it('stores actual normalized drive details without precise coordinates and preserves energy/address after reopen', async () => {
@@ -792,7 +1098,7 @@ describe('history pages consume canonical data across layers', () => {
   it.each([
     ['drive_power_integral', '行驶功率积分估算', 'drive_power', 'time'],
     ['energy_remaining_delta', '电量端点估算', 'nominal_battery_remaining', 'endpoints'],
-  ])('renders qualified %s with its real calculation label', async (method, label, point, coverage) => {
+  ])('keeps qualified %s as estimated without a provenance panel', async (method, label, point, coverage) => {
     const detail = { ...reported, energy_contract: { version: 1, net_energy: {
       ...reported.energy_contract.net_energy, quality: 'estimated', method, measurement_point: point,
       coverage_kind: coverage, coverage_ratio: 1, coverage_seconds: 60, source_field: 'EnergyRemaining',
@@ -807,7 +1113,12 @@ describe('history pages consume canonical data across layers', () => {
     const page = await mount('drives')
     await act(async () => { page.root.findByProps({ className: 'history-record' }).props.onClick() }); await flush()
     expect(JSON.stringify(page.toJSON())).toContain('-12.5 kWh/100km')
-    expect(JSON.stringify(page.toJSON())).toContain(label)
+    expect(JSON.stringify(page.toJSON())).toContain('估算能耗')
+    expect(JSON.stringify(page.toJSON())).not.toContain(label)
+    const { historyCacheKey, readHistoryCache } = await import('../services/history_cache')
+    const storage = { getStorageSync: (key: string) => platform.values.get(key), setStorageSync: (key: string, value: unknown) => { platform.values.set(key, value) } }
+    const cached = readHistoryCache<Drive>(storage, historyCacheKey('drives', 'user-a', 'uid7', 'https://api.example.test'))[0]
+    expect(cached.energy?.evidence?.method).toBe(method)
     expect(JSON.stringify(page.toJSON())).not.toContain('尚无合格能耗依据')
   })
   it('writes detail to list/cache, preserves it through weak refresh/reopen, and revokes explicit unknown', async () => {
@@ -942,7 +1253,7 @@ describe('history pages consume canonical data across layers', () => {
     offline = true
     page = await mount('drives')
     expect(JSON.stringify(page.toJSON())).toContain('至少 5 km')
-    expect(JSON.stringify(page.toJSON())).toContain('未在线验证')
+    await expectSummaryNotice(page, '未在线验证')
     expect(JSON.stringify(page.toJSON())).not.toContain('private upstream diagnostic')
     await click(page, '清除筛选')
     await selectFixtureDay(page)
@@ -981,10 +1292,16 @@ describe('history pages consume canonical data across layers', () => {
     platform.failStorage = true
     await act(async () => { page.root.findByProps({ className: 'history-record' }).props.onClick() }); await flush()
     expect(JSON.stringify(page.toJSON())).toContain('Genuine detail site')
-    expect(page.root.findByProps({ ariaLabel: '充电费用 暂无数据' })).toBeDefined()
-    expect(JSON.stringify(page.toJSON())).toContain('TeslaMate 原始0表示未填，当前无合格估算')
-    expect(JSON.stringify(page.toJSON())).toContain('未保存到本机')
+    expect(page.root.findByProps({ ariaLabel: '充电费用 本次未取得记录' })).toBeDefined()
+    const detail = page.root.findByProps({ className: 'history-detail-overlay' })
+    const explanations = detail.findAllByType('text').map(node => node.children.join('')).join('\n')
+    expect(explanations).not.toContain('数据尚未保存到本机。')
+    expect(explanations).not.toContain('TeslaMate 原始0表示未填，当前无合格估算')
+    await act(async () => { detail.findByProps({ ariaLabel: '查看费用说明' }).props.onClick({ stopPropagation() {} }) })
+    expect(platform.showModal.mock.lastCall?.[0].content).toContain('TeslaMate 原始0表示未填，当前无合格估算')
+    expect(detail.findAllByProps({ className: 'detail-notes-panel' })).toHaveLength(0)
     await click(page, '‹ 返回')
+    await expectSummaryNotice(page, '在线数据已读取，但尚未保存到本机。', 'charges')
     await click(page, '显示短充')
     expect(JSON.stringify(page.toJSON())).toContain('Genuine detail site')
   })
@@ -1059,7 +1376,7 @@ describe('history pages consume canonical data across layers', () => {
     expect(JSON.stringify(page.toJSON())).not.toContain('AC 输入')
     await act(async () => { page.root.findByProps({ className: 'history-record' }).props.onClick() }); await flush()
     expect(JSON.stringify(page.toJSON())).toContain('输入电量（历史报告）')
-    expect(JSON.stringify(page.toJSON())).not.toContain('AC 输入')
+    expect(page.root.findAllByProps({ ariaLabel: 'AC 输入 6 kWh' })).toHaveLength(0)
     await click(page, '‹ 返回')
     await click(page, '刷新')
     await act(async () => { platform.unload(); page.unmount() }); renderer = null

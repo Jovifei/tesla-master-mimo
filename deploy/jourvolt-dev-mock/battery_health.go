@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"sort"
@@ -12,19 +13,26 @@ import (
 )
 
 const (
-	batteryHealthCacheTTL          = 5 * time.Minute
-	batteryHealthEmptyCacheTTL     = time.Minute
-	batteryHealthTelemetryFreshFor = 14 * 24 * time.Hour
-	batteryHealthMaxEvidenceRows   = 800
-	batteryHealthCapacitySampleMin = 10
-	batteryHealthRangeSampleMin    = 5
-	batteryHealthMinCapacityKwh    = 20.0
-	batteryHealthMaxCapacityKwh    = 150.0
-	batteryHealthMinFullRangeKm    = 200.0
-	batteryHealthMaxFullRangeKm    = 800.0
-	batteryHealthMinEfficiencyWhKm = 60.0
-	batteryHealthMaxEfficiencyWhKm = 400.0
+	batteryHealthCacheTTL              = 5 * time.Minute
+	batteryHealthEmptyCacheTTL         = time.Minute
+	batteryHealthTelemetryFreshFor     = 14 * 24 * time.Hour
+	batteryHealthMaxEvidenceRows       = 800
+	batteryHealthMaxHistorySamples     = 100
+	batteryHealthMaxChargeSessions     = 800
+	batteryHealthMaxChargeSessionBytes = 256 << 10
+	batteryHealthMaxChargeTotalBytes   = 8 << 20
+	batteryHealthMaxChargePoints       = 25000
+	batteryHealthCapacitySampleMin     = 10
+	batteryHealthRangeSampleMin        = 5
+	batteryHealthMinCapacityKwh        = 20.0
+	batteryHealthMaxCapacityKwh        = 150.0
+	batteryHealthMinFullRangeKm        = 200.0
+	batteryHealthMaxFullRangeKm        = 800.0
+	batteryHealthMinEfficiencyWhKm     = 60.0
+	batteryHealthMaxEfficiencyWhKm     = 400.0
 )
+
+var errBatteryHealthOverLimit = errors.New("battery health history exceeds bounded read")
 
 // batteryRangeSample is a full-range estimate derived from one rated-range
 // endpoint (rated_range_km * 100 / soc_percent). Battery health is a derived
@@ -41,6 +49,11 @@ type batteryCapacitySample struct {
 	CapacityKwh float64
 }
 
+type batteryCapacityHistoryPoint struct {
+	StartedAt   time.Time `json:"started_at"`
+	CapacityKwh float64   `json:"capacity_kwh"`
+}
+
 type batteryHealthReport struct {
 	MaxRangeKm          float64
 	CurrentRangeKm      float64
@@ -51,6 +64,7 @@ type batteryHealthReport struct {
 	ObservedAt          time.Time
 	RangeSamples        int
 	CapacitySamples     int
+	CapacityHistory     []batteryCapacityHistoryPoint
 }
 
 type batteryHealthCacheEntry struct {
@@ -147,6 +161,10 @@ func deriveBatteryHealthReport(rangeSamples []batteryRangeSample, capacitySample
 		return nil
 	}
 	sort.Slice(capacities, func(i, j int) bool { return capacities[i].At.After(capacities[j].At) })
+	history := make([]batteryCapacityHistoryPoint, 0, min(len(capacities), batteryHealthMaxHistorySamples))
+	for _, sample := range capacities[:min(len(capacities), batteryHealthMaxHistorySamples)] {
+		history = append(history, batteryCapacityHistoryPoint{StartedAt: sample.At.UTC(), CapacityKwh: sample.CapacityKwh})
+	}
 
 	recentValues := make([]float64, 0, batteryHealthCapacitySampleMin)
 	for index := 0; index < len(capacities) && index < batteryHealthCapacitySampleMin; index++ {
@@ -239,6 +257,7 @@ func deriveBatteryHealthReport(rangeSamples []batteryRangeSample, capacitySample
 		ObservedAt:          observedAt,
 		RangeSamples:        len(ranges),
 		CapacitySamples:     len(capacities),
+		CapacityHistory:     history,
 	}
 }
 
@@ -309,53 +328,110 @@ LIMIT $3
 	return samples, rows.Err()
 }
 
-// batteryCapacitySamplesPostgres derives usable capacity from archived charge
-// sessions. EnergyAdded in archive charge points is a session counter, so the
-// first/last values bound the same window as the battery-level endpoints.
+// batteryCapacitySamplesPostgres uses only actual points carrying both SOC and
+// cumulative energy. Limits fail the report instead of silently sampling history.
 func (s *telemetryService) batteryCapacitySamplesPostgres(ctx context.Context, userID string, vehicleID int) ([]batteryCapacitySample, error) {
 	rows, err := s.store.pool.Query(ctx, `
-WITH points AS (
-    SELECT s.public_id, s.started_at, p.ordinality AS ord,
-           (p.value->>'BatteryLevel')::int AS battery_level,
-           (p.value->>'EnergyAdded')::float8 AS energy_added
-    FROM jourvolt_telemetry_sessions s,
-         jsonb_array_elements(CASE WHEN jsonb_typeof(s.charge_points_json)='array' THEN s.charge_points_json ELSE '[]'::jsonb END) WITH ORDINALITY AS p(value, ordinality)
-    WHERE s.user_id=$1 AND s.vehicle_id=$2 AND s.kind='charge' AND s.source='teslamate_archive'
-      AND s.ended_at IS NOT NULL AND s.quality_state <> 'quarantined'
-), bounds AS (
-    SELECT public_id, started_at,
-           (array_agg(battery_level ORDER BY ord) FILTER (WHERE battery_level IS NOT NULL))[1] AS start_soc,
-           (array_agg(battery_level ORDER BY ord DESC) FILTER (WHERE battery_level IS NOT NULL))[1] AS end_soc,
-           (array_agg(energy_added ORDER BY ord) FILTER (WHERE energy_added IS NOT NULL))[1] AS start_energy,
-           (array_agg(energy_added ORDER BY ord DESC) FILTER (WHERE energy_added IS NOT NULL))[1] AS end_energy
-    FROM points
-    GROUP BY public_id, started_at
-)
-SELECT started_at, start_soc, end_soc, start_energy, end_energy
-FROM bounds
-ORDER BY started_at DESC
-`, userID, vehicleID)
+SELECT started_at, ended_at, octet_length(charge_points_json::text),
+       CASE WHEN octet_length(charge_points_json::text) <= $3 THEN charge_points_json END
+FROM jourvolt_telemetry_sessions
+WHERE user_id=$1 AND vehicle_id=$2 AND kind='charge' AND source='teslamate_archive'
+  AND ended_at IS NOT NULL AND quality_state <> 'quarantined'
+ORDER BY started_at DESC, public_id DESC LIMIT $4
+`, userID, vehicleID, batteryHealthMaxChargeSessionBytes, batteryHealthMaxChargeSessions+1)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
 	samples := make([]batteryCapacitySample, 0, 64)
+	sessions, bytesRead, pointsRead := 0, 0, 0
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		var startedAt time.Time
-		var startSOC, endSOC *int
-		var startEnergy, endEnergy *float64
-		if err := rows.Scan(&startedAt, &startSOC, &endSOC, &startEnergy, &endEnergy); err != nil {
+		sessions++
+		if sessions > batteryHealthMaxChargeSessions {
+			return nil, errBatteryHealthOverLimit
+		}
+		var startedAt, endedAt time.Time
+		var size int
+		var raw []byte
+		if err := rows.Scan(&startedAt, &endedAt, &size, &raw); err != nil {
 			return nil, err
 		}
-		if startSOC == nil || endSOC == nil || startEnergy == nil || endEnergy == nil {
+		bytesRead += size
+		if size > batteryHealthMaxChargeSessionBytes || bytesRead > batteryHealthMaxChargeTotalBytes {
+			return nil, errBatteryHealthOverLimit
+		}
+		var points []telemetryChargePoint
+		if err := json.Unmarshal(raw, &points); err != nil {
+			return nil, err
+		}
+		pointsRead += len(points)
+		if pointsRead > batteryHealthMaxChargePoints {
+			return nil, errBatteryHealthOverLimit
+		}
+		ordered := make([]telemetryChargePoint, 0, len(points))
+		invalid := false
+		for i := range points {
+			p := &points[i]
+			if p.ObservedAt.IsZero() {
+				continue
+			}
+			at := p.ObservedAt.UTC().Truncate(time.Microsecond)
+			if at.Before(startedAt.UTC().Truncate(time.Microsecond)) || at.After(endedAt.UTC().Truncate(time.Microsecond)) {
+				continue
+			}
+			if (p.BatteryLevel != nil && (*p.BatteryLevel < 0 || *p.BatteryLevel > 100)) || (p.EnergyAdded != nil && (math.IsNaN(*p.EnergyAdded) || math.IsInf(*p.EnergyAdded, 0) || *p.EnergyAdded < 0)) {
+				invalid = true
+				break
+			}
+			p.ObservedAt = at
+			ordered = append(ordered, *p)
+		}
+		sort.Slice(ordered, func(i, j int) bool { return ordered[i].ObservedAt.Before(ordered[j].ObservedAt) })
+		var first, last *telemetryChargePoint
+		var previousEnergy *float64
+		for i := 0; i < len(ordered) && !invalid; {
+			j := i
+			var energy *float64
+			var level *int
+			for j < len(ordered) && ordered[j].ObservedAt.Equal(ordered[i].ObservedAt) {
+				p := &ordered[j]
+				if p.EnergyAdded != nil {
+					if energy != nil && *energy != *p.EnergyAdded {
+						invalid = true
+					}
+					energy = p.EnergyAdded
+				}
+				if p.BatteryLevel != nil {
+					if level != nil && *level != *p.BatteryLevel {
+						invalid = true
+					}
+					level = p.BatteryLevel
+				}
+				if p.BatteryLevel != nil && p.EnergyAdded != nil {
+					if first == nil {
+						first = p
+					}
+					last = p
+				}
+				j++
+			}
+			if energy != nil && previousEnergy != nil && *energy < *previousEnergy {
+				invalid = true
+			}
+			if energy != nil {
+				previousEnergy = energy
+			}
+			i = j
+		}
+		if first == nil || last == nil || invalid || !last.ObservedAt.After(first.ObservedAt) {
 			continue
 		}
-		socDelta := *endSOC - *startSOC
-		energyDelta := *endEnergy - *startEnergy
+		socDelta := *last.BatteryLevel - *first.BatteryLevel
+		energyDelta := *last.EnergyAdded - *first.EnergyAdded
 		if socDelta < 10 || energyDelta < 5 {
 			continue
 		}
@@ -488,10 +564,16 @@ SELECT
 
 func (a *app) batteryHealth(w http.ResponseWriter, r *http.Request, userID string, vehicleID int) {
 	units := map[string]any{"unit_of_length": "km", "unit_of_temperature": "C"}
+	historyMeta := map[string]any{
+		"unit": "kWh", "source": "teslamate_archive", "method": "charge_energy_delta_over_soc_delta",
+		"quality_state": "derived", "time_basis": "session_started_at",
+	}
 	if a.telemetry == nil {
 		a.json(w, http.StatusOK, map[string]any{"data": map[string]any{
-			"battery_health": nil,
-			"units":          units,
+			"battery_health":        nil,
+			"units":                 units,
+			"capacity_history":      []batteryCapacityHistoryPoint{},
+			"capacity_history_meta": historyMeta,
 			"meta": map[string]any{
 				"availability": "unsupported",
 				"source":       "battery_trend_evidence",
@@ -501,13 +583,19 @@ func (a *app) batteryHealth(w http.ResponseWriter, r *http.Request, userID strin
 	}
 	report, err := a.telemetry.batteryHealthReportContext(r.Context(), userID, vehicleID)
 	if err != nil {
-		a.json(w, http.StatusServiceUnavailable, map[string]string{"error": "battery_health_unavailable"})
+		code := "battery_health_unavailable"
+		if errors.Is(err, errBatteryHealthOverLimit) {
+			code = "battery_health_over_limit"
+		}
+		a.json(w, http.StatusServiceUnavailable, map[string]string{"error": code})
 		return
 	}
 	if report == nil {
 		a.json(w, http.StatusOK, map[string]any{"data": map[string]any{
-			"battery_health": nil,
-			"units":          units,
+			"battery_health":        nil,
+			"units":                 units,
+			"capacity_history":      []batteryCapacityHistoryPoint{},
+			"capacity_history_meta": historyMeta,
 			"meta": map[string]any{
 				"availability":   "collecting",
 				"source":         "battery_trend_evidence",
@@ -546,8 +634,10 @@ func (a *app) batteryHealth(w http.ResponseWriter, r *http.Request, userID strin
 		meta["observed_at"] = report.ObservedAt.UTC().Format(time.RFC3339)
 	}
 	a.json(w, http.StatusOK, map[string]any{"data": map[string]any{
-		"battery_health": health,
-		"units":          units,
-		"meta":           meta,
+		"battery_health":        health,
+		"units":                 units,
+		"capacity_history":      report.CapacityHistory,
+		"capacity_history_meta": historyMeta,
+		"meta":                  meta,
 	}})
 }

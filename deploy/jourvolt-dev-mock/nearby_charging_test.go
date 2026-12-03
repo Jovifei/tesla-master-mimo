@@ -3,11 +3,112 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
+
+type nearbyStubProvider struct {
+	testProvider
+	err   error
+	sites []chargingSite
+	calls *int
+}
+
+func (p nearbyStubProvider) NearbyChargingSites(context.Context, string, int) ([]chargingSite, error) {
+	*p.calls++
+	return p.sites, p.err
+}
+
+func TestNearbyPreservesFleetErrorsAndDoesNotCacheFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status int
+		code   string
+	}{
+		{"rate", errTeslaRateLimited, http.StatusTooManyRequests, "tesla_rate_limited"},
+		{"reauth", errTeslaReauthorization, http.StatusUnauthorized, "tesla_reauthorization_required"},
+		{"billing", errTeslaBillingBlocked, http.StatusPaymentRequired, "billing_blocked"},
+		{"not_found", errVehicleNotFound, http.StatusNotFound, "vehicle_not_found"},
+		{"unavailable", errTeslaUnavailable, http.StatusServiceUnavailable, "tesla_temporarily_unavailable"},
+		{"unknown", errors.New("sensitive diagnostic"), http.StatusBadGateway, "upstream_unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			app := &app{provider: nearbyStubProvider{err: tc.err, calls: &calls}}
+			for i := 0; i < 2; i++ {
+				out := httptest.NewRecorder()
+				app.nearbyChargingSites(out, httptest.NewRequest(http.MethodGet, "/nearby", nil), "u", 1)
+				if out.Code != tc.status || !strings.Contains(out.Body.String(), tc.code) {
+					t.Fatalf("response=%d %s", out.Code, out.Body.String())
+				}
+				if strings.Contains(out.Body.String(), "sensitive diagnostic") {
+					t.Fatal("raw upstream diagnostic leaked")
+				}
+				if tc.err == errTeslaRateLimited && out.Header().Get("Retry-After") == "" {
+					t.Fatal("missing retry interval")
+				}
+			}
+			if calls != 2 {
+				t.Fatalf("failed response cached: calls=%d", calls)
+			}
+		})
+	}
+}
+
+func TestNearbyFallbackAndSupportedEmpty(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"status":"1","pois":[{"name":"Station","location":"120.16,30.28","distance":"850"}]}`))
+	}))
+	defer upstream.Close()
+	previous := amapPlaceAroundURL
+	amapPlaceAroundURL = upstream.URL
+	defer func() { amapPlaceAroundURL = previous }()
+	for _, tc := range []struct {
+		name             string
+		fleetErr         error
+		key, query, want string
+	}{
+		{"fallback", errTeslaRateLimited, "synthetic", "?lat=30.27&lng=120.15", `"source":"amap"`},
+		{"unsupported", errNearbyUnsupported, "", "", `"source":"unsupported"`},
+		{"unconfigured", errNotConfigured, "", "", `"source":"unsupported"`},
+		{"supported_empty", nil, "", "", `"source":"fleet_api"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			app := &app{provider: nearbyStubProvider{err: tc.fleetErr, calls: &calls}, amapKey: tc.key}
+			out := httptest.NewRecorder()
+			app.nearbyChargingSites(out, httptest.NewRequest(http.MethodGet, "/nearby"+tc.query, nil), "u", 1)
+			if out.Code != http.StatusOK || !strings.Contains(out.Body.String(), tc.want) {
+				t.Fatalf("response=%d %s", out.Code, out.Body.String())
+			}
+			if tc.name == "supported_empty" && !strings.Contains(out.Body.String(), `"sites":[]`) {
+				t.Fatalf("empty success=%s", out.Body.String())
+			}
+		})
+	}
+}
+
+func TestNearbyMissingCoordinatesPreservesFleetFailure(t *testing.T) {
+	calls := 0
+	a := &app{provider: nearbyStubProvider{err: errTeslaRateLimited, calls: &calls}, amapKey: "synthetic"}
+	out := httptest.NewRecorder()
+	a.nearbyChargingSites(out, httptest.NewRequest(http.MethodGet, "/nearby", nil), "u", 1)
+	if out.Code != http.StatusTooManyRequests || !strings.Contains(out.Body.String(), "tesla_rate_limited") {
+		t.Fatalf("response=%d %s", out.Code, out.Body.String())
+	}
+}
+
+func TestFleetNearbyLogLabelContainsNoVehicleOrBody(t *testing.T) {
+	text := sanitizeFleetLog("GET", "/api/1/vehicles/SYNTHETICVIN/nearby_charging_sites", http.StatusTooManyRequests, []byte(`{"secret":"sensitive-body"}`))
+	if !strings.Contains(text, "endpoint=nearby_charging_sites") || strings.Contains(text, "SYNTHETICVIN") || strings.Contains(text, "sensitive-body") {
+		t.Fatalf("unsafe or unspecific log: %s", text)
+	}
+}
 
 func TestMapNearbyChargingSitesMergesSortsAndConverts(t *testing.T) {
 	var envelope teslaNearbyChargingEnvelope

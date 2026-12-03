@@ -27,6 +27,7 @@ var (
 )
 
 type telemetryService struct {
+	historyPlaceResolver     *historyPlaceNameResolver
 	keyChecks                sync.Map
 	batteryHealthCache       sync.Map
 	historyPlaceCache        sync.Map
@@ -351,6 +352,19 @@ func (s *telemetryService) latest(ctx context.Context, userID string, vehicleID 
 	return s.latestPostgres(ctx, userID, vehicleID)
 }
 
+func (snapshot telemetrySnapshot) latestMQTTObservation(now time.Time) time.Time {
+	var latest time.Time
+	for field, observedAt := range snapshot.FieldObservedAt {
+		if snapshot.FieldSources[field] != "telemetry_mqtt" || snapshot.Fields[field] == nil || observedAt.After(now) {
+			continue
+		}
+		if observedAt.After(latest) {
+			latest = observedAt
+		}
+	}
+	return latest
+}
+
 func (s *telemetryService) mergeOrFallback(ctx context.Context, ref telemetryVehicleRef, base vehicleStatus, now time.Time) (vehicleStatus, bool) {
 	snapshot, ok, err := s.latest(ctx, ref.UserID, ref.VehicleID)
 	if err != nil || !ok {
@@ -663,9 +677,22 @@ func (s *telemetryService) pairing(ctx context.Context, userID string, vehicleID
 	}
 	status = s.refreshConfirmedVehicleKey(ctx, userID, vehicleID, status)
 	hasData := false
-	if onboardingPhaseNeedsData(status.Status) {
-		if _, ok, err := s.latest(ctx, userID, vehicleID); err == nil && ok {
+	legacyError := status.Status == "telemetry_error" && status.ConfigSynced != nil && *status.ConfigSynced &&
+		!status.UpdatedAt.IsZero() && status.ErrorClass == "" && status.FailureStage == "" && status.UpstreamStatus == 0 && status.CorrelationID == ""
+	if legacyError || onboardingPhaseNeedsData(status.Status) {
+		if snapshot, ok, err := s.latest(ctx, userID, vehicleID); err == nil && ok {
 			hasData = true
+			if legacyError {
+				now := time.Now().UTC()
+				observedAt := snapshot.latestMQTTObservation(now)
+				if observedAt.After(status.UpdatedAt) {
+					// Keep the original diagnosis for audit; later same-vehicle data proves recovery.
+					status.Status = "collecting"
+					if !observedAt.Before(now.Add(-telemetryStaleAfter)) {
+						status.Status = "available"
+					}
+				}
+			}
 		}
 	}
 	response := telemetryPairingResponse{
@@ -1432,6 +1459,21 @@ func historySessionMap(session telemetrySession, kind string, index int) map[str
 			if value := finiteHistorySample(point.OutsideTemp); value != nil {
 				item["outside_temp"] = *value
 			}
+			if value := finiteHistorySample(point.ACInputCurrent); value != nil {
+				item["ac_input_current"] = *value
+			}
+			if value := finiteHistorySample(point.PackVoltage); value != nil {
+				item["pack_voltage"] = *value
+			}
+			if value := finiteHistorySample(point.PackCurrent); value != nil {
+				item["pack_current"] = *value
+			}
+			if point.SampleField != "" {
+				item["sample_provenance"] = map[string]any{"field": point.SampleField, "unit": point.SampleUnit, "source": point.SampleSource, "time_basis": point.SampleTimeBasis}
+				if point.SampleConflict {
+					item["sample_conflict"] = true
+				}
+			}
 			if point.EnergyAdded != nil {
 				item["charge_energy_added"] = point.EnergyAdded
 			}
@@ -1488,8 +1530,32 @@ func driveBatteryBounds(session telemetrySession) (*int, *int) {
 		last = cloneInt(level)
 	}
 	if session.Source == "teslamate_archive" && session.ArchiveRoute != nil {
+		var firstConflict, lastConflict bool
 		for _, point := range session.ArchiveRoute {
-			record(point.BatteryLevel)
+			at, err := time.Parse(time.RFC3339Nano, point.Date)
+			level := observedRouteBatteryLevel(point.BatteryLevel)
+			if err != nil || level == nil {
+				continue
+			}
+			at = at.UTC().Truncate(time.Microsecond)
+			if at.Equal(session.StartAt.UTC().Truncate(time.Microsecond)) {
+				if first != nil && *first != *level {
+					firstConflict = true
+				}
+				first = cloneInt(level)
+			}
+			if session.EndAt != nil && at.Equal(session.EndAt.UTC().Truncate(time.Microsecond)) {
+				if last != nil && *last != *level {
+					lastConflict = true
+				}
+				last = cloneInt(level)
+			}
+		}
+		if firstConflict {
+			first = nil
+		}
+		if lastConflict {
+			last = nil
 		}
 	} else {
 		for _, point := range session.Route {

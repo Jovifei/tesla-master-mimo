@@ -158,7 +158,8 @@ export function parseChineseAddress(raw: string): ParsedChineseAddress {
   }
 
   const distMatch = current.match(DISTRICT_REGEX)
-  if (distMatch) {
+  // An isolated residential/community name is a POI, not an administrative district.
+  if (distMatch && (province !== null || city !== null || !/(?:小区|社区)$/.test(distMatch[1]))) {
     district = distMatch[1]
     current = current.slice(distMatch[0].length).trimStart()
   }

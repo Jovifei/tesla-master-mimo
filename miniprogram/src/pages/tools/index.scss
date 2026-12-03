@@ -49,7 +49,7 @@
   .analysis-cursor {
     display: block;
     color: #157a86;
-    font-size: 26rpx;
+    font-size: 28rpx;
     line-height: 1.5;
   }
 
@@ -73,8 +73,8 @@
     align-items: center;
     margin-bottom: 24rpx;
     .title {
-      font-size: 44rpx;
-      font-weight: 700;
+      font-size: var(--type-section);
+      font-weight: var(--type-weight-emphasis);
       color: #1f2937;
     }
   }
@@ -96,14 +96,14 @@
     &::after { border: 0; }
     &:active { background: #e2e5e9; }
   }
-  padding: 32rpx;
-  padding-bottom: calc(32rpx + env(safe-area-inset-bottom));
+  padding: 24rpx;
+  padding-bottom: calc(24rpx + env(safe-area-inset-bottom));
   box-sizing: border-box;
 
-  .card { margin-top: 24rpx; }
-  .section-title { margin-top: 20rpx; }
+  .card { margin-top: 0; }
+  .section-title { margin-top: 0; }
   .muted { display: block; margin: 12rpx 0; }
-  .tools-actions { display: flex; gap: 20rpx; margin-top: 20rpx; }
+  .tools-actions { display: flex; gap: 24rpx; margin-top: 24rpx; }
   .vehicle-map { width: 100%; height: 500rpx; border-radius: 20rpx; overflow: hidden; }
   .tariff-price-grid {
     display: grid;
@@ -118,4 +118,47 @@
   .vehicle-wireframe-stage { display: flex; justify-content: center; align-items: center; height: 480rpx; overflow: hidden; }
   .vehicle-wireframe { width: 300rpx; height: 460rpx; border: 4rpx solid #157a86; border-radius: 90rpx 90rpx 50rpx 50rpx; transform-style: preserve-3d; }
   .vehicle-wireframe view { height: 70rpx; margin: 60rpx 24rpx; border: 3rpx solid #157a86; border-radius: 16rpx; }
+}
+
+.tools-page .about-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--apple-spacing-sm, 16rpx);
+}
+.tools-page .about-card > .muted { margin: 0; line-height: 1.5; }
+.tools-page .about-card > .button { width: 100%; margin: 0; }
+.tools-page .about-version {
+  display: block;
+  color: var(--apple-label-primary);
+  font-size: var(--type-body, 28rpx);
+  font-weight: var(--type-weight-emphasis, 500);
+}
+.tools-page .about-history-panel {
+  border: 1rpx solid var(--apple-separator);
+  border-radius: var(--apple-radius-md, 20rpx);
+  overflow: hidden;
+}
+.tools-page .about-history-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--apple-spacing-sm, 16rpx);
+  padding: var(--apple-spacing-sm, 16rpx);
+  border-bottom: 1rpx solid var(--apple-separator);
+}
+.tools-page .about-history-row:last-child { border-bottom: 0; }
+.tools-page .about-history-version {
+  flex: none;
+  min-width: 92rpx;
+  font-size: var(--type-caption, 24rpx);
+  font-weight: var(--type-weight-emphasis, 500);
+  color: var(--apple-label-primary);
+  line-height: 1.5;
+}
+.tools-page .about-history-row .muted {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: var(--type-caption, 24rpx);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }

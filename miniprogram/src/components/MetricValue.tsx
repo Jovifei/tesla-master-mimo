@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import { Text, View } from '@tarojs/components'
 import { sourceLabel } from '../domain/data_labels'
 import VisualIcon, { type VisualIconName } from './VisualIcon'
@@ -13,6 +14,8 @@ type Props = {
   digits?: number
   presentation?: 'telemetry' | 'strip'
   ariaLabel?: string
+  unavailableLabel?: string
+  labelAction?: ReactNode
 }
 
 export function displayNumber(value: number, digits = 2): string {
@@ -41,20 +44,23 @@ export function formatSocRangeMetric(start: number | null | undefined, end: numb
   return { value: `${first ?? '—'}→${last ?? '—'}`, unit: '%' }
 }
 
-export default function MetricValue({ label, value, source, unit, icon, negative = false, digits = 2, presentation, ariaLabel }: Props) {
+export default function MetricValue({ label, value, source, unit, icon, negative = false, digits = 2, presentation, ariaLabel, labelAction, unavailableLabel = '—' }: Props) {
   const valid = value != null && value !== '' && (typeof value !== 'number' || Number.isFinite(value))
-  const shown = valid ? (typeof value === 'number' ? displayNumber(value, digits) : value) : '暂无数据'
+  const shown = valid ? (typeof value === 'number' ? displayNumber(value, digits) : value) : unavailableLabel
   const shownUnit = valid ? unit : undefined
-  const labelNode = ariaLabel ?? `${label} ${shown}${shownUnit ? `${shownUnit === '%' ? '' : ' '}${shownUnit}` : ''}`
+  const labelNode = ariaLabel ?? `${label} ${valid ? shown : '暂无数据'}${shownUnit ? `${shownUnit === '%' ? '' : ' '}${shownUnit}` : ''}`
   if (presentation === 'strip') {
     return (
       <View className="metric" data-presentation="strip" ariaLabel={labelNode}>
-        {icon ? <View className="metric-strip-icon" data-icon={icon}><VisualIcon name={icon} /></View> : null}
+        <View className="metric-strip-heading">
+          {icon ? <View className="metric-strip-icon"><VisualIcon name={icon} /></View> : null}
+          <Text className="metric-label">{label}</Text>
+          {labelAction}
+        </View>
         <View className="metric-strip-reading">
           <Text className={`metric-value ${negative && valid ? 'history-energy-negative' : ''}`}>{shown}</Text>
           {shownUnit ? <Text className="metric-strip-unit">{shownUnit}</Text> : null}
         </View>
-        <Text className="metric-label">{label}</Text>
       </View>
     )
   }
@@ -65,8 +71,10 @@ export default function MetricValue({ label, value, source, unit, icon, negative
           {icon ? <VisualIcon name={icon} /> : null}
           <Text className="metric-label">{label}</Text>
         </View>
-        <Text className={`metric-value ${negative && valid ? 'history-energy-negative' : ''}`}>{shown}</Text>
-        {shownUnit ? <Text className="metric-unit">{shownUnit}</Text> : null}
+        <View className="metric-reading">
+          <Text className={`metric-value ${negative && valid ? 'history-energy-negative' : ''}`}>{shown}</Text>
+          {shownUnit ? <Text className="metric-unit">{shownUnit}</Text> : null}
+        </View>
       </View>
     )
   }

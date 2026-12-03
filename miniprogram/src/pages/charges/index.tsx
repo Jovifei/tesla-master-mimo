@@ -1,13 +1,14 @@
-import { CompactChargeHeatmap } from '../../components/PresentationControls'
+import InfoTip from '../../components/InfoTip'
 import { calendarHistoryGroups, civilDay } from '../../domain/ui_presentation'
 import { useAppearance } from '../../services/appearance'
+import { CompactChargeHeatmap } from '../../components/PresentationControls'
 import { Button, Map as TaroMap, Picker, ScrollView, Text, View } from '@tarojs/components'
 import Taro, { useDidHide, useDidShow, usePageScroll, useUnload } from '@tarojs/taro'
 import { useEffect, useRef, useState } from 'react'
 import { formatParkedAddress, toChineseDisplayAddress } from '../../domain/address_display'
 import { getAppNavGeometry } from '../../services/nav_geometry'
 import { copy } from '../../i18n/copy'
-import { historyRowKey, isHistoryIdentityAmbiguous, isHistoryQuarantined, pageCanContinue, sameHistoryIdentity, sortHistoryByStartDate } from '../../domain/history'
+import { historyRowKey, isHistoryIdentityAmbiguous, isHistoryQuarantined, mergeHistoryPages, pageCanContinue, sameHistoryIdentity, sortHistoryByStartDate } from '../../domain/history'
 import { acceptHistoryDetail, acceptHistoryPage, collectHistoryInterval, enrichHistoryInterval, reconcileHistoryCache, type HistoryInterval } from '../../domain/history_controller'
 import { defaultChargeHistoryQuery, emptyHistoryQuery, filterHistory, historyDateTime, historyDetailDateTime, historyEditorialDate, normalizeHistoryQuery, readHistoryQuery, selectHistoryDate, writeHistoryQuery, type HistoryQuery } from '../../domain/history_query'
 import { readCarsCache } from '../../services/cars_cache'
@@ -19,17 +20,17 @@ import { readAppSession } from '../../services/session'
 import { useSessionRecoveryReload } from '../../services/use_session_recovery'
 import { historyCacheKey, readHistoryCache, writeHistoryCache } from '../../services/history_cache'
 import LoadingIndicator from '../../components/LoadingIndicator'
-import EvidenceCurve, { chargeCurveProvenance } from '../../components/EvidenceCurve'
+import EvidenceCurve, { chargeCurveProvenance, initialChargeCurveIndex } from '../../components/EvidenceCurve'
 import HistoryIntervalSummary from '../../components/HistoryIntervalSummary'
 import { HistoryRangePicker } from '../../components/HistoryDateChips'
 import MetricValue, { formatSocRange, formatSocRangeMetric } from '../../components/MetricValue'
+import HistoryRecordAction from '../../components/HistoryRecordAction'
 import VisualIcon from '../../components/VisualIcon'
-import { availabilityLabel, qualityLabel, sourceLabel } from '../../domain/data_labels'
 import { resolveChargeEnergy, sameEnergyInstant } from '../../domain/drive_energy'
 import { qualifiedAcEnergyBalance } from '../../domain/charge_energy_balance'
 import { analysisApi } from '../../services/analysis_api'
 import type { ChargeEvidence } from '../../services/analysis_types'
-import { chargeEstimatePrice, clearChargeCostOverride, overlayChargeCosts, writeChargeCostOverride, type CostedCharge } from '../../services/charge_cost'
+import { chargeEstimatePrice, clearChargeCostOverride, overlayChargeCosts, qualifiedPartialChargeInput, writeChargeCostOverride, type CostedCharge } from '../../services/charge_cost'
 import { MOCK_FIXTURE_ENABLED } from '../../services/mock_fixture'
 import { mapCoordinate } from '../../domain/map_coordinate'
 import { appChargeListRows, appChargeStatisticsRows } from '../../domain/app_history_projection'
@@ -68,21 +69,16 @@ function sameChargeWindow(a: Charge, b: Charge): boolean {
     sameEnergyInstant(a.startDate, b.startDate) && sameEnergyInstant(a.endDate, b.endDate)
 }
 
+function displayedChargeMode(charge: Charge): 'ac' | 'dc' | null {
+  if (charge.chargeModeConflict != null && charge.chargeModeConflict !== false) return null
+  return verifiedEnergy(charge)?.chargeMode ?? charge.chargeMode ?? null
+}
+
 function modeLabel(charge: Charge): string {
-  if (charge.chargeModeConflict != null && charge.chargeModeConflict !== false) {
-    return copy('charges.modeUnknown')
-  }
-  const mode = verifiedEnergy(charge)?.chargeMode ?? charge.chargeMode
+  const mode = displayedChargeMode(charge)
   if (mode === 'ac') return copy('charges.ac')
   if (mode === 'dc') return copy('charges.dc')
-  const durationHours = (charge.durationMinutes ?? 0) / 60
-  const avgPowerKw = durationHours > 0.05 && charge.energyAddedKwh != null && charge.energyAddedKwh > 0
-    ? charge.energyAddedKwh / durationHours
-    : null
-  if (avgPowerKw != null && avgPowerKw > 22.0) {
-    return copy('charges.dc')
-  }
-  return copy('charges.ac')
+  return copy('charges.modeUnknown')
 }
 function displayAddress(address: string | null): string {
   if (!address || !address.trim()) return '位置未知'
@@ -151,8 +147,10 @@ export default function ChargesPage() {
     return nativeTabBar(Boolean(row))
   }
   const [selectedEvidence, setSelectedEvidence] = useState<ChargeEvidence | null>(null)
+  const [detailReadState, setDetailReadState] = useState<'loading' | 'loaded' | 'failed' | 'unavailable'>('unavailable')
   const [curveSampleIndex, setCurveSampleIndex] = useState(0)
-  const [detailNotesOpen, setDetailNotesOpen] = useState(false)
+  const curveSelectionVersion = useRef(0)
+  const selectCurveSample = (index: number) => { curveSelectionVersion.current += 1; setCurveSampleIndex(index) }
   const [detailTab, setDetailTab] = useState<'battery' | 'power' | 'curves'>('battery')
   const selectedIdRef = useRef<string | null>(null)
   useEffect(() => {
@@ -175,7 +173,7 @@ export default function ChargesPage() {
   const verifiedCarRef = useRef(false)
   const queryScopeRef = useRef<string | null>(null)
   const [cacheWarning, setCacheWarning] = useState(false)
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(() => Boolean(readAppSession(Taro)?.userId))
   const [loadingMore, setLoadingMore] = useState(false)
   const itemsRef = useRef<Charge[]>([])
   const pagesRef = useRef<HistoryPage<Charge>[]>([])
@@ -203,11 +201,11 @@ export default function ChargesPage() {
     setQuery(defaultChargeHistoryQuery())
   }
 
-  const invalidatePage = () => {
+  const invalidatePage = (keepLoading = false) => {
     lifecycleEpoch.current += 1
     scopeGate.current.invalidate()
     loadingMoreRef.current = false
-    setLoading(false)
+    setLoading(keepLoading)
     setLoadingMore(false)
   }
 
@@ -222,7 +220,7 @@ export default function ChargesPage() {
     pagesRef.current = []
     pageRef.current = 0
     setItems(cached)
-    setInterval({ items: cached, complete: false, receivedPages: 0, reason: 'cached' })
+    setInterval(cached.length ? { items: cached, complete: false, receivedPages: 0, reason: 'cached' } : null)
     setMeta({ ...emptyMeta, availability: 'cached', source: 'local_history', hasMore: false })
   }
 
@@ -321,7 +319,11 @@ export default function ChargesPage() {
           const response = await matelinkApi.getCharges(nextCar.id, page, PAGE_SIZE, nextCar)
           return { ...response, items: enrichHistoryInterval(response.items, itemsRef.current) }
         }, intervalTicket.isCurrent).then(snapshot => {
-          if (snapshot && intervalTicket.isCurrent()) setInterval({ ...snapshot, items: snapshot.items.map(row => itemsRef.current.find(item => sameHistoryIdentity(item, row)) ?? row) })
+          if (snapshot && intervalTicket.isCurrent()) {
+            const items = snapshot.items.map(row => itemsRef.current.find(item => sameHistoryIdentity(item, row)) ?? row)
+            setInterval({ ...snapshot, items })
+            if (snapshot.receivedPages > 1) setCacheWarning(!writeHistoryCache(Taro, cacheKey, items))
+          }
         })
       }
     } catch (reason) {
@@ -396,7 +398,7 @@ export default function ChargesPage() {
   }
 
   const load = async () => {
-    invalidatePage()
+    invalidatePage(Boolean(readAppSession(Taro)?.userId))
     verifiedCarRef.current = false
     setOffline(false)
     setCars([])
@@ -419,6 +421,12 @@ export default function ChargesPage() {
     displayOwner.current = currentOwner()
     setError(null)
     setLoading(true)
+    try {
+      const cachedCars = readCarsCache(Taro, session.userId, getApiOrigin())
+      const stored = Taro.getStorageSync(carSelectionStorageKey(session.userId))
+      const cachedCar = cachedCars.find(item => item.stableId === String(stored)) ?? cachedCars[0] ?? null
+      if (cachedCar) { setCars(cachedCars); setCar(cachedCar); restoreCached(cachedCar) }
+    } catch { /* Scoped cache is optional and never grants online vehicle authority. */ }
     try {
       const nextCars = await matelinkApi.getCars()
       const currentSession = readAppSession(Taro)
@@ -497,7 +505,7 @@ export default function ChargesPage() {
       setInterval(snapshot => snapshot ? { ...snapshot, items: replay({ pages: [], items: snapshot.items, page: 0 }).items } : snapshot)
       const row = state.items.find(item => sameHistoryIdentity(item, context.row))
       if (row && selectedEvidence?.charge && ['id', 'source', 'qualityState', 'startDate', 'endDate', 'chargerPowerKw', 'startBatteryLevel', 'endBatteryLevel', 'energy'].some(key =>
-        JSON.stringify((row as unknown as Record<string, unknown>)[key] ?? null) !== JSON.stringify((selectedEvidence.charge as unknown as Record<string, unknown>)[key] ?? null))) setSelectedEvidence(null)
+        JSON.stringify((row as unknown as Record<string, unknown>)[key] ?? null) !== JSON.stringify((selectedEvidence.charge as unknown as Record<string, unknown>)[key] ?? null))) { setSelectedEvidence(null); setDetailReadState('unavailable') }
       return row
     }
     invalidatePage()
@@ -573,23 +581,28 @@ export default function ChargesPage() {
     if (!canonical || canonical.id !== item.id || isHistoryQuarantined(canonical) || isHistoryQuarantined(item)) return
     let ticket: { isCurrent(): boolean }
     try { ticket = scopeGate.current.begin('detail') } catch { return }
-    if (ticket.isCurrent()) { setSelected(canonical); setSelectedEvidence(null); setMapFailed(false); setCurveSampleIndex(0) }
+    if (ticket.isCurrent()) { setSelected(canonical); setSelectedEvidence(null); setDetailReadState('loading'); setMapFailed(false); setCurveSampleIndex(0) }
+    const selectionVersion = curveSelectionVersion.current
     try {
-      if (!verifiedCarRef.current || car.remoteVerified === false) return
+      if (!verifiedCarRef.current || car.remoteVerified === false) { if (ticket.isCurrent()) setDetailReadState('unavailable'); return }
       const evidence = await analysisApi.getChargeEvidence(car, item.id, { isCurrent: ticket.isCurrent })
       const detail = evidence.charge
+      if (ticket.isCurrent()) setDetailReadState(detail && ['response_samples_only', 'ongoing_response_samples_only', 'charge_sample_limit'].includes(evidence.reason ?? '') ? 'loaded' : 'unavailable')
       if (ticket.isCurrent() && detail) {
-        if (!sameHistoryIdentity(canonical, detail)) { setError('充电记录来源信息不一致，请刷新后重试。'); return }
+        if (!sameHistoryIdentity(canonical, detail)) { setDetailReadState('failed'); setError('充电记录来源信息不一致，请刷新后重试。'); return }
         const displayed = itemsRef.current.find(row => row.id === canonical.id && sameHistoryIdentity(row, canonical))
         if (!displayed) return
         const sameWindow = sameChargeWindow(displayed, detail)
         if (!sameWindow && sameChargeWindow(displayed, displayed) && !isHistoryQuarantined(detail)) {
-          setError('充电详情时间与列表不一致，请刷新后重试。')
+          setDetailReadState('failed'); setError('充电详情时间与列表不一致，请刷新后重试。')
           return
         }
         const state = acceptHistoryDetail({ pages: pagesRef.current, items: itemsRef.current, page: pageRef.current }, displayed, detail)
         if (state.items === itemsRef.current) return
-        setSelectedEvidence(sameWindow && !isHistoryQuarantined(detail) ? evidence : null)
+        const finalEvidence = sameWindow && !isHistoryQuarantined(detail) ? evidence : null
+        setSelectedEvidence(finalEvidence)
+        if (finalEvidence && selectionVersion === curveSelectionVersion.current) setCurveSampleIndex(initialChargeCurveIndex(finalEvidence.points))
+        if (!sameWindow || isHistoryQuarantined(detail)) setDetailReadState('unavailable')
         itemsRef.current = state.items
         pagesRef.current = state.pages
         setItems(state.items)
@@ -600,7 +613,7 @@ export default function ChargesPage() {
         if (session?.userId) setCacheWarning(!writeHistoryCache(Taro, historyCacheKey('charges', session.userId, car.stableId, getApiOrigin()), state.items))
       }
     } catch (reason) {
-      if (ticket.isCurrent()) setError(errorMessage(reason))
+      if (ticket.isCurrent()) { setDetailReadState('failed'); setError(errorMessage(reason)) }
     }
   }
 
@@ -654,16 +667,35 @@ export default function ChargesPage() {
     }
   }
   const statisticsRows = (rows: readonly Charge[]) => costRows(appChargeListRows(appChargeStatisticsRows(rows), showShortCharges))
+  const countableRows = (rows: readonly Charge[]) => costRows(appChargeListRows(rows, showShortCharges))
+  const clearSecondaryFilters = () => {
+    setChargeTypeFilter('all')
+    setCostFilter('all')
+    setSelectedLocation(null)
+  }
   const matchesSecondaryFilters = (row: CostedCharge) => {
-    const mode = row.chargeModeConflict != null && row.chargeModeConflict !== false ? 'unknown' : row.energy?.chargeMode ?? row.chargeMode ?? 'unknown'
-    if (chargeTypeFilter !== 'all' && mode !== chargeTypeFilter) return false
-    if (costFilter === 'has' && row.cost == null) return false
-    if (costFilter === 'none' && row.cost != null) return false
+    if (chargeTypeFilter !== 'all' && displayedChargeMode(row) !== chargeTypeFilter) return false
+    if (costFilter !== 'all') {
+      const hasDisplayedAmount = costLabel(row).value != null
+      if (hasDisplayedAmount !== (costFilter === 'has')) return false
+    }
     return !selectedLocation || displayAddress(row.address) === selectedLocation
   }
   const intervalView = interval ? { ...interval, items: statisticsRows(interval.items).filter(matchesSecondaryFilters) } : null
+  const loadedSummaryItems = interval ? [] : mergeHistoryPages([], pagesRef.current, historyRowKey).items
+  const summaryItems = loadedSummaryItems.length ? loadedSummaryItems : items
+  const summaryInterval = interval ? { ...interval, items: countableRows(interval.items).filter(matchesSecondaryFilters) } : (summaryItems.length
+    ? { items: countableRows(summaryItems).filter(matchesSecondaryFilters), complete: false, receivedPages: 0, reason: loadedSummaryItems.length ? 'collecting' : 'cached' }
+    : null)
+  const summaryStatus = summaryInterval?.reason === 'cached'
+    ? (loading ? '本机缓存 · 更新中' : copy('history.localCache'))
+    : summaryInterval && !summaryInterval.complete
+      ? (summaryInterval.reason === 'collecting' ? '部分记录 · 汇总中' : '部分记录 · 未汇总完整')
+      : null
   const costState = selectedView
   const acEfficiency = selected ? qualifiedAcEnergyBalance(selected)?.efficiencyPercent ?? null : null
+  const selectedPartialEnergy = selected && selected.energyAddedKwh == null ? qualifiedPartialChargeInput(selected) : null
+  const selectedMode = selected ? displayedChargeMode(selected) : null
   const trustedItems = costRows(appChargeListRows(filterHistory(items, emptyHistoryQuery()), showShortCharges))
   const visibleItems = filterHistory(trustedItems.filter(matchesSecondaryFilters), query)
   const chartCandidates = (intervalView?.items ?? statisticsRows(items)).filter(matchesSecondaryFilters)
@@ -700,19 +732,22 @@ export default function ChargesPage() {
           label: String(cursor.getDate()),
           value: day && day.known > 0 ? day.energy : null,
           approximate: Boolean(day && day.known < day.count),
-          display: day ? `${day.known ? `${day.energy.toFixed(2)} kWh` : '电量待确认'} · 已知 ${day.known} / ${day.count} 条` : '无记录',
+          display: day ? `${day.known ? `${day.energy.toFixed(2)} kWh` : '电量待确认'} · 已知 ${day.known} / ${day.count} 条` : loading ? '正在读取' : '无记录',
         })
       }
     }
     return cells
   })()
   const detailCoordinate = selectedEvidence?.charge ? mapCoordinate(selectedEvidence.charge.latitude, selectedEvidence.charge.longitude) : null
-  const sampleStats = (key: 'powerKw' | 'voltageV' | 'currentA' | 'temperatureC') => {
+  const sampleStats = (key: 'powerKw' | 'voltageV' | 'currentA' | 'temperatureC' | 'acInputCurrentA' | 'packVoltageV' | 'packCurrentA') => {
     const values = (selectedEvidence?.points ?? []).map(point => point[key]).filter((value): value is number => value != null && Number.isFinite(value))
     return { max: values.length ? Math.max(...values) : null, min: values.length ? Math.min(...values) : null,
       average: values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null, count: values.length }
   }
+  const detailMissing = detailReadState === 'loading' ? '正在读取' : detailReadState === 'failed' ? '详情读取失败' : detailReadState === 'unavailable' ? '未取得详情' : '本次未取得采样'
+  const missingMetric = (label: string, value: number | string | null | undefined, missing = detailMissing) => ({ unavailableLabel: '—', ...(value == null || value === '' || (typeof value === 'number' && !Number.isFinite(value)) ? { ariaLabel: `${label} ${missing}` } : {}) })
   const powerStats = sampleStats('powerKw'), voltageStats = sampleStats('voltageV'), currentStats = sampleStats('currentA'), temperatureStats = sampleStats('temperatureC')
+  const acInputCurrentStats = sampleStats('acInputCurrentA'), packVoltageStats = sampleStats('packVoltageV'), packCurrentStats = sampleStats('packCurrentA')
   const currencySymbolFor = (code: string | null | undefined) => code === 'CNY' || !code ? '¥' : code === 'EUR' ? '€' : code === 'USD' ? '$' : code === 'GBP' ? '£' : code
   const chargeDuration = (minutes: number | null | undefined) => {
     if (minutes == null || !Number.isFinite(minutes) || minutes < 0) return null
@@ -742,49 +777,72 @@ export default function ChargesPage() {
     return [...map.entries()].sort((a, b) => a[0] === 'unknown' ? 1 : b[0] === 'unknown' ? -1 : b[0].localeCompare(a[0]))
   })()
   const navGeo = getAppNavGeometry()
+  const detailVisible = Boolean(selected && selectedView && !isHistoryQuarantined(selected))
+  const detailRecordKey = detailVisible && selected ? historyRowKey(selected) : null
+  const hasDetailRecord = detailVisible && chargeGroups.some(([, rows]) => rows.some(row => historyRowKey(row) === detailRecordKey))
+  const energyExplanation = (() => {
+    if (!selected) return ''
+    const evidence = selected.energy?.evidence?.battery_input
+    const partial = selectedPartialEnergy != null ? `已采集电量覆盖 ${historyDetailDateTime(evidence?.observed_start_at)} 至 ${historyDetailDateTime(evidence?.observed_end_at)}，全程电量未知。` : ''
+    const mode = selectedMode === 'dc' ? '直流充电不适用 AC 输入效率。' : selectedMode == null ? '充电模式未确认，无法判断 AC 输入效率。' : acEfficiency == null ? 'AC 输入效率缺少合格的同窗输入和电池电量数据。' : ''
+    const input = inputNumber(selected) != null ? '' : detailReadState === 'failed' ? '详情读取失败，请重试后查看输入电量。' : detailReadState === 'loading' ? '详情正在读取，请稍候。' : '本次未取得输入电量记录，不能推断充电模式或补造数值。'
+    return `${partial}${mode}${input}`
+  })()
+  const lastReportedPower = selectedEvidence?.summary.chargerPowerKw ?? selected?.chargerPowerKw
+  const electricalExplanation = `${selected?.endDate && selected.isCharging !== true && lastReportedPower != null ? `末次报告功率 ${lastReportedPower} kW，充电结束时可能为0。` : ''}本次充电有效采样：功率 ${powerStats.count} 点、电压 ${voltageStats.count} 点、电流 ${currentStats.count} 点、温度 ${temperatureStats.count} 点。${detailReadState === 'failed' ? '详情读取失败，请重试。' : detailReadState === 'loaded' && temperatureStats.count === 0 ? '本次详情没有返回有效环境温度采样。' : ''}均值为有效样本算术平均值，缺失不补0。`
+  const costExplanation = costState?.costProvenance === 'manual' ? '本机手动设置' : costState?.costProvenance === 'free' ? '免费（免费超级充电 · DC）' : costState?.costProvenance === 'actual' ? selectedView?.cost === 0 ? '服务端报告0费用' : '服务端账单报告' : costState?.costProvenance === 'estimate' ? `按 ${estimateBasis(costState)} 与${costState.partialEstimatedCost != null ? '已采集部分电量' : '合格电池充入量'}估算，不是实际账单` : costState?.reportedCost === 0 && selected?.source === 'teslamate_archive' ? 'TeslaMate 原始0表示未填，当前无合格估算' : '未知'
+  const showHistoryPanels = Boolean(car || loading && readAppSession(Taro)?.userId)
   return (
     <View className={`page history-page charges-page ${appearance.className}`}>
-      <View className="history-page-header" style={{ paddingTop: `${navGeo.navBarTop}px`, paddingRight: `${navGeo.capsuleRightPadding}px` }}>
-        <Text className="title">{copy('charges.title')}</Text>
+      <View className={detailVisible ? "history-list-under-detail" : undefined}>
+      <View className="history-page-header compact-page-header" style={{ minHeight: `${navGeo.headerTotalHeight}px`, paddingTop: `${navGeo.navBarTop}px`, paddingRight: `${navGeo.capsuleRightPadding}px` }}>
         {cars.length > 1 ? (
           <Picker mode="selector" range={cars.map(item => item.displayName || item.name || `车辆 ${item.stableId}`)} value={Math.max(0, cars.findIndex(item => item.stableId === car?.stableId))} onChange={selectCar}>
             <View className="status"><Text className="status-label">车辆</Text><Text className="status-value">{car?.displayName || '请选择车辆'}</Text></View>
           </Picker>
         ) : null}
 
-        {cacheWarning ? <Text className="error">在线数据已读到，但未保存到本机。</Text> : null}
       </View>
 
+      {error && readAppSession(Taro) ? <Text className="error">{error}</Text> : null}
       {MOCK_FIXTURE_ENABLED ? <View className="card fixture-data-notice" style={{ backgroundColor: '#fff7ed', borderColor: '#c2410c' }}><Text className="section-title" style={{ color: '#9a3412', marginBottom: 0 }}>合成测试数据，未连接真实车辆</Text></View> : null}
-      {car && !loading ? <HistoryIntervalSummary interval={intervalView} query={query} kind="charges" headerAction={<HistoryRangePicker query={query} onChange={updateQuery} />} /> : null}
-      {car ? <View className="history-charge-filter-row">
-        <Picker mode="selector" range={['充电类型', 'AC', 'DC']} value={chargeTypeFilter === 'all' ? 0 : chargeTypeFilter === 'ac' ? 1 : 2} onChange={event => setChargeTypeFilter((['all', 'ac', 'dc'] as const)[Number(event.detail.value)] || 'all')}>
+      {showHistoryPanels ? <HistoryIntervalSummary
+        interval={summaryInterval}
+        query={query}
+        kind="charges"
+        firstMetricAction={<InfoTip title="汇总" content={[summaryStatus, cacheWarning ? "在线数据已读取，但尚未保存到本机。" : null].filter(Boolean).join("；")} />}
+        headerAction={car ? <HistoryRangePicker query={query} onChange={updateQuery} /> : <Text className="history-range-picker">读取范围…</Text>}
+      /> : null}
+      {showHistoryPanels ? <View className="history-charge-filter-row">
+        <Picker disabled={!car} mode="selector" range={['充电类型', 'AC', 'DC']} value={chargeTypeFilter === 'all' ? 0 : chargeTypeFilter === 'ac' ? 1 : 2} onChange={event => setChargeTypeFilter((['all', 'ac', 'dc'] as const)[Number(event.detail.value)] || 'all')}>
           <View className="history-filter-dropdown">{chargeTypeFilter === 'all' ? '充电类型' : chargeTypeFilter.toUpperCase()} <Text className="history-range-chevron">▼</Text></View>
         </Picker>
-        <Picker mode="selector" range={['费用', '有费用', '无费用']} value={costFilter === 'all' ? 0 : costFilter === 'has' ? 1 : 2} onChange={event => setCostFilter((['all', 'has', 'none'] as const)[Number(event.detail.value)] || 'all')}>
-          <View className="history-filter-dropdown">{costFilter === 'all' ? '费用' : costFilter === 'has' ? '有费用' : '无费用'} <Text className="history-range-chevron">▼</Text></View>
+        <Picker disabled={!car} mode="selector" range={['费用', '有金额', '金额未知']} value={costFilter === 'all' ? 0 : costFilter === 'has' ? 1 : 2} onChange={event => setCostFilter((['all', 'has', 'none'] as const)[Number(event.detail.value)] || 'all')}>
+          <View className="history-filter-dropdown">{costFilter === 'all' ? '费用' : costFilter === 'has' ? '有金额' : '金额未知'} <Text className="history-range-chevron">▼</Text></View>
         </Picker>
-        <Picker mode="selector" range={locationOptions} value={Math.max(0, locationOptions.indexOf(selectedLocation || '位置'))} onChange={event => setSelectedLocation(Number(event.detail.value) === 0 ? null : locationOptions[Number(event.detail.value)] || null)}>
+        <Picker disabled={!car} mode="selector" range={locationOptions} value={Math.max(0, locationOptions.indexOf(selectedLocation || '位置'))} onChange={event => setSelectedLocation(Number(event.detail.value) === 0 ? null : locationOptions[Number(event.detail.value)] || null)}>
           <View className="history-filter-dropdown">{selectedLocation || '全部地点'} <Text className="history-range-chevron">▼</Text></View>
         </Picker>
+        <Button className="history-view-recent" disabled={!car} onClick={() => {
+          clearSecondaryFilters()
+          const { startDate, endDate, relativeDays } = defaultChargeHistoryQuery()
+          updateQuery({ startDate, endDate, relativeDays })
+        }}>最近30天</Button>
+        <Button className="history-more-toggle" disabled={!car} onClick={() => setFiltersExpanded(value => !value)}>{filtersExpanded ? '收起筛选' : '筛选'}</Button>
       </View> : null}
-      {car ? <View className="charge-view-recent-row"><Button className="history-view-recent" onClick={() => {
-        setChargeTypeFilter('all'); setCostFilter('all'); setSelectedLocation(null)
-        const start = new Date(); start.setDate(start.getDate() - 29)
-        updateQuery({ startDate: `${start.getFullYear()}-${String(start.getMonth() + 1).padStart(2, '0')}-${String(start.getDate()).padStart(2, '0')}`, endDate: new Date().toISOString().slice(0, 10), relativeDays: 30 })
-      }}>查看最近30天 · 全部类型与地点</Button></View> : null}
       {car ? <View className="history-controls charge-secondary-controls">
-        <Button className="history-more-toggle" onClick={() => setFiltersExpanded(value => !value)}>{filtersExpanded ? '收起筛选' : '筛选'}</Button>
         <View className={`history-actions${filtersExpanded ? '' : ' history-actions-hidden'}`}>
           <Button className="button-secondary charge-short-toggle" onClick={() => setShowShortCharges(value => !value)}>{showShortCharges ? copy('charges.hideShort') : copy('charges.showShort')}</Button>
           <Picker mode="date" value={query.startDate} onChange={event => updateQuery(selectHistoryDate({ ...queryRef.current, endDate: queryRef.current.endDate || event.detail.value }, 'startDate', event.detail.value))}><View>开始日期：{query.startDate || copy('common.unlimited')}</View></Picker>
           <Picker mode="date" value={query.endDate} onChange={event => updateQuery(selectHistoryDate(queryRef.current, 'endDate', event.detail.value))}><View>结束日期：{query.endDate || copy('common.unlimited')}</View></Picker>
-          <Button className="button" onClick={() => updateQuery(emptyHistoryQuery())}>{copy('common.clearFilters')}</Button>
+          <Button className="button" onClick={() => {
+            clearSecondaryFilters()
+            updateQuery(emptyHistoryQuery())
+          }}>{copy('common.clearFilters')}</Button>
           <Button className="button" loading={loading} onClick={() => { void load() }}>{copy('common.refresh')}</Button>
         </View>
-        {offline ? <Text className="muted">{copy('history.localCache')}</Text> : null}
       </View> : null}
-      {car && heatmapCells.length ? <View className="card charge-month-chart">
+      {showHistoryPanels && heatmapCells.length ? <View className="card charge-month-chart">
         <View className="charge-heatmap-heading">
           <View className="visual-heading">
             <VisualIcon name="battery" />
@@ -794,7 +852,7 @@ export default function ChargesPage() {
             <Text>0</Text><View className="charge-heatmap-dot level-1" /><View className="charge-heatmap-dot level-2" /><View className="charge-heatmap-dot level-3" /><Text>60+</Text>
           </View>
         </View>
-        <Text className="charge-heatmap-unit">单位：度 · 近3个月</Text>
+        <Text className="charge-heatmap-unit">最多 6 个可用月份 · 单位：度</Text>
         <CompactChargeHeatmap cells={heatmapCells} />
       </View> : null}
             {chargeStarting && !current ? (
@@ -824,7 +882,7 @@ export default function ChargesPage() {
       ) : (
         <View className="history-list charge-history-list">
           <Text className="section-title charge-history-heading">充电历史</Text>
-          {loading ? <LoadingIndicator label="正在读取充电记录…" compact /> : null}
+          {loading && trustedItems.length === 0 ? <LoadingIndicator label="正在读取充电记录…" compact /> : null}
           {visibleItems.length === 0 && trustedItems.length > 0 ? <Text className="muted">{copy('history.noMatchedCharges')}</Text> : null}
           {chargeGroups.map(([key, rows]) => <View key={key} className="charge-group">
             <Text className="charge-group-header">{groupHeader(key)}</Text>
@@ -833,8 +891,9 @@ export default function ChargesPage() {
                 const mode = modeLabel(item)
                 const dc = mode === copy('charges.dc')
                 const energy = item.energyAddedKwh
+                const partialEnergy = energy == null ? qualifiedPartialChargeInput(item) : null
                 const energyText = energy != null && Number.isFinite(energy) && energy >= 0
-                  ? `${item.energy?.quality === 'reported' ? '+' : '≈'}${energy.toFixed(1)} 度` : null
+                  ? `${item.energy?.quality === 'reported' ? '+' : '≈'}${energy.toFixed(1)} 度` : partialEnergy != null ? `${partialEnergy.toFixed(1)} 度` : null
                 const cost = costLabel(item as CostedCharge)
                 const estimateText = estimateBasis(item as CostedCharge)
                 const inputText = inputNumber(item) != null ? `${inputLabel(item)}：${inputNumber(item)} kWh` : null
@@ -845,12 +904,16 @@ export default function ChargesPage() {
                 const costAria = typeof cost.value === 'string' ? `充电费用 ${cost.value}${cost.unit ? ` ${cost.unit}` : ''}`
                   : cost.value != null ? `充电费用 ${cost.value} ${cost.unit || ''}`.trim() : '充电费用 暂无数据'
                 const duration = chargeDuration(item.durationMinutes)
+                const editorialDate = historyEditorialDate(item.startDate, false)
+                const timeStart = editorialDate.lastIndexOf(' · ')
+                const dateLabel = timeStart < 0 ? editorialDate : editorialDate.slice(0, timeStart)
+                const timeLabel = timeStart < 0 ? '' : editorialDate.slice(timeStart)
                 return <View key={historyRowKey(item)} className="history-record" onClick={() => { void openDetail(item) }}>
                   {index > 0 ? <View className="charge-row-divider" /> : null}
                   <View className={`charge-row-icon${dc ? ' is-dc' : ''}`}><VisualIcon name={dc ? 'chargeDc' : 'metricChargeCount'} /></View>
                   <View className="history-charge-location">
                     <Text className="charge-row-address">{displayAddress(item.address)}</Text>
-                    <Text className="charge-row-meta">{historyEditorialDate(item.startDate, false)}{duration ? ` · ${duration}` : ''}</Text>
+                    <Text className="charge-row-meta">{dateLabel}{timeLabel || duration ? <Text className="charge-row-time">{timeLabel}{duration ? ` · ${duration}` : ''}</Text> : null}</Text>
                     <View className="charge-row-mode-line">
                       <Text className={`history-charge-mode${mode === copy('charges.modeUnknown') ? ' history-charge-mode-unknown' : dc ? ' history-charge-mode-dc' : ' history-charge-mode-ac'}`}>{mode}</Text>
                       {unitCost != null ? <Text className="charge-row-unitprice"> · {symbol}{unitCost.toFixed(2)}/度</Text> : null}
@@ -859,11 +922,14 @@ export default function ChargesPage() {
                     {inputText ? <Text style={{ display: 'none' }}>{inputText}</Text> : null}
                   </View>
                   <View className="charge-row-right">
-                    {energyText ? <View className="charge-row-energy-wrap" ariaLabel={energy != null ? `充电量 ${energy.toFixed(1)} kWh` : '充电量 暂无数据'}><Text className="charge-row-energy">{energyText}</Text></View> : null}
+                    {energyText ? <View className="charge-row-energy-wrap" ariaLabel={partialEnergy != null ? `已采集电量 ${partialEnergy.toFixed(1)} kWh` : `充电量 ${energy!.toFixed(1)} kWh`}>{partialEnergy != null ? <Text className="charge-row-partial-label">已采集</Text> : null}<Text className="charge-row-energy">{energyText}</Text></View> : null}
                     <View className="charge-row-soc-wrap" ariaLabel={`电量 ${formatSocRangeMetric(item.startBatteryLevel, item.endBatteryLevel).value} %`}><Text className="charge-row-soc">{formatSocRange(item.startBatteryLevel, item.endBatteryLevel)}</Text></View>
                     <View className="charge-row-cost-wrap" ariaLabel={costAria}>{costText ? <Text className="charge-row-cost">{costText}</Text> : null}</View>
                   </View>
                   <Text className="history-chevron">›</Text>
+                  <HistoryRecordAction label={`充电 ${historyDetailDateTime(item.startDate)}`} onOpen={() => { void openDetail(item) }}
+                    onBack={hasDetailRecord && detailRecordKey === historyRowKey(item) ? closeDetail : undefined}
+                    headerTop={navGeo.navBarTop} headerHeight={navGeo.headerTotalHeight} />
                 </View>
               })}
             </View>
@@ -872,25 +938,34 @@ export default function ChargesPage() {
         </View>
       )}
 
-      {selected && selectedView && !isHistoryQuarantined(selected) ? (
+      </View>
+      {selected && selectedView && detailVisible ? (
         <ScrollView className="history-detail-overlay" scrollY scrollTop={detailScrollTop.current} onScroll={event => { detailScrollTop.current = event.detail.scrollTop }} style={{ position: 'fixed', top: 0, left: 0, width: '100%', height: '100%' }} ariaLabel="充电详情">
         <View className="history-detail-surface">
-          <View className="history-detail-heading" style={{ paddingTop: `${navGeo.navBarTop}px`, paddingRight: `${navGeo.capsuleRightPadding}px`, minHeight: `${navGeo.headerTotalHeight}px` }}><Button className="detail-back" onClick={closeDetail}>‹ 返回</Button><Text className="section-title">充电详情</Text></View>
+          <View className="history-detail-heading" style={{ paddingTop: `${navGeo.navBarTop}px`, paddingRight: `${navGeo.capsuleRightPadding}px`, minHeight: `${navGeo.headerTotalHeight}px` }}>{hasDetailRecord ? <View className="detail-back history-back-space">‹ 返回</View> : <Button className="detail-back" onClick={closeDetail}>‹ 返回</Button>}</View>
+          {error ? <Text className="error">{error}</Text> : null}
           {MOCK_FIXTURE_ENABLED ? <View className="card fixture-data-notice" style={{ backgroundColor: '#fff7ed', borderColor: '#c2410c' }}><Text className="section-title" style={{ color: '#9a3412', marginBottom: 0 }}>合成测试数据，未连接真实车辆</Text></View> : null}
           <View className="card charge-detail-intro"><View className="charge-detail-intro-heading"><Text className="section-title">位置与费用</Text><Text className={`charge-detail-mode-badge${modeLabel(selected) === copy('charges.modeUnknown') ? ' is-unknown' : modeLabel(selected) === copy('charges.dc') ? ' is-dc' : ' is-ac'}`}>{modeLabel(selected)}</Text></View><Text className="charge-detail-address">{displayAddress(selected.address)}</Text>
+            <InfoTip title="充电位置" content={selected.locationInferred ? "位置根据同车相邻行程推断，未由本次充电直接上报。" : null} />
             <Text className="muted">开始 {historyDetailDateTime(selected.startDate)} · 结束 {historyDetailDateTime(selected.endDate)}</Text>
             {(() => {
               const socDelta = selected.startBatteryLevel != null && selected.endBatteryLevel != null
                 ? selected.endBatteryLevel - selected.startBatteryLevel : null
-              const peakPower = selectedEvidence?.summary.chargerPowerKw ?? selected.chargerPowerKw ?? powerStats.max
+              const reportedPower = selectedEvidence?.summary.chargerPowerKw ?? selected.chargerPowerKw
               return <View className="telemetry-metric-strip charge-detail-summary">
-                <MetricValue label="SOC 变化" value={socDelta} unit="%" digits={0} />
-                <MetricValue label="充电时长" value={selected.durationMinutes} unit="分钟" digits={0} />
-                <MetricValue label="峰值功率" value={peakPower} unit="kW" digits={0} />
-                <MetricValue label="充电费用" {...costLabel(selectedView)} icon="account" />
+                <MetricValue label="SOC 变化" value={socDelta} {...missingMetric('SOC 变化', socDelta, detailReadState === 'loaded' ? '本次未取得记录' : detailMissing)} unit="%" digits={0} />
+                <MetricValue label="充电时长" value={selected.durationMinutes} {...missingMetric('充电时长', selected.durationMinutes, detailReadState === 'loaded' ? '本次未取得记录' : detailMissing)} unit="分钟" digits={0} />
+                {selected.endDate && selected.isCharging !== true ? <>
+                  <MetricValue label="样本峰值功率" value={powerStats.max} {...missingMetric('样本峰值功率', powerStats.max)} unit="kW" digits={0} />
+                  <MetricValue label="样本平均功率" value={powerStats.average} {...missingMetric('样本平均功率', powerStats.average)} unit="kW" digits={0} />
+                </> : <>
+                  <MetricValue label="末次功率" value={reportedPower} {...missingMetric('末次功率', reportedPower)} unit="kW" digits={0} />
+                  <MetricValue label="样本峰值功率" value={powerStats.max} {...missingMetric('样本峰值功率', powerStats.max)} unit="kW" digits={0} />
+                </>}
+                <MetricValue label="充电费用" {...costLabel(selectedView)} {...missingMetric('充电费用', costLabel(selectedView).value, '本次未取得记录')} />
               </View>
             })()}
-            <Text className="muted">费用来源：{costState?.costProvenance === 'manual' ? '本机手动设置' : costState?.costProvenance === 'free' ? '免费（免费超级充电 · DC）' : costState?.costProvenance === 'actual' ? selectedView.cost === 0 ? '服务端报告0费用' : '服务端账单报告' : costState?.costProvenance === 'estimate' ? `按 ${estimateBasis(costState)} 与${costState.partialEstimatedCost != null ? "已采集部分电量" : "合格电池充入量"}估算，不是实际账单` : costState?.reportedCost === 0 && selected.source === 'teslamate_archive' ? 'TeslaMate 原始0表示未填，当前无合格估算' : '未知'}</Text>
+            <InfoTip title="费用" content={costExplanation} />
             {canEditCost ? <View className="history-detail-actions">
               <Button className="button button-secondary" onClick={() => void editCost(false)}>编辑本机费用</Button>
               {costState?.costProvenance === 'manual' ? <Button className="button button-secondary" onClick={() => void editCost(true)}>使用原始记录</Button> : null}
@@ -898,54 +973,43 @@ export default function ChargesPage() {
           </View>
           {detailCoordinate ? <View className="card charge-detail-map-card"><Text className="section-title">充电地点</Text>
             {mapFailed ? <Text className="muted">地图暂时无法载入</Text> : <TaroMap className="charge-detail-map" latitude={detailCoordinate.latitude} longitude={detailCoordinate.longitude} scale={15} showLocation={false} markers={[{ id: 1, ...detailCoordinate, iconPath: '/assets/tabs/energy-selected.png', width: 24, height: 24 }]} onError={() => setMapFailed(true)} />}
-            <Text className="muted">仅展示本次在线详情返回的有效位置。</Text></View> : null}
+            </View> : null}
           <View className="card detail-panel">
             <View className="detail-tabs history-date-chips">
-              {([['battery', '电量'], ['power', '功率'], ['curves', '曲线']] as const).map(([key, label]) => <Button key={key} className={`history-chip detail-tab ${detailTab === key ? 'history-chip-selected' : ''}`} onClick={() => setDetailTab(key)}>{label}</Button>)}
+              {([['battery', '电量'], ['power', '功率'], ['curves', '曲线']] as const).map(([key, label]) => <Button key={key} className={`history-chip detail-tab detail-tab-${key} ${detailTab === key ? 'history-chip-selected' : ''}`} onClick={() => setDetailTab(key)}>{label}</Button>)}
             </View>
-            <View hidden={detailTab !== 'battery'}>
-          <Text className="section-title">电量</Text>
+            {detailTab === 'battery' ? <View key="battery" className="detail-tab-panel detail-tab-panel-battery">
+          <View className="section-header-row"><Text className="section-title">电量</Text></View>
           <View className="telemetry-metric-strip metric-grid">
-            <MetricValue label="电池充入" value={selected.energyAddedKwh} unit="kWh" icon="battery" />
-            <MetricValue label={inputLabel(selected)} value={inputNumber(selected)} unit="kWh" icon="energy" />
-            <MetricValue label="AC输入效率" value={acEfficiency} unit="%" />
+            <MetricValue label={selectedPartialEnergy != null ? '电池充入（已采集）' : '电池充入'} value={selected.energyAddedKwh ?? selectedPartialEnergy} {...missingMetric(selectedPartialEnergy != null ? '电池充入（已采集）' : '电池充入', selected.energyAddedKwh ?? selectedPartialEnergy, detailReadState === 'loaded' ? '本次未取得记录' : detailMissing)} unit="kWh" icon="battery" />
+            <MetricValue label={inputLabel(selected)} value={inputNumber(selected)} unit="kWh" icon="energy" {...missingMetric(inputLabel(selected), inputNumber(selected), detailReadState === 'loaded' ? '本次未取得记录' : detailMissing)} />
+            {selectedMode === 'ac' || acEfficiency != null ? <MetricValue label="AC输入效率" value={acEfficiency} {...missingMetric('AC输入效率', acEfficiency, detailReadState === 'loaded' ? '本次未取得记录' : detailMissing)} unit="%" /> : null}
           </View>
+          <InfoTip title="电量" content={energyExplanation} />
           <Text className="section-title">电池</Text>
           {selected.startBatteryLevel != null || selected.endBatteryLevel != null ? <View className="telemetry-metric-strip metric-grid">
-            <MetricValue label="起始SOC" value={selected.startBatteryLevel} unit="%" />
-            <MetricValue label="结束SOC" value={selected.endBatteryLevel} unit="%" />
+            <MetricValue label="起始SOC" value={selected.startBatteryLevel} {...missingMetric('起始SOC', selected.startBatteryLevel, detailReadState === 'loaded' ? '本次未取得记录' : detailMissing)} unit="%" />
+            <MetricValue label="结束SOC" value={selected.endBatteryLevel} {...missingMetric('结束SOC', selected.endBatteryLevel, detailReadState === 'loaded' ? '本次未取得记录' : detailMissing)} unit="%" />
           </View> : <Text className="muted detail-empty-line">本次记录未提供起止电量。</Text>}
-            </View>
-            <View hidden={detailTab !== 'power'}>
-          <View className="section-header-row">
-            <Text className="section-title">功率</Text>
-            <Text
-              className="info-dot-trigger"
-              onClick={() => {
-                void Taro.showModal({
-                  title: '电气采样说明',
-                  content: `本次充电有效采样：功率 ${powerStats.count} 点、电压 ${voltageStats.count} 点、电流 ${currentStats.count} 点、温度 ${temperatureStats.count} 点。均值为有效样本加权平均值，缺失不补0。`,
-                  showCancel: false,
-                  confirmText: '我知道了',
-                })
-              }}
-            >ℹ</Text>
-          </View>
+            </View> : null}
+            {detailTab === 'power' ? <View key="power" className="detail-tab-panel detail-tab-panel-power">
+          <View className="section-header-row"><Text className="section-title">功率</Text></View>
           {(() => {
             const reportPower = selectedEvidence?.summary.chargerPowerKw ?? selected.chargerPowerKw ?? null
             return <View className="telemetry-metric-strip metric-grid">
-              <MetricValue label="报告功率" value={reportPower} unit="kW" icon="energy" />
-              <MetricValue label="样本平均功率" value={powerStats.average} unit="kW" />
-              <MetricValue label="样本最高功率" value={powerStats.max} unit="kW" />
-              <MetricValue label="样本最低功率" value={powerStats.min} unit="kW" />
+              <MetricValue label="报告功率" value={reportPower} {...missingMetric('报告功率', reportPower)} unit="kW" />
+              <MetricValue label="样本平均功率" value={powerStats.average} {...missingMetric('样本平均功率', powerStats.average)} unit="kW" />
+              <MetricValue label="样本最高功率" value={powerStats.max} {...missingMetric('样本最高功率', powerStats.max)} unit="kW" />
+              <MetricValue label="样本最低功率" value={powerStats.min} {...missingMetric('样本最低功率', powerStats.min)} unit="kW" />
             </View>
           })()}
           {(() => {
-            const reportVoltage = selectedEvidence?.summary.chargerVoltageV ?? null
-            const reportCurrent = selectedEvidence?.summary.currentA ?? null
+            const allowReported = selected.energy?.chargeMode === 'ac' && qualifiedAcEnergyBalance(selected) != null
+            const reportVoltage = allowReported ? selectedEvidence?.summary.chargerVoltageV ?? null : null
+            const reportCurrent = allowReported ? selectedEvidence?.summary.currentA ?? null : null
             const hasVoltage = reportVoltage != null || voltageStats.count > 0
             const hasCurrent = reportCurrent != null || currentStats.count > 0
-            if (selected.energy?.chargeMode !== 'ac' || !qualifiedAcEnergyBalance(selected) || (!hasVoltage && !hasCurrent)) return null
+            if (!hasVoltage && !hasCurrent && !(selectedMode === 'ac' && acInputCurrentStats.count) && !packVoltageStats.count && !packCurrentStats.count) return null
             return <>
               <Text className="section-title">电压与电流</Text>
               <View className="telemetry-metric-strip metric-grid">
@@ -957,6 +1021,9 @@ export default function ChargesPage() {
                   {reportCurrent != null ? <MetricValue label="报告电流" value={reportCurrent} unit="A" /> : null}
                   {currentStats.count > 0 ? <MetricValue label="样本平均电流" value={currentStats.average} unit="A" /> : null}
                 </> : null}
+                {selectedMode === 'ac' && acInputCurrentStats.count ? <MetricValue label="AC输入电流均值" value={acInputCurrentStats.average} unit="A" /> : null}
+                {packVoltageStats.count ? <MetricValue label="电池包电压均值" value={packVoltageStats.average} unit="V" /> : null}
+                {packCurrentStats.count ? <MetricValue label="电池包电流均值" value={packCurrentStats.average} unit="A" /> : null}
               </View>
             </>
           })()}
@@ -965,45 +1032,46 @@ export default function ChargesPage() {
             return <>
               <Text className="section-title">温度</Text>
               <View className="telemetry-metric-strip metric-grid">
-                <MetricValue label="报告环境温度" value={reportTemp} unit="°C" />
-                <MetricValue label="样本平均温度" value={temperatureStats.average} unit="°C" />
-                <MetricValue label="样本最高温度" value={temperatureStats.max} unit="°C" />
-                <MetricValue label="样本最低温度" value={temperatureStats.min} unit="°C" />
+                <MetricValue label="报告环境温度" value={reportTemp} {...missingMetric('报告环境温度', reportTemp)} unavailableLabel="—" unit="°C" />
+                <MetricValue label="样本平均温度" value={temperatureStats.average} {...missingMetric('样本平均温度', temperatureStats.average)} unavailableLabel="—" unit="°C" />
+                <MetricValue label="样本最高温度" value={temperatureStats.max} {...missingMetric('样本最高温度', temperatureStats.max)} unavailableLabel="—" unit="°C" />
+                <MetricValue label="样本最低温度" value={temperatureStats.min} {...missingMetric('样本最低温度', temperatureStats.min)} unavailableLabel="—" unit="°C" />
               </View>
             </>
           })()}
-            </View>
-            <View hidden={detailTab !== 'curves'}>
+            <InfoTip title="采样" content={electricalExplanation} />
+            </View> : null}
+            {detailTab === 'curves' ? <View key="curves" className="detail-tab-panel detail-tab-panel-curves">
+          <InfoTip title="曲线" content="曲线只绘制有有效采样的通道；缺失采样不补0，也不从功率或电压反推充入电量。" />
           {(() => {
             const points = selectedEvidence?.points ?? []
             const socPoints = points.filter(point => point.batteryLevel != null && Number.isFinite(point.batteryLevel))
             const curveCount = (socPoints.length > 0 ? 1 : 0) + (powerStats.count > 0 ? 1 : 0) +
-              (voltageStats.count > 0 ? 1 : 0) + (currentStats.count > 0 ? 1 : 0) + (temperatureStats.count > 0 ? 1 : 0)
-            if (!selectedEvidence || curveCount === 0) return <Text className="muted detail-empty-line">本次响应没有可绘制的曲线采样。</Text>
+              (voltageStats.count > 0 ? 1 : 0) + (currentStats.count > 0 ? 1 : 0) + (temperatureStats.count > 0 ? 1 : 0) +
+              (selectedMode === 'ac' && acInputCurrentStats.count > 0 ? 1 : 0) + (packVoltageStats.count > 0 ? 1 : 0) + (packCurrentStats.count > 0 ? 1 : 0)
+            const hasConflicts = points.some(point => point.sourceConflict)
+            if (!selectedEvidence || curveCount === 0) return <>
+              {hasConflicts ? <InfoTip title="采样" content="部分采样存在来源或数值冲突，已排除并断开曲线。" /> : null}
+              <Text className="muted detail-empty-line">本次响应没有可绘制的曲线采样。</Text>
+            </>
             return <>
-              {socPoints.length > 0 ? <EvidenceCurve id="charge-detail-soc" title="充电电量变化" unit="%" points={selectedEvidence.points} valueOf={point => point.batteryLevel} provenanceOf={point => chargeCurveProvenance(point, 'batteryLevel')} forceDisconnected={selectedEvidence.hasUnplaceableSamples} selected={curveSampleIndex} onSelect={setCurveSampleIndex} isCurrent={() => detailContext.current?.row === selected} /> : null}
-              {powerStats.count > 0 ? <EvidenceCurve id="charge-detail-power" title="充电功率" unit="kW" points={selectedEvidence.points} valueOf={point => point.powerKw} provenanceOf={point => chargeCurveProvenance(point, 'powerKw')} forceDisconnected={selectedEvidence.hasUnplaceableSamples} selected={curveSampleIndex} onSelect={setCurveSampleIndex} isCurrent={() => detailContext.current?.row === selected} /> : null}
-              {voltageStats.count > 0 ? <EvidenceCurve id="charge-detail-voltage" title="充电电压" unit="V" points={selectedEvidence.points} valueOf={point => point.voltageV} provenanceOf={point => chargeCurveProvenance(point, 'voltageV')} forceDisconnected={selectedEvidence.hasUnplaceableSamples} selected={curveSampleIndex} onSelect={setCurveSampleIndex} isCurrent={() => detailContext.current?.row === selected} /> : null}
-              {currentStats.count > 0 ? <EvidenceCurve id="charge-detail-current" title="充电电流" unit="A" points={selectedEvidence.points} valueOf={point => point.currentA} provenanceOf={point => chargeCurveProvenance(point, 'currentA')} forceDisconnected={selectedEvidence.hasUnplaceableSamples} selected={curveSampleIndex} onSelect={setCurveSampleIndex} isCurrent={() => detailContext.current?.row === selected} /> : null}
-              {temperatureStats.count > 0 ? <EvidenceCurve id="charge-detail-temperature" title="环境温度" unit="°C" points={selectedEvidence.points} valueOf={point => point.temperatureC} provenanceOf={point => chargeCurveProvenance(point, 'temperatureC')} forceDisconnected={selectedEvidence.hasUnplaceableSamples} selected={curveSampleIndex} onSelect={setCurveSampleIndex} isCurrent={() => detailContext.current?.row === selected} /> : null}
+              {hasConflicts ? <InfoTip title="采样" content="部分采样存在来源或数值冲突，已排除并断开曲线。" /> : null}
+              {detailTab === 'curves' && socPoints.length > 0 ? <EvidenceCurve id="charge-detail-soc" title="充电电量变化" unit="%" points={selectedEvidence.points} valueOf={point => point.batteryLevel} provenanceOf={point => chargeCurveProvenance(point, 'batteryLevel')} forceDisconnected={selectedEvidence.hasUnplaceableSamples} selected={curveSampleIndex} onSelect={selectCurveSample} isCurrent={() => detailContext.current?.row === selected} /> : null}
+              {detailTab === 'curves' && powerStats.count > 0 ? <EvidenceCurve id="charge-detail-power" title="充电功率" unit="kW" points={selectedEvidence.points} valueOf={point => point.powerKw} provenanceOf={point => chargeCurveProvenance(point, 'powerKw')} forceDisconnected={selectedEvidence.hasUnplaceableSamples} selected={curveSampleIndex} onSelect={selectCurveSample} isCurrent={() => detailContext.current?.row === selected} /> : null}
+              {detailTab === 'curves' && voltageStats.count > 0 ? <EvidenceCurve id="charge-detail-voltage" title="充电电压" unit="V" points={selectedEvidence.points} valueOf={point => point.voltageV} provenanceOf={point => chargeCurveProvenance(point, 'voltageV')} forceDisconnected={selectedEvidence.hasUnplaceableSamples} selected={curveSampleIndex} onSelect={selectCurveSample} isCurrent={() => detailContext.current?.row === selected} /> : null}
+              {detailTab === 'curves' && currentStats.count > 0 ? <EvidenceCurve id="charge-detail-current" title="充电电流" unit="A" points={selectedEvidence.points} valueOf={point => point.currentA} provenanceOf={point => chargeCurveProvenance(point, 'currentA')} forceDisconnected={selectedEvidence.hasUnplaceableSamples} selected={curveSampleIndex} onSelect={selectCurveSample} isCurrent={() => detailContext.current?.row === selected} /> : null}
+              {detailTab === 'curves' && selectedMode === 'ac' && acInputCurrentStats.count > 0 ? <EvidenceCurve id="charge-detail-acInputCurrentA" title="AC输入电流" unit="A" points={selectedEvidence.points} valueOf={point => point.acInputCurrentA} provenanceOf={point => chargeCurveProvenance(point, 'acInputCurrentA')} forceDisconnected={selectedEvidence.hasUnplaceableSamples} selected={curveSampleIndex} onSelect={selectCurveSample} isCurrent={() => detailContext.current?.row === selected} /> : null}
+              {detailTab === 'curves' && packVoltageStats.count > 0 ? <EvidenceCurve id="charge-detail-packVoltageV" title="电池包电压" unit="V" points={selectedEvidence.points} valueOf={point => point.packVoltageV} provenanceOf={point => chargeCurveProvenance(point, 'packVoltageV')} forceDisconnected={selectedEvidence.hasUnplaceableSamples} selected={curveSampleIndex} onSelect={selectCurveSample} isCurrent={() => detailContext.current?.row === selected} /> : null}
+              {detailTab === 'curves' && packCurrentStats.count > 0 ? <EvidenceCurve id="charge-detail-packCurrentA" title="电池包电流" unit="A" points={selectedEvidence.points} valueOf={point => point.packCurrentA} provenanceOf={point => chargeCurveProvenance(point, 'packCurrentA')} forceDisconnected={selectedEvidence.hasUnplaceableSamples} selected={curveSampleIndex} onSelect={selectCurveSample} isCurrent={() => detailContext.current?.row === selected} /> : null}
+              {detailTab === 'curves' && temperatureStats.count > 0 ? <EvidenceCurve id="charge-detail-temperature" title="环境温度" unit="°C" points={selectedEvidence.points} valueOf={point => point.temperatureC} provenanceOf={point => chargeCurveProvenance(point, 'temperatureC')} forceDisconnected={selectedEvidence.hasUnplaceableSamples} selected={curveSampleIndex} onSelect={selectCurveSample} isCurrent={() => detailContext.current?.row === selected} /> : null}
             </>
           })()}
-            </View>
-          <View className="detail-notes">
-            <Button className="readiness-toggle" ariaLabel={detailNotesOpen ? '收起数据说明' : '展开数据说明'} onClick={() => setDetailNotesOpen(value => !value)}>数据说明 {detailNotesOpen ? '−' : '+'}</Button>
-            <View hidden={!detailNotesOpen}>
-              <Text className="muted detail-empty-line">仅基于本次响应的有效采样：功率 {powerStats.count} / 电压 {voltageStats.count} / 电流 {currentStats.count} / 温度 {temperatureStats.count} 点；缺失不补0，均值为样本均值。</Text>
-              {selected.qualityState ? <Text className="muted">记录质量：{MOCK_FIXTURE_ENABLED && selected.source === 'mock_fixture' && selected.qualityState === 'observed' ? '合成观测' : qualityLabel(selected.qualityState)}</Text> : null}
-              <Text className="muted">曲线只绘制有有效采样的通道；缺失采样不补0，也不从功率或电压反推充入电量。</Text>
-            </View>
+            </View> : null}
           </View>
-          </View>
-          {cacheWarning ? <Text className="error">当前详情尚未保存到本机。</Text> : null}
-          {error ? <Text className="error">{error}</Text> : null}
         </View>
         </ScrollView>
       ) : null}
-      {error && readAppSession(Taro) ? <Text className="error">{error}</Text> : null}
+      {error && !readAppSession(Taro) ? <Text className="error">{error}</Text> : null}
     </View>
   )
 }

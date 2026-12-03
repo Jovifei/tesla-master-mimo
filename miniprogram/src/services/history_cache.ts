@@ -1,6 +1,6 @@
 import type { WechatStorage } from './session'
 import { historyRowKey, isHistoryQuarantined, mergeHistoryByKey } from '../domain/history'
-import { cacheBytes, canStoreCache, USER_DATA_RESERVE_BYTES } from './cache_budget'
+import { CACHE_BUDGET_BYTES, cacheBytes, canStoreCache, localStorageUsage, USER_DATA_RESERVE_BYTES } from './cache_budget'
 import { MOCK_FIXTURE_ENABLED } from './mock_fixture'
 
 export type HistoryKind = 'drives' | 'charges'
@@ -150,15 +150,31 @@ export function writeHistoryCache<T>(storage: Pick<WechatStorage, 'setStorageSyn
         }).items
       }
     }
-    const byteLimit = newCache ? HISTORY_CACHE_MAX_BYTES - USER_DATA_RESERVE_BYTES - cacheBytes(key) : HISTORY_CACHE_MAX_BYTES
+    let byteLimit = newCache ? HISTORY_CACHE_MAX_BYTES - USER_DATA_RESERVE_BYTES - cacheBytes(key) : HISTORY_CACHE_MAX_BYTES
+    if (storage.getStorageInfoSync && storage.getStorageSync) {
+      const usage = localStorageUsage(storage)
+      if (!usage) return false
+      const old = storage.getStorageSync(key)
+      const oldBytes = old == null || old === '' ? 0 : cacheBytes(old)
+      const occupied = oldBytes ? oldBytes + cacheBytes(key) : 0
+      const available = Math.min(CACHE_BUDGET_BYTES - usage.totalBytes + occupied,
+        CACHE_BUDGET_BYTES - Math.max(USER_DATA_RESERVE_BYTES, usage.userBytes) - usage.cacheBytes + occupied) - cacheBytes(key)
+      // Fit this response into remaining capacity; never evict another scope or shrink an existing archive for the reserve.
+      if (newCache || oldBytes <= available) byteLimit = Math.min(byteLimit, Math.max(0, available))
+    }
     const cache: HistoryCache<T> = { schema: HISTORY_CACHE_SCHEMA, scope: key, items: boundedItems(key, retained, savedAt, byteLimit), savedAt }
-    // Never evict records whose identity is ambiguous during reconciliation.
-    const ambiguousCount = (rows: readonly T[]) => rows.filter(row => Boolean(row && typeof row === 'object' && (row as Record<string, unknown>).identityAmbiguous === true)).length
-    if (ambiguousCount(cache.items) < ambiguousCount(retained)) return false
+    if (retained.length > 0 && cache.items.length === 0) return false
+    // Keep ambiguous or local-only records even when replaceable server summaries hit the cache limit.
+    const protectedCount = (rows: readonly T[]) => rows.filter(row => {
+      if (!row || typeof row !== 'object') return false
+      const item = row as Record<string, unknown>
+      return item.identityAmbiguous === true || item.source === 'local_import' || item.source === 'local_history'
+    }).length
+    if (protectedCount(cache.items) < protectedCount(retained)) return false
     if (historyUtf8Bytes(JSON.stringify(cache)) > HISTORY_CACHE_MAX_BYTES) return false
     if (storage.getStorageInfoSync && !canStoreCache(storage, key, cache)) return false
     storage.setStorageSync(key, cache)
-    return true
+    return cache.items.length === retained.length
   } catch {
     // A full device cache must never turn a successful API response into an error.
     return false

@@ -190,7 +190,20 @@ func (a *app) currentCharge(w http.ResponseWriter, r *http.Request, userID strin
 		}
 	}
 	status, err := a.provider.Status(r.Context(), userID, vehicleID)
-	if err == nil && isChargingState(status.ChargingState) {
+	if (err != nil || status.ChargingState == nil) && a.telemetry != nil {
+		if snapshot, ok, snapshotErr := a.telemetry.latest(r.Context(), userID, vehicleID); snapshotErr == nil && ok {
+			status, err = resolveChargeObservation(status, err, snapshot, ok, time.Now().UTC())
+		}
+	}
+	if err != nil {
+		a.providerError(w, err)
+		return
+	}
+	if status.ChargingState == nil {
+		a.json(w, http.StatusServiceUnavailable, map[string]string{"error": "charging_state_unavailable"})
+		return
+	}
+	if isChargingState(status.ChargingState) {
 		item := currentChargeMapFromStatus(vehicleID, status)
 		car := map[string]any{"car_id": vehicleID}
 		if status.DisplayName != "" {
@@ -199,7 +212,42 @@ func (a *app) currentCharge(w http.ResponseWriter, r *http.Request, userID strin
 		a.json(w, http.StatusOK, map[string]any{"data": map[string]any{"car": car, "charge": item}})
 		return
 	}
+	switch canonicalDetailedChargeState(*status.ChargingState) {
+	case "complete", "disconnected", "stopped", "nopower":
+	default:
+		a.json(w, http.StatusServiceUnavailable, map[string]string{"error": "charging_state_unavailable"})
+		return
+	}
 	a.json(w, http.StatusOK, map[string]any{"data": nil, "error": "No active charging in progress."})
+}
+
+func resolveChargeObservation(status vehicleStatus, providerErr error, snapshot telemetrySnapshot, exists bool, now time.Time) (vehicleStatus, error) {
+	if !exists || (providerErr == nil && status.ChargingState != nil) {
+		return status, providerErr
+	}
+	observed, fresh := freshChargingTelemetry(snapshot, now)
+	if !fresh {
+		return status, providerErr
+	}
+	if providerErr != nil {
+		status = observed
+	} else {
+		status.ChargingState = observed.ChargingState
+	}
+	status.FieldSources = cloneStringMap(status.FieldSources)
+	if status.FieldSources == nil {
+		status.FieldSources = make(map[string]string)
+	}
+	status.FieldSources["DetailedChargeState"] = "telemetry_mqtt"
+	return status, nil
+}
+
+func freshChargingTelemetry(snapshot telemetrySnapshot, now time.Time) (vehicleStatus, bool) {
+	if snapshot.FieldObservedAt["DetailedChargeState"].IsZero() || snapshot.FieldSources["DetailedChargeState"] != "telemetry_mqtt" {
+		return vehicleStatus{}, false
+	}
+	status := mergeFreshTelemetryStatus(vehicleStatus{}, snapshot, now)
+	return status, status.ChargingState != nil
 }
 
 func (a *app) currentChargeCar(service *telemetryService, ctx context.Context, userID string, vehicleID int) map[string]any {
@@ -258,6 +306,9 @@ func mergeCurrentChargeStatus(item map[string]any, status vehicleStatus) {
 	}
 	if status.ChargingState != nil {
 		item["is_charging"] = isChargingState(status.ChargingState)
+		if source := status.FieldSources["DetailedChargeState"]; source != "" {
+			item["charging_state_source"] = source
+		}
 	}
 	for name, value := range map[string]*float64{"range_ideal": status.IdealBatteryRange, "range_rated": status.RatedBatteryRange} {
 		if value == nil || math.IsNaN(*value) || math.IsInf(*value, 0) {
@@ -444,14 +495,23 @@ func (a *app) telemetryReadiness(ctx context.Context, userID string, vehicleID i
 	if a.telemetry == nil || a.telemetry.config == nil {
 		return telemetryReadinessItem("pairing_required")
 	}
-	if snapshot, exists, err := a.telemetry.latest(ctx, userID, vehicleID); err == nil && exists && !snapshot.ObservedAt.Before(time.Now().UTC().Add(-telemetryStaleAfter)) {
-		return telemetryReadinessItem("available")
+	var lastObservedAt time.Time
+	if snapshot, exists, err := a.telemetry.latest(ctx, userID, vehicleID); err == nil && exists {
+		now := time.Now().UTC()
+		lastObservedAt = snapshot.latestMQTTObservation(now)
+		if !lastObservedAt.IsZero() && !lastObservedAt.Before(now.Add(-telemetryStaleAfter)) {
+			item := telemetryReadinessItem("available")
+			item.LastObservedAt = observedTimestamp(lastObservedAt)
+			return item
+		}
 	}
-	pairing, err := a.telemetry.pairing(ctx, userID, vehicleID)
-	if err != nil {
-		return telemetryReadinessItem("telemetry_error")
+	status := "telemetry_error"
+	if pairing, err := a.telemetry.pairing(ctx, userID, vehicleID); err == nil {
+		status = pairing.Status
 	}
-	return telemetryReadinessItem(pairing.Status)
+	item := telemetryReadinessItem(status)
+	item.LastObservedAt = observedTimestamp(lastObservedAt)
+	return item
 }
 
 func (a *app) telemetryReadinessForData(ctx context.Context, userID string, vehicleID int) dataReadinessItem {
