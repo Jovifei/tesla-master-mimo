@@ -29,6 +29,35 @@ class DriveHistoryAddressProjectionTest {
         )
     )
 
+    @Test fun placeholdersAndStreetOnlyAddressesAcceptResolvedPlace() {
+        for (existing in listOf("未知起点", "unknown", "UNKNOWN", "start", "end", "人民路")) {
+            val original = drive(7).copy(startAddress = existing, endAddress = existing)
+
+            val result = applyDriveAddressResult(listOf(original),
+                listOf(target(original, true), target(original, false)), "合成社区")
+
+            assertEquals(existing, listOf(original.copy(startAddress = "合成社区", endAddress = "合成社区")), result)
+        }
+    }
+
+    @Test fun placeholderTargetsStillRejectCorrectedPlacesAndChangedIdentityOrCoordinates() {
+        val original = drive(7).copy(startAddress = "未知起点", endAddress = "人民路")
+        val input = listOf(
+            original.copy(startAddress = "用户修正起点", endAddress = "用户修正终点"),
+            original.copy(source = "telemetry_mqtt"),
+            original.copy(sourceInstanceId = "other-instance"),
+            original.copy(startDate = "2026-10-30T01:01:00Z"),
+            original.copy(endDate = "2026-10-30T01:11:00Z"),
+            original.copy(sourceRecordId = "different-record"),
+            original.copy(startLatitude = 31.0, endLongitude = 121.0)
+        )
+
+        val result = applyDriveAddressResult(input,
+            listOf(target(original, true), target(original, false)), "迟到地点")
+
+        assertEquals(input, result)
+    }
+
     @Test fun sameNumericIdDoesNotCopyToAnotherSourceInstanceOrSession() {
         val original = drive(7)
         val otherSource = original.copy(source = "telemetry_mqtt")

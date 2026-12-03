@@ -1097,12 +1097,14 @@ class DrivesViewModel @Inject constructor(
                                 val sameReceipt = displayedAddressReceipts[drive.driveId] != null &&
                                     displayedAddressReceipts[drive.driveId] == nextAddressReceipts[drive.driveId]
                                 next.copy(
-                                    startAddress = next.startAddress?.takeIf(String::isNotBlank) ?: drive.startAddress?.takeIf {
-                                        sameReceipt && drive.startLatitude == next.startLatitude && drive.startLongitude == next.startLongitude
-                                    },
-                                    endAddress = next.endAddress?.takeIf(String::isNotBlank) ?: drive.endAddress?.takeIf {
-                                        sameReceipt && drive.endLatitude == next.endLatitude && drive.endLongitude == next.endLongitude
-                                    })
+                                    startAddress = next.startAddress?.takeUnless { it.needsDriveAddressLabel() } ?: drive.startAddress?.takeIf {
+                                        sameReceipt && !it.needsDriveAddressLabel() &&
+                                            drive.startLatitude == next.startLatitude && drive.startLongitude == next.startLongitude
+                                    } ?: next.startAddress,
+                                    endAddress = next.endAddress?.takeUnless { it.needsDriveAddressLabel() } ?: drive.endAddress?.takeIf {
+                                        sameReceipt && !it.needsDriveAddressLabel() &&
+                                            drive.endLatitude == next.endLatitude && drive.endLongitude == next.endLongitude
+                                    } ?: next.endAddress)
                             }
                         } + compatible.filter { it.driveId !in existingIds }.map { it.toAnalysisDriveData() }
                         displayedAddressReceipts.clear()

@@ -116,6 +116,7 @@ Append every non-trivial compile, lint, test, build, or deployment error. Never 
 | 2026-11-07 | Documentation link repair | Automated rewrite produced nested Markdown in `APP-ISSUE-VERSIONS.md` | String was mutated while saved match indexes remained valid | Restore file from HEAD and rewrite one match at a time with an advancing offset | Never mutate a string while iterating saved match indexes |
 | 2026-11-07 | Session cost | MateLink sessions accumulated ~41.8B tokens since 2026-10-24; `function_call_output` ~160M chars, largest single outputs were 1.4-3.4MB screenshots | Very long multi-thousand-turn sessions plus multi-megabyte image outputs kept the cached context huge every turn | Added mandatory token-consumption control section to this playbook | New stages must open fresh sessions; screenshot budget <=3; filter all large outputs |
 | 2026-11-07 | Analytics correction | Earlier report read 4545/5044 as human turns | Cumulative `token_count` snapshots and duplicated rollout files inflated counts | Corrected to event counts; deduplicate by session id when comparing projects | Treat event counts as diagnostics, never as conversation-turn claims |
+| 2026-12-03 | 自动行程片段能耗回归夹具 | 首载等待详情超时，负例详情请求数为零 | 云模式夹具默认把 cars 响应返回给 history-context，远端授权正确关闭 | 新增例显式提供合成 capability_version、car_id 与 vehicle_uid；此轮不算产品缺陷 RED，修正后重新验证 | 云模式消费者回归先核对可信车辆上下文，再断言详情请求与能耗保存 |
 
 ## Documentation organization rule
 
