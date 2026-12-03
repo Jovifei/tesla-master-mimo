@@ -71,14 +71,14 @@ it('lazily reads independent SOC history for each selected window without requir
   await act(async () => { renderer!.root.findByProps({ className: 'dashboard-battery-trend' }).props.onClick() }); await flush()
   expect(renderer!.root.findAllByType('canvas').filter(node => node.props.id === 'dashboard-soc-trend-canvas')).toHaveLength(1)
   expect(platform.canvasDraw).toHaveBeenCalled()
-  expect(visible()).toContain('69%')
+  expect(renderer!.root.findByProps({ className: 'dashboard-soc-latest' }).children.join('')).toBe('69%')
   await act(async () => { renderer!.root.findByProps({ ariaLabel: '查看电量数据说明' }).props.onClick({ stopPropagation() {} }) })
   expect(platform.showModal.mock.lastCall?.[0].content).toContain('每小时展示最后通过校验的SOC观测')
   expect(platform.request.mock.calls.some(([r]) => r.url.endsWith('/soc-history?days=7'))).toBe(true)
   const month = renderer!.root.findAllByType('button').find(node => node.children.join('') === '近30天')!
   await act(async () => { month.props.onClick() }); await flush()
   expect(platform.request.mock.calls.some(([r]) => r.url.endsWith('/soc-history?days=30'))).toBe(true)
-  expect(visible()).toContain('69%')
+  expect(renderer!.root.findByProps({ className: 'dashboard-soc-latest' }).children.join('')).toBe('69%')
 })
 beforeEach(() => {
   platform.socRenders.length = 0; vi.resetModules(); vi.stubEnv('TARO_APP_API_BASE_URL', 'https://api.example.test')
@@ -1570,6 +1570,29 @@ it('retains the matching SOC cache through a failed refresh and retries the same
   await act(async () => { renderer!.root.findByProps({ ariaLabel: '重试电量历史' }).props.onClick() }); await flush()
   expect(visible()).not.toContain('电量历史读取失败')
   expect(visible()).not.toContain('本机缓存 · 正在显示上次电量记录')
+})
+
+it('reopens independently persisted 7/30-day SOC histories offline after module state is discarded', async () => {
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/soc-history?days=7')) return socResponse(7, 7, 61)
+    if (url.endsWith('/soc-history?days=30')) return socResponse(7, 30, 63.25)
+    return online(url)
+  })
+  await mount(false)
+  await act(async () => { renderer!.root.findByProps({ className: 'dashboard-battery-trend' }).props.onClick() }); await flush()
+  await act(async () => { renderer!.root.findByProps({ className: 'dashboard-soc-window dashboard-soc-window-30 ' }).props.onClick() }); await flush()
+  expect(renderer!.root.findByProps({ className: 'dashboard-soc-latest' }).children.join('')).toBe('63.25%')
+  await act(async () => { platform.unload(); renderer!.unmount() }); renderer = null
+  const persisted = JSON.parse(JSON.stringify([...platform.values])) as [string, unknown][]
+  platform.values.clear(); persisted.forEach(([key, value]) => platform.values.set(key, value))
+  vi.resetModules()
+  platform.request.mockReset().mockRejectedValue(Error('offline'))
+  await mount(false)
+  await act(async () => { renderer!.root.findByProps({ className: 'dashboard-battery-trend' }).props.onClick() }); await flush()
+  expect(renderer!.root.findByProps({ className: 'dashboard-soc-latest' }).children.join('')).toBe('61%')
+  await act(async () => { renderer!.root.findByProps({ className: 'dashboard-soc-window dashboard-soc-window-30 ' }).props.onClick() }); await flush()
+  expect(renderer!.root.findByProps({ className: 'dashboard-soc-latest' }).children.join('')).toBe('63.25%')
+  expect(platform.request.mock.calls.some(([request]) => request.url.includes('/soc-history'))).toBe(false)
 })
 
 it('renders loading for 30 days and rejects a delayed 7-day result after the window changes', async () => {

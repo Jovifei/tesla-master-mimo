@@ -303,6 +303,16 @@ describe('EvidenceCurve presentation', () => {
     expect(labels.filter(label => /^\d{2}-\d{2} \d{2}:\d{2}$/.test(label))).toHaveLength(2)
   })
 
+  it('keeps a long metric name and unit inside a narrow native canvas', async () => {
+    const title = '归一化额定续航趋势'
+    await act(async () => { tree = TestRenderer.create(<EvidenceCurve id="long-axis" title={title} unit="km" points={samples} valueOf={p => p.value} selected={0} onSelect={select} isCurrent={() => true} />) })
+    const label = platform.context.fillText.mock.calls.find(([value]) => value === `${title}（km）`)!
+    expect(label).toBeDefined()
+    const [, x, , maximumWidth] = label
+    expect(maximumWidth).toBeGreaterThan(0)
+    expect(x + maximumWidth).toBeLessThanOrEqual(270)
+  })
+
   it('uses the observed range for capacity and does not draw an offscreen zero baseline', async () => {
     const points = [{ date: '2026-10-14T00:00:00Z', value: 59 }, { date: '2026-10-15T00:00:00Z', value: 60.26 }]
     await act(async () => { tree = TestRenderer.create(<EvidenceCurve id="capacity" title="估算容量" unit="kWh" points={points} valueOf={p => p.value} selected={0} onSelect={select} isCurrent={() => true} rangeMode="observed" />) })

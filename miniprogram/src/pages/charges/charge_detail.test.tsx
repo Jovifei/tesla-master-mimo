@@ -765,6 +765,125 @@ it('shows a map only for a valid online detail coordinate', async () => {
   }
   expect([...platform.values.values()].some(containsOriginalCoordinate)).toBe(false)
 })
+it.each(['pending', 'failed'] as const)('uses the same online list location while detail is %s without caching coordinates', async state => {
+  const at = { ...charge, address: '合成商场充电站', latitude: 31.2, longitude: 121.5 }
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }] })
+    if (url.endsWith('/current')) return response({ charge: null })
+    if (url.endsWith('/charges/1')) {
+      if (state === 'pending') return new Promise(() => {})
+      throw new Error('synthetic detail unavailable')
+    }
+    return response({ charges: [at], meta: { page: 1, show: 20, total_pages: 1 } })
+  })
+  await mount(); await detail()
+  const { mapCoordinate } = await import('../../domain/map_coordinate')
+  const map = tree!.root.findByType('map' as React.ElementType)
+  expect(map.props).toMatchObject(mapCoordinate(at.latitude, at.longitude)!)
+  expect(shown()).toContain('合成商场充电站')
+  const cached = platform.values.get(historyCacheKey('charges', 'owner', 'uid7', origin))
+  expect(JSON.stringify(cached)).not.toContain('31.2')
+  expect(JSON.stringify(cached)).not.toContain('121.5')
+})
+
+it('recovers the authoritative detail map after the pending list map failed', async () => {
+  const at = { ...charge, latitude: 31.2, longitude: 121.5 }
+  const updated = { ...charge, latitude: 31.3, longitude: 121.6 }
+  let resolveDetail!: (value: unknown) => void
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }] })
+    if (url.endsWith('/current')) return response({ charge: null })
+    if (url.endsWith('/charges/1')) return new Promise(resolve => { resolveDetail = resolve })
+    return response({ charges: [at], meta: { page: 1, show: 20, total_pages: 1 } })
+  })
+  await mount(); await detail()
+  const oldError = tree!.root.findByType('map' as React.ElementType).props.onError
+  await act(async () => { oldError() })
+  expect(tree!.root.findAllByType('map' as React.ElementType)).toHaveLength(0)
+  await act(async () => { resolveDetail(response({ charge: updated })) }); await flush()
+  const { mapCoordinate } = await import('../../domain/map_coordinate')
+  expect(tree!.root.findByType('map' as React.ElementType).props).toMatchObject(mapCoordinate(updated.latitude, updated.longitude)!)
+  await act(async () => { oldError() })
+  expect(tree!.root.findAllByType('map' as React.ElementType)).toHaveLength(1)
+})
+
+it.each(['missing', 'cleared', 'invalid', 'foreign', 'window', 'malformed', 'unavailable'] as const)('does not reuse list coordinates after a %s detail response', async state => {
+  const at = { ...charge, latitude: 31.2, longitude: 121.5 }
+  const detailRow = state === 'missing' ? charge : state === 'cleared' ? { ...charge, latitude: null, longitude: null }
+    : state === 'invalid' ? { ...charge, latitude: 999, longitude: 121.5 }
+    : state === 'foreign' ? { ...at, session_id: 'different-charge' }
+    : state === 'window' ? { ...at, end_date: '2026-10-14T01:00:00Z' }
+    : state === 'malformed' ? { ...at, charge_id: 999 } : null
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }] })
+    if (url.endsWith('/current')) return response({ charge: null })
+    if (url.endsWith('/charges/1')) return response({ charge: detailRow })
+    return response({ charges: [at], meta: { page: 1, show: 20, total_pages: 1 } })
+  })
+  await mount(); await detail()
+  expect(tree!.root.findAllByType('map' as React.ElementType)).toHaveLength(0)
+})
+
+it('ignores an old map failure after closing and reopening the same charge', async () => {
+  const at = { ...charge, latitude: 31.2, longitude: 121.5 }
+  const original = platform.request.getMockImplementation()!
+  platform.request.mockImplementation(async (options: { url: string }) => options.url.endsWith('/charges/1')
+    ? response({ charge: at }) : original(options))
+  await mount(); await detail()
+  const oldError = tree!.root.findByType('map' as React.ElementType).props.onError
+  await act(async () => { tree!.root.findByProps({ className: 'history-record-back detail-back' }).props.onClick({ stopPropagation() {} }) })
+  await detail()
+  await act(async () => { oldError() })
+  expect(tree!.root.findAllByType('map' as React.ElementType)).toHaveLength(1)
+  const currentError = tree!.root.findByType('map' as React.ElementType).props.onError
+  await act(async () => { currentError() })
+  expect(tree!.root.findAllByType('map' as React.ElementType)).toHaveLength(0)
+  expect(shown()).toContain('地图暂时无法载入')
+})
+
+it.each(['owner', 'vehicle'] as const)('does not let an old map error affect a new %s using the same public charge id', async change => {
+  const at = { ...charge, latitude: 31.2, longitude: 121.5 }
+  const replacement = { ...charge, session_id: 'replacement-charge', latitude: 31.3, longitude: 121.6 }
+  let replaced = false
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }, { car_id: 8, vehicle_uid: 'uid8' }] })
+    if (url.endsWith('/current')) return response({ charge: null })
+    if (url.endsWith('/charges/1')) return response({ charge: replaced ? replacement : at })
+    return response({ charges: [replaced ? replacement : at], meta: { page: 1, show: 20, total_pages: 1 } })
+  })
+  await mount(); await detail()
+  const oldError = tree!.root.findByType('map' as React.ElementType).props.onError
+  replaced = true
+  if (change === 'vehicle') {
+    platform.values.set(`${historyCacheKey('charges', 'owner', 'uid8', origin)}.query`, { startDate: '', endDate: '', minDistanceKm: 0 })
+    await act(async () => { tree!.root.findByProps({ className: 'history-record-back detail-back' }).props.onClick({ stopPropagation() {} }) })
+    await act(async () => { tree!.root.findAllByType('picker' as React.ElementType)[0].props.onChange({ detail: { value: 1 } }) }); await flush()
+  } else {
+    await act(async () => { platform.hide() })
+    platform.values.set('matelink.wechat.session.v1', session('other'))
+    platform.values.set(`${historyCacheKey('charges', 'other', 'uid7', origin)}.query`, { startDate: '', endDate: '', minDistanceKm: 0 })
+    await act(async () => { platform.show() }); await flush()
+  }
+  await detail()
+  await act(async () => { oldError() })
+  const { mapCoordinate } = await import('../../domain/map_coordinate')
+  expect(tree!.root.findByType('map' as React.ElementType).props).toMatchObject(mapCoordinate(replacement.latitude, replacement.longitude)!)
+})
+
+it('does not keep a map when the session changes to another API origin', async () => {
+  const at = { ...charge, latitude: 31.2, longitude: 121.5 }
+  const original = platform.request.getMockImplementation()!
+  platform.request.mockImplementation(async (options: { url: string }) => options.url.endsWith('/charges/1')
+    ? response({ charge: at }) : original(options))
+  await mount(); await detail()
+  const oldError = tree!.root.findByType('map' as React.ElementType).props.onError
+  await act(async () => { platform.hide() })
+  platform.values.set('matelink.wechat.session.v1', { ...session('owner'), apiOrigin: 'https://other-api.example.test' })
+  await act(async () => { platform.show() }); await flush()
+  await act(async () => { oldError() })
+  expect(tree!.root.findAllByType('map' as React.ElementType)).toHaveLength(0)
+})
+
 it('keeps a missing CNY bill estimate separate from an actual foreign-currency zero in the summary', async () => {
   const legacy = { ...charge, charge_id: 1, session_id: 'legacy-1', source: 'teslamate_archive', cost: null, currency_code: null,
     energy_contract: null, charge_energy_added: 24.0175, charge_details: [] }

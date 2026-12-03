@@ -4,12 +4,15 @@
   margin-top: 24rpx;
   margin-bottom: 24rpx;
 
-  > .section-title { display: inline-block; margin: 0 12rpx 16rpx 0; }
+  .analysis-curve-header { display: flex; flex-wrap: wrap; align-items: center; gap: 12rpx; }
+  .analysis-curve-header > .section-title { flex: 1 1 auto; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+  .analysis-cursor { display: block; overflow-wrap: anywhere; line-height: 1.4; }
   .analysis-canvas { display: block; margin-top: 16rpx; }
   .analysis-curve-expand {
     display: inline-flex;
     align-items: center;
-    margin: 0 0 0 12rpx;
+    flex: 0 0 auto;
+    margin: 0;
     padding: 8rpx 20rpx;
     border: 0;
     border-radius: 999rpx;

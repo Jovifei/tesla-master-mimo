@@ -180,7 +180,7 @@ export default function EvidenceCurve<T extends { date: string }>({
           context.fillStyle = typeof color === 'string' && color ? color : '#64748b'
           context.textAlign = 'left'
           context.textBaseline = 'top'
-          context.fillText(`${title}（${unit}）`, left, 2)
+          context.fillText(`${title}（${unit}）`, left, 2, right - left)
           context.textAlign = 'right'
           context.textBaseline = 'middle'
           context.strokeStyle = 'rgba(107, 114, 128, 0.20)'
@@ -284,11 +284,13 @@ export default function EvidenceCurve<T extends { date: string }>({
     provenanceOf && point?.fieldState !== 'reported' ? '所选时刻未采到这项数据' : shown(point?.value, unit)
   return (
     <View className={`card analysis-curve${fullscreen ? ' analysis-curve-fullscreen' : ''}`} style={fullscreen ? { top: `${getAppNavGeometry().headerTotalHeight}px`, backgroundColor: 'var(--apple-surface)', color: 'var(--apple-label-primary)' } : undefined}>
-      <Text className="section-title">{title}</Text>
-      <InfoTip title={title} content={plot.thinned ? `图形显示${plot.points.length}个真实采样点；触摸仍可选择全部真实采样。` : plot.points.some(sample => sample.inferredBefore) ? '虚线连接观测点，仅供参考；中间采样未知。' : null} />
-      {values.length ? <Button className="analysis-curve-expand" onClick={() => setFullscreen(!fullscreen)}>
-        {fullscreen ? '退出全屏' : '全屏查看'}
-      </Button> : null}
+      <View className="analysis-curve-header">
+        <Text className="section-title">{title}</Text>
+        <InfoTip title={title} content={plot.thinned ? `图形显示${plot.points.length}个真实采样点；触摸仍可选择全部真实采样。` : plot.points.some(sample => sample.inferredBefore) ? '虚线连接观测点，仅供参考；中间采样未知。' : null} />
+        {values.length ? <Button className="analysis-curve-expand" onClick={() => setFullscreen(!fullscreen)}>
+          {fullscreen ? '退出全屏' : '全屏查看'}
+        </Button> : null}
+      </View>
       {values.length ? (
         <>
           {!axis ? <Text className="muted">采样范围超出可绘制范围。</Text> : null}

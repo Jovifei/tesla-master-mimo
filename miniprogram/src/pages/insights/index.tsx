@@ -248,7 +248,7 @@ export default function InsightsPage() {
 
     {car && kind === 'battery' ? <>
       <View className="card"><SectionHeading icon="battery" title="电池与续航" />
-        <Text className="muted">{MOCK_FIXTURE_ENABLED ? '容量与健康为合成测试数据，不使用当前SOC猜测。' : '容量和健康为服务端估算，不使用当前SOC猜测。'}</Text>
+        <InfoTip title="电池与续航" content={MOCK_FIXTURE_ENABLED ? '容量与健康为合成测试数据，不使用当前SOC猜测。' : '容量和健康为服务端估算，不使用当前SOC猜测。'} />
         <View className="metric-grid">
           <MetricValue label="当前容量" value={health?.currentCapacityKwh ?? null} unit="kWh" />
           <MetricValue label="原始容量" value={health?.maxCapacityKwh ?? null} unit="kWh" />
@@ -264,7 +264,7 @@ export default function InsightsPage() {
           <MetricValue label="容量衰减" value={health?.healthPercentage != null ? 100 - health.healthPercentage : null} unit="%" />
           <MetricValue label="额定能耗" value={health?.ratedEfficiencyWhKm != null ? health.ratedEfficiencyWhKm / 10 : null} unit="kWh/100km" />
         </View>
-        <Text className="muted">健康比例为服务端估算，缺失时不猜测。</Text>
+        <InfoTip title="健康与趋势" content="健康比例为服务端估算，缺失时不猜测。" />
       </View>
       <View className="capacity-trend-info"><Button className="capacity-trend-info-button" ariaLabel="查看容量趋势说明" onClick={() => { void Taro.showModal({ title: '容量趋势说明', content: '根据合格充电记录的电量变化和电量百分比变化估算容量。时间为充电开始时间，连线仅连接观测点，期间数值未知；不等同于厂家健康报告。', showCancel: false }) }}>!</Button></View>
       {capacityHistory?.availability === 'unsupported' ? <View className="card"><Text>当前服务暂未提供容量历史</Text></View> :

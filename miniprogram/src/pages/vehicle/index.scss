@@ -733,12 +733,14 @@
   }
   .dashboard-soc-trend-head {
     display:flex;
+    flex-wrap:wrap;
     align-items:center;
     justify-content:space-between;
     gap:16rpx
   }
   .dashboard-soc-trend-title {
     display:flex;
+    min-width:0;
     align-items:center;
     gap:12rpx;
     font-size:28rpx;
@@ -746,10 +748,15 @@
   }
   .dashboard-soc-trend-windows {
     display:flex;
+    flex-wrap:wrap;
+    max-width:100%;
+    margin-left:auto;
     gap:8rpx
   }
   .dashboard-soc-window {
     min-width:0;
+    flex-shrink:0;
+    white-space:nowrap;
     height:80rpx;
     line-height:80rpx;
     padding:0 22rpx;
@@ -767,6 +774,7 @@
   }
   .dashboard-soc-summary {
     display:flex;
+    flex-wrap:wrap;
     align-items:baseline;
     gap:16rpx;
     margin-top:16rpx

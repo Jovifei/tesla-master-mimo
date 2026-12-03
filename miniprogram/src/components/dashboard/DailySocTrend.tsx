@@ -2,6 +2,7 @@ import { Button, Text, View } from '@tarojs/components'
 import Taro from '@tarojs/taro'
 import { useMemo, useState } from 'react'
 import EvidenceCurve from '../EvidenceCurve'
+import { displayNumber } from '../MetricValue'
 import DashboardIcon from './DashboardIcon'
 import { consecutiveSocDays, consecutiveSocHours, type SocDailyTrendResult } from '../../domain/soc_daily_trend'
 
@@ -46,7 +47,7 @@ export default function DailySocTrend({
   const chartSelected = Math.max(0, chartPoints.findIndex(point => point.originalIndex === selected))
 
   const change = trend.change
-  const changeText = change == null ? null : `${change > 0 ? '+' : ''}${Math.round(change)}%`
+  const changeText = change == null ? null : `${change > 0 ? '+' : ''}${displayNumber(change)} 个百分点`
   return (
     <View className="dashboard-soc-trend">
       <View className="dashboard-soc-trend-head">
@@ -71,7 +72,7 @@ export default function DailySocTrend({
       ) : (
         <>
           <View className="dashboard-soc-summary">
-            <Text className="dashboard-soc-latest">{Math.round(trend.latestSoc ?? points[points.length - 1]!.soc)}%</Text>
+            <Text className="dashboard-soc-latest">{displayNumber(trend.latestSoc ?? points[points.length - 1]!.soc)}%</Text>
             <Text className="dashboard-soc-caption">
               {changeText ? `近${windowDays}天变化 ${changeText}` : `近${windowDays}天`}
             </Text>
