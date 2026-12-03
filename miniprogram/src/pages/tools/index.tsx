@@ -38,6 +38,7 @@ import './index.scss'
 
 // Previous notes are retained for traceability; the page uses concise summaries.
 const ABOUT_VERSION_HISTORY = [
+  { version: "0.7.30", summary: "改进电量历史和行程、充电详情。", previousNotes: "完善曲线显示、历史记录和详情操作。" },
   { version: "0.7.29", summary: "改进行程电耗证据的保存与刷新。", previousNotes: "保留已核验的行程电耗，并按行程来源与时间核对片段值。" },
   { version: "0.7.28", summary: "修复历史卡片的数字断行，显示可用的片段电耗。", previousNotes: "行程列表在没有平均能耗时显示已核验的整程或片段电耗，能耗数值和单位保持完整。" },
   { version: "0.7.27", summary: "扩大行程路线地图，保留完整地点名称。", previousNotes: "增加地图可用面积，行程和驻车详情保留小区、社区等具体地点名称。" },
