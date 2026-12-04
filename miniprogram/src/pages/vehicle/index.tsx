@@ -11,6 +11,7 @@ import { dashboardMetric, dashboardSource, dashboardTemperature, dashboardVehicl
 import { mapCoordinate } from '../../domain/map_coordinate'
 import { mergeVehicleVisualConfig, resolveVehicleVisual } from '../../domain/vehicle_visual'
 import { ensureVehicleAsset } from '../../services/vehicle_assets'
+import { showShowroomCredits } from '../../services/showroom_credits'
 import AppearanceSelector from '../../components/dashboard/AppearanceSelector'
 import VehicleRemoteSections, { type CommandOutcome } from '../../components/dashboard/VehicleRemoteSections'
 import DailySocTrend from '../../components/dashboard/DailySocTrend'
@@ -88,6 +89,7 @@ export default function VehiclePage() {
   const [imageLoading, setImageLoading] = useState(false)
   const [imageError, setImageError] = useState(false)
   const [imageRetry, setImageRetry] = useState(0)
+  const [imageMode, setImageMode] = useState<'showroom' | 'reference' | 'original'>('showroom')
   const [appearanceRevision, setAppearanceRevision] = useState(0)
   const [appearanceOpen, setAppearanceOpen] = useState(false)
   const appearanceTicket = useRef<{ version: number; generation: number; owner: string | null } | null>(null)
@@ -697,7 +699,17 @@ export default function VehiclePage() {
   const defaultAppearance = !manualAppearance && !detectedAppearance.model && !detectedAppearance.exteriorColor
   const appearance = manualAppearance ?? (defaultAppearance ? DEFAULT_VEHICLE_APPEARANCE : detectedAppearance)
   const visual = resolveVehicleVisual(appearance)
-  const appearanceLabel = manualAppearance ? `手动外观${manualAppearance.modelYear ? ` · ${manualAppearance.modelYear}款` : ''}` : defaultAppearance ? '默认外观 · 黑色 Model Y 焕新版' : null
+  const names: Record<string, string> = { m3: 'Model 3 经典款', m3h: 'Model 3 焕新版', m3hp: 'Model 3 焕新版高性能', my: 'Model Y 经典款', myj: 'Model Y 焕新版', myjs: 'Model Y 焕新版标准续航', myjp: 'Model Y 焕新版高性能', ms: 'Model S 经典款', mx: 'Model X 经典款', msr: 'Model S 焕新版', mxr: 'Model X 焕新版', myl: 'Model Y L', ct: 'Cybertruck' }
+  const visualName = visual.assetKey ? names[visual.assetKey.split('_')[0]] : null
+  const configuredLabel = manualAppearance ? `手动外观${manualAppearance.modelYear ? ` · ${manualAppearance.modelYear}款` : ''}` : defaultAppearance ? '默认外观 · 黑色 Model Y 焕新版' : null
+  const appearanceLabel = imageSrc?.includes('/references/') ? `${visualName} · 实拍示意，车漆和轮毂可能不同` : imageSrc?.endsWith('.webp') ? `${visualName} · 车型示意，车漆和轮毂可能不同` : imageSrc && visualName ? `${configuredLabel ? `${configuredLabel} · ` : ''}${visualName} · 配置原图` : configuredLabel
+  const mode = imageMode === 'original' && visual.quality === 'illustrative' ? 'showroom' : imageMode
+  const toggleImage = visual.assetKey ? () => {
+    const target = imageSrc?.includes('/images/') && imageSrc.endsWith('.webp') ? 'reference' : 'showroom'
+    if (target === mode) { loadedAssetRef.current = null; setImageRetry(value => value + 1) }
+    else setImageMode(target)
+  } : undefined
+  const showConfigurationImage = visual.assetKey && visual.quality !== 'illustrative' ? () => setImageMode('original') : undefined
   const openAppearance = () => {
     appearanceTicket.current = { version: requestVersion.current, generation: getApiSessionGeneration(), owner: readAppSession(Taro)?.userId ?? null }
     setAppearanceOpen(true)
@@ -709,10 +721,11 @@ export default function VehiclePage() {
   useEffect(() => {
     const assetEpoch = ++imageEpoch.current, generation = getApiSessionGeneration()
     const owner = readAppSession(Taro)?.userId ?? null, origin = appearanceOrigin, stableId = car?.stableId ?? null
-    if (!visual.assetKey || !origin || !appearanceScope) return
+    if (!visual.assetKey || !origin || !appearanceScope) { clearImage(); return }
     // Same asset across a routine refresh: keep the loaded image instead of
     // blanking it and fetching the identical file again.
-    if (loadedAssetRef.current === visual.assetKey) return
+    const loadKey = `${visual.assetKey}:${mode}`
+    if (loadedAssetRef.current === loadKey) return
     clearNativeImage(); setImageSrc(null); setImageError(false); setImageLoading(false)
     // A routine refresh must not invalidate an image load that is still in
     // flight; only a changed owner, origin, generation or car can.
@@ -720,9 +733,9 @@ export default function VehiclePage() {
       try { return imageEpoch.current === assetEpoch && getApiSessionGeneration() === generation && (readAppSession(Taro)?.userId ?? null) === owner && getApiOrigin() === origin && (!stableId || selectedStableId.current === stableId) } catch { return false }
     }
     setImageLoading(true)
-    void ensureVehicleAsset(visual, { isCurrent }).then(src => { if (isCurrent()) { loadedAssetRef.current = visual.assetKey; setImageSrc(src); setImageLoading(false) } }).catch(() => { if (isCurrent()) { clearNativeImage(); setImageError(true); setImageLoading(false) } })
+    void ensureVehicleAsset(visual, { isCurrent, mode }).then(src => { if (isCurrent()) { loadedAssetRef.current = loadKey; setImageSrc(src); setImageLoading(false) } }).catch(() => { if (isCurrent()) { clearNativeImage(); setImageError(true); setImageLoading(false) } })
     return () => { if (imageEpoch.current === assetEpoch) { imageEpoch.current += 1; clearNativeImage() } }
-  }, [visual.assetKey, car?.stableId, imageRetry, appearanceRevision, loading])
+  }, [visual.assetKey, car?.stableId, imageRetry, appearanceRevision, loading, mode])
 
   const readiness = readinessViewFor(readinessItems)
   // Per-wheel readiness wording mirrors App readinessDashboardValue: a missing
@@ -765,7 +778,7 @@ export default function VehiclePage() {
       {car && status ? <>
         <DashboardHud status={status} dismissed={hudDismissed} onDismiss={() => setHudDismissed(true)} onExpand={() => setHudDismissed(false)} onOpen={() => { void Taro.switchTab({ url: activeDriving ? '/pages/drives/index' : '/pages/charges/index' }) }} />
         <View className="dashboard-instrument">
-          <DashboardHero car={car} status={status} imageSrc={imageSrc} imageLoading={imageLoading} imageError={imageError} onRetryImage={() => setImageRetry(value => value + 1)} onOpenBattery={openBattery} onManagePhoto={appearanceScope ? openAppearance : undefined} appearanceLabel={appearanceLabel} onCommand={handleHeroCommand} commandBusy={busyCommand} commandReady={heroCommandsReady} />
+          <DashboardHero car={car} status={status} imageSrc={imageSrc} imageLoading={imageLoading} imageError={imageError} onRetryImage={() => setImageRetry(value => value + 1)} onOpenBattery={openBattery} onManagePhoto={appearanceScope ? openAppearance : undefined} appearanceLabel={appearanceLabel} onToggleImage={toggleImage} onShowOriginal={showConfigurationImage} onShowCredits={visual.assetKey ? () => showShowroomCredits(visual.assetKey!.split('_')[0]) : undefined} onCommand={handleHeroCommand} commandBusy={busyCommand} commandReady={heroCommandsReady} />
         </View>
         {loading ? <LoadingIndicator label="正在读取最新数据…" compact /> : null}
         {commandOutcome ? <View className={`command-outcome-pill outcome-${commandOutcome.status}`}>
@@ -835,11 +848,11 @@ export default function VehiclePage() {
         </View>
         {socExpanded ? <DailySocTrend trend={socTrend} windowDays={socWindow} loading={socLoading} onWindowChange={setSocWindow} /> : null}
       </> : car ? <View className="dashboard-partial">
-        <View className="dashboard-partial-hero"><DashboardVehicleArt car={car} imageSrc={imageSrc} imageLoading={imageLoading} imageError={imageError} onRetryImage={() => setImageRetry(value => value + 1)} onManagePhoto={appearanceScope ? openAppearance : undefined} appearanceLabel={appearanceLabel} /><Text className="dashboard-section-title">车辆状态暂不可用</Text><Text>当前仅显示已确认的车辆资料，状态数据尚未返回。</Text></View>
+        <View className="dashboard-partial-hero"><DashboardVehicleArt car={car} imageSrc={imageSrc} imageLoading={imageLoading} imageError={imageError} onRetryImage={() => setImageRetry(value => value + 1)} onManagePhoto={appearanceScope ? openAppearance : undefined} appearanceLabel={appearanceLabel} onToggleImage={toggleImage} onShowOriginal={showConfigurationImage} onShowCredits={visual.assetKey ? () => showShowroomCredits(visual.assetKey!.split('_')[0]) : undefined} /><Text className="dashboard-section-title">车辆状态暂不可用</Text><Text>当前仅显示已确认的车辆资料，状态数据尚未返回。</Text></View>
         <View className="dashboard-location-row"><DashboardInfoCard label="车型" value={car.model ? `Model ${model}${dashboardVehicleSubtitle(null, car.trim) ? ` · ${dashboardVehicleSubtitle(null, car.trim)}` : ''}` : '暂无数据'} icon="car" /><DashboardInfoCard label="外观" value={car.exteriorColor || '暂无数据'} /></View>
         <DashboardInfoCard label="数据来源" value={cached ? '缓存车辆资料' : '已关联车辆资料'} />
         <View className="dashboard-partial-actions"><Button className="button" onClick={() => { void load() }}>刷新车辆</Button><Button className="button button-secondary" onClick={settings}>设置</Button></View>
-      </View> : loading ? <View className="card"><LoadingIndicator label="正在恢复会话并读取车辆…" /></View> : <View className="card empty-state"><Text className="section-title">车辆外观预览</Text><DashboardVehicleArt car={{ model: appearance.model ?? null }} imageSrc={imageSrc} imageLoading={imageLoading} imageError={imageError} onRetryImage={() => setImageRetry(value => value + 1)} onManagePhoto={appearanceScope ? openAppearance : undefined} appearanceLabel={appearanceLabel} /><Text className="section-title">尚未绑定车辆</Text><Text className="muted">请先登录特斯拉账号并完成 Tesla 官方授权。外观预览不代表已绑定车辆，没有真实响应时不显示车辆数据。</Text><Button className="button" onClick={() => Taro.switchTab({ url: '/pages/me/index' })}>去完成登录与授权</Button></View>}
+      </View> : loading ? <View className="card"><LoadingIndicator label="正在恢复会话并读取车辆…" /></View> : <View className="card empty-state"><Text className="section-title">车辆外观预览</Text><DashboardVehicleArt car={{ model: appearance.model ?? null }} imageSrc={imageSrc} imageLoading={imageLoading} imageError={imageError} onRetryImage={() => setImageRetry(value => value + 1)} onManagePhoto={appearanceScope ? openAppearance : undefined} appearanceLabel={appearanceLabel} onToggleImage={toggleImage} onShowOriginal={showConfigurationImage} onShowCredits={visual.assetKey ? () => showShowroomCredits(visual.assetKey!.split('_')[0]) : undefined} /><Text className="section-title">尚未绑定车辆</Text><Text className="muted">请先登录特斯拉账号并完成 Tesla 官方授权。外观预览不代表已绑定车辆，没有真实响应时不显示车辆数据。</Text><Button className="button" onClick={() => Taro.switchTab({ url: '/pages/me/index' })}>去完成登录与授权</Button></View>}
       {appearanceOpen && appearanceScope ? <AppearanceSelector key={`${appearanceScope.userId ?? 'preview'}:${appearanceScope.stableId ?? ''}`} initial={appearance} preview={!car} onClose={() => setAppearanceOpen(false)} onSave={value => {
         if (!appearanceEditorIsCurrent() || !writeVehicleAppearance(Taro, appearanceScope, value)) return false
         setAppearanceRevision(value => value + 1); return true

@@ -94,3 +94,10 @@ it('does not write an invalid visual config', () => {
   expect(writeVehicleAppearance(store, scope, { ...config, modelYear: '2025' } as unknown as VehicleVisualConfig)).toBe(false)
   expect(store.values.size).toBe(0)
 })
+
+it.each([['Y', 'myl'], ['CT', 'ct'], ['S', 'msr'], ['X', 'mxr']])('saves representative %s %s per vehicle without claiming a paint match', (model, variant) => {
+  const store = storage(), illustration = { model, variant, exteriorColor: 'SHOW', wheelType: 'SHOW' }
+  expect(writeVehicleAppearance(store, scope, illustration)).toBe(true)
+  expect(readVehicleAppearance(store, scope)).toEqual(illustration)
+  expect(readVehicleAppearance(store, { ...scope, stableId: 'another' })).toBeNull()
+})

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import vm from 'node:vm'
 import { resolveVehicleVisual } from '../domain/vehicle_visual'
+import { showroomVisualAssets } from '../domain/showroom_visual_manifest'
 const target = () => resolveVehicleVisual({ model: 'Y', exteriorColor: 'PBSB', wheelType: 'Gemini19' })
 const host = vi.hoisted(() => ({ component: { ensureAsset: vi.fn(), clearAsset: vi.fn() }, available: true, selections: [] as string[] }))
 vi.mock('@tarojs/taro', () => ({ default: {
@@ -15,7 +16,7 @@ it('calls only the native host public asset method and returns its original loca
   const { ensureVehicleAsset } = await import('./vehicle_assets'), plan = target()
   host.component.ensureAsset.mockResolvedValue(plan.assetPath)
   await expect(ensureVehicleAsset(plan)).resolves.toBe(plan.assetPath)
-  expect(host.component.ensureAsset).toHaveBeenCalledWith(plan.assetKey)
+  expect(host.component.ensureAsset).toHaveBeenCalledWith(plan.assetKey, 'showroom')
   expect(host.selections).toEqual(['#matelink-vehicle-asset'])
 })
 it('waits for asynchronous Taro native host attachment within a bounded interval', async () => {
@@ -73,7 +74,7 @@ function nativeFixture() {
   load(path.join(directory, 'index.js'))
   const component: any = { data: { ...definition.data }, events: [] as unknown[], setData(value: object) { Object.assign(this.data, value) }, triggerEvent(name: string, value: object) { this.events.push([name, value]) } }
   Object.assign(component, definition.methods); definition.lifetimes.created.call(component); definition.lifetimes.attached.call(component)
-  const image = (width = 720, height = 405) => component._onImageLoad({ currentTarget: { dataset: { generation: component.data.generation, assetKey: component.data.assetKey } }, detail: { width, height } })
+  const image = (width = 900, height = 600) => component._onImageLoad({ currentTarget: { dataset: { generation: component.data.generation, assetKey: component.data.assetKey, src: component.data.src } }, detail: { width, height } })
   const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve() }
   return { component, calls, waiting, image, flush, detach: () => definition.lifetimes.detached.call(component) }
 }
@@ -81,19 +82,93 @@ it('native module loads only the matching package, deduplicates it and resolves 
   const fixture = nativeFixture(), plan = target()
   const loading = fixture.component.ensureAsset(plan.assetKey), duplicate = fixture.component.ensureAsset(plan.assetKey)
   expect(duplicate).toBe(loading); await fixture.flush(); expect(fixture.calls).toHaveLength(1)
-  expect(fixture.calls[0]).toBe(path.resolve(process.cwd(), `vehicle-assets/${plan.packageName}/ready.js`))
-  fixture.waiting[0].resolve({ packageName: plan.packageName }); await fixture.flush()
-  expect(fixture.component.data.src).toBe(plan.assetPath)
-  fixture.image(); await expect(loading).resolves.toBe(plan.assetPath)
-  await expect(fixture.component.ensureAsset(plan.assetKey)).resolves.toBe(plan.assetPath)
+  const showroom = showroomVisualAssets[plan.assetKey!.split('_')[0]]
+  expect(fixture.calls[0]).toBe(path.resolve(process.cwd(), `vehicle-assets/${showroom.packageName}/ready.js`))
+  fixture.waiting[0].resolve({ packageName: showroom.packageName }); await fixture.flush()
+  expect(fixture.component.data.src).toBe(showroom.assetPath)
+  fixture.image(); await expect(loading).resolves.toBe(showroom.assetPath)
+  await expect(fixture.component.ensureAsset(plan.assetKey)).resolves.toBe(showroom.assetPath)
   expect(fixture.calls).toHaveLength(1); fixture.detach()
 })
-it('native load failure retries and a detached old generation never paints or resolves a new image', async () => {
-  const fixture = nativeFixture(), plan = target(), first = fixture.component.ensureAsset(plan.assetKey)
-  const failed = expect(first).rejects.toMatchObject({ code: 'load_failed' }); await fixture.flush()
-  fixture.waiting[0].reject(new Error('do not reflect private native error text')); await fixture.flush(); await failed
-  const retry = fixture.component.ensureAsset(plan.assetKey), stale = expect(retry).rejects.toMatchObject({ code: 'stale_request' })
-  await fixture.flush(); expect(fixture.calls).toHaveLength(2); fixture.detach()
-  fixture.waiting[1].resolve({ packageName: plan.packageName }); await fixture.flush(); await stale
+it('falls back to the same configuration original when both public package loads fail', async () => {
+  const fixture = nativeFixture(), plan = target(), loading = fixture.component.ensureAsset(plan.assetKey)
+  await fixture.flush(); fixture.waiting[0].reject(new Error('showroom unavailable')); await fixture.flush()
+  expect(fixture.calls).toHaveLength(2)
+  fixture.waiting[1].reject(new Error('reference unavailable')); await fixture.flush()
+  expect(fixture.calls).toHaveLength(3)
+  fixture.waiting[2].resolve({ packageName: plan.packageName }); await fixture.flush()
+  expect(fixture.component.data.src).toBe(plan.assetPath)
+  fixture.image(720, 405); await expect(loading).resolves.toBe(plan.assetPath)
+  fixture.detach()
+})
+it('falls back to the matching reference after a showroom image error and ignores its late load event', async () => {
+  const fixture = nativeFixture(), plan = target(), showroom = showroomVisualAssets[plan.assetKey!.split('_')[0]]
+  const loading = fixture.component.ensureAsset(plan.assetKey)
+  await fixture.flush(); fixture.waiting[0].resolve({ packageName: showroom.packageName }); await fixture.flush()
+  const oldEvent = { currentTarget: { dataset: { generation: fixture.component.data.generation, assetKey: plan.assetKey, src: showroom.assetPath } }, detail: { width: 900, height: 600 } }
+  fixture.component._onImageError(oldEvent); await fixture.flush()
+  expect(fixture.component.data.src).toBe(showroom.referencePath)
+  fixture.component._onImageLoad(oldEvent)
+  expect(fixture.component._pending).not.toBeNull()
+  fixture.image(); await expect(loading).resolves.toBe(showroom.referencePath)
+  fixture.detach()
+})
+it('falls back to the configuration image if both showroom and matching reference fail', async () => {
+  const fixture = nativeFixture(), plan = target(), showroom = showroomVisualAssets.my
+  const loading = fixture.component.ensureAsset(plan.assetKey)
+  await fixture.flush(); fixture.waiting[0].resolve({ packageName: showroom.packageName }); await fixture.flush()
+  const error = () => fixture.component._onImageError({ currentTarget: { dataset: { generation: fixture.component.data.generation, assetKey: plan.assetKey, src: fixture.component.data.src } } })
+  error(); await fixture.flush(); expect(fixture.component.data.src).toBe(showroom.referencePath)
+  error(); await fixture.flush(); fixture.waiting[1].resolve({ packageName: plan.packageName }); await fixture.flush()
+  fixture.image(720, 405); await expect(loading).resolves.toBe(plan.assetPath)
+  fixture.detach()
+})
+it.each(['ct', 'myl', 'msr', 'mxr'])('shows the matching %s real photo if the standalone showroom image fails', async key => {
+  const fixture = nativeFixture(), showroom = showroomVisualAssets[key], loading = fixture.component.ensureAsset(key)
+  await fixture.flush(); fixture.waiting[0].resolve({ packageName: showroom.packageName }); await fixture.flush()
+  fixture.component._onImageError({ currentTarget: { dataset: { generation: fixture.component.data.generation, assetKey: key, src: showroom.assetPath } } }); await fixture.flush()
+  expect(fixture.component.data.src).toBe(showroom.referencePath)
+  fixture.image(); await expect(loading).resolves.toBe(showroom.referencePath)
+  fixture.detach()
+})
+it('reports a missing standalone illustration after both its images fail', async () => {
+  const fixture = nativeFixture(), showroom = showroomVisualAssets.ct, loading = fixture.component.ensureAsset('ct')
+  const rejected = expect(loading).rejects.toMatchObject({ code: 'load_failed' })
+  await fixture.flush(); fixture.waiting[0].resolve({ packageName: showroom.packageName }); await fixture.flush()
+  const error = () => fixture.component._onImageError({ currentTarget: { dataset: { generation: fixture.component.data.generation, assetKey: 'ct', src: fixture.component.data.src } } })
+  error(); await fixture.flush(); error(); await rejected
+  expect(fixture.component.data.src).toBe('')
+  fixture.detach()
+})
+it('the reference toggle loads the same variant real photo directly', async () => {
+  const fixture = nativeFixture(), plan = target(), showroom = showroomVisualAssets.my, loading = fixture.component.ensureAsset(plan.assetKey, 'reference')
+  await fixture.flush(); fixture.waiting[0].resolve({ packageName: showroom.packageName }); await fixture.flush()
+  expect(fixture.component.data.src).toBe(showroom.referencePath)
+  fixture.image(); await expect(loading).resolves.toBe(showroom.referencePath)
+  fixture.detach()
+})
+it('the original-image toggle loads the exact original package directly', async () => {
+  const fixture = nativeFixture(), plan = target(), loading = fixture.component.ensureAsset(plan.assetKey, 'original')
+  await fixture.flush(); expect(fixture.calls[0]).toBe(path.resolve(process.cwd(), `vehicle-assets/${plan.packageName}/ready.js`))
+  fixture.waiting[0].resolve({ packageName: plan.packageName }); await fixture.flush()
+  fixture.image(720, 405); await expect(loading).resolves.toBe(plan.assetPath)
+  fixture.detach()
+})
+it('two colours of the same model share a representative showroom image but keep distinct originals', async () => {
+  const first = resolveVehicleVisual({ model: 'Y', variant: 'my', exteriorColor: 'PBSB', wheelType: 'WY19B' })
+  const second = resolveVehicleVisual({ model: 'Y', variant: 'my', exteriorColor: 'PPSW', wheelType: 'WY19B' })
+  expect(first.assetPath).not.toBe(second.assetPath)
+  const fixture = nativeFixture(), loading = fixture.component.ensureAsset(second.assetKey)
+  await fixture.flush()
+  fixture.waiting[0].resolve({ packageName: showroomVisualAssets.my.packageName }); await fixture.flush()
+  expect(fixture.component.data.src).toBe(showroomVisualAssets.my.assetPath)
+  fixture.image(); await expect(loading).resolves.toBe(showroomVisualAssets.my.assetPath)
+  fixture.detach()
+})
+it('an image requested by an old owner cannot paint after detach', async () => {
+  const fixture = nativeFixture(), plan = target(), loading = fixture.component.ensureAsset(plan.assetKey)
+  const stale = expect(loading).rejects.toMatchObject({ code: 'stale_request' })
+  await fixture.flush(); fixture.detach()
+  fixture.waiting[0].resolve({ packageName: showroomVisualAssets[plan.assetKey!.split('_')[0]].packageName }); await fixture.flush(); await stale
   expect(fixture.component.data.src).toBe('')
 })

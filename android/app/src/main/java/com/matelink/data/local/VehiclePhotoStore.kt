@@ -68,6 +68,18 @@ class VehiclePhotoStore @Inject constructor(
             .joinToString("") { "%02x".format(it) }
     }
 
+    internal fun getShowroomVariant(scope: HistoryReadScope, vehicle: VehicleContext): String? {
+        val key = scopedPhotoKey(scope, vehicle) ?: return null
+        return preferences.getString("showroom_$key", null)
+    }
+
+    internal fun setShowroomVariant(scope: HistoryReadScope, vehicle: VehicleContext, variant: String?) {
+        val key = requireNotNull(scopedPhotoKey(scope, vehicle)) { "appearance_identity_missing" }
+        val editor = preferences.edit()
+        if (variant == null) editor.remove("showroom_$key") else editor.putString("showroom_$key", variant)
+        check(editor.commit()) { "appearance_save_failed" }
+    }
+
     @Synchronized internal fun getScopedPhoto(scope: HistoryReadScope, vehicle: VehicleContext): File? {
         val key = scopedPhotoKey(scope, vehicle) ?: return null
         val target = File(photosDir, "scope_$key.jpg")

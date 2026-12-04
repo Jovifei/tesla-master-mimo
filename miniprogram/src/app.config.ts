@@ -1,4 +1,5 @@
 import { vehicleAssetPackages } from '../vehicle-assets.config'
+import { showroomAssetPackages } from '../showroom-assets.config'
 
 export default defineAppConfig({
   darkmode: true,
@@ -16,7 +17,7 @@ export default defineAppConfig({
     'pages/insights/index',
     'pages/tools/index',
   ],
-  subpackages: vehicleAssetPackages,
+  subpackages: [...vehicleAssetPackages, ...showroomAssetPackages],
   window: {
     navigationBarTitleText: 'MateLink',
     navigationBarBackgroundColor: '@navBgColor',

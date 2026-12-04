@@ -50,6 +50,10 @@ struct DashboardView: View {
         // 1. Header — car name, state badge, settings
                     DashboardHeader(status: s, snapshotSource: snapshotSource, showCarSwitcher: $showCarSwitcher)
 
+        if let car = state.currentCar {
+            VehicleShowroomCard(car: car)
+        }
+
         // 2. Hero Telemetry Card — battery %, range, speed, power
         TelemetryHeroCard(status: s, palette: palette)
 
@@ -716,6 +720,8 @@ private struct PartialDashboardView: View {
                     .foregroundStyle(MateColors.warning)
                     .clipShape(Capsule())
             }
+
+            VehicleShowroomCard(car: car)
 
             VStack(alignment: .leading, spacing: 8) {
                 Label("Model \(car.model)", systemImage: "car.fill")

@@ -116,6 +116,8 @@ Append every non-trivial compile, lint, test, build, or deployment error. Never 
 | 2026-11-07 | Documentation link repair | Automated rewrite produced nested Markdown in `APP-ISSUE-VERSIONS.md` | String was mutated while saved match indexes remained valid | Restore file from HEAD and rewrite one match at a time with an advancing offset | Never mutate a string while iterating saved match indexes |
 | 2026-11-07 | Session cost | MateLink sessions accumulated ~41.8B tokens since 2026-10-24; `function_call_output` ~160M chars, largest single outputs were 1.4-3.4MB screenshots | Very long multi-thousand-turn sessions plus multi-megabyte image outputs kept the cached context huge every turn | Added mandatory token-consumption control section to this playbook | New stages must open fresh sessions; screenshot budget <=3; filter all large outputs |
 | 2026-11-07 | Analytics correction | Earlier report read 4545/5044 as human turns | Cumulative `token_count` snapshots and duplicated rollout files inflated counts | Corrected to event counts; deduplicate by session id when comparing projects | Treat event counts as diagnostics, never as conversation-turn claims |
+| 2026-12-03 | 首页展台 Android 验证 | 离线构建找不到 AGP 8.7.3；新增仪器测试误导入 `assertExists` | 第一处选错依赖缓存，第二处将节点成员当作包级函数 | 切换到本机已有的 E 盘依赖缓存，移除错误 import 后重跑 | 使用已验证的缓存，并编译仪器测试 APK |
+| 2026-12-03 | 首页展台微信布局 | 原生图片控件溢出图框，遮住遥测区 | 外部组件定位样式未实际作用到微信原生宿主 | 在原生组件的 `:host` 定位，按实际边界复查图框、说明、按钮和电池行 | 同时读回宿主边界并检查开发者工具截图 |
 
 ## Documentation organization rule
 

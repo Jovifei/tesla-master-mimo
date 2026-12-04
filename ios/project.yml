@@ -20,8 +20,33 @@ targets:
       - path: MateLink/App
       - path: MateLink/Core
       - path: MateLink/Features
-    resources:
+      - path: ../android/app/src/main/assets/showroom-credits.json
+        buildPhase: resources
+      - path: ../android/app/src/main/assets/showroom-references
+        buildPhase:
+          copyFiles:
+            destination: resources
+            subpath: showroom-references
+        includes:
+          - "*.webp"
+      - path: ../android/app/src/main/assets/showroom
+        buildPhase: resources
+        includes:
+          - m3.webp
+          - m3h.webp
+          - m3hp.webp
+          - my.webp
+          - myjs.webp
+          - myj.webp
+          - myjp.webp
+          - ms.webp
+          - mx.webp
+          - myl.webp
+          - ct.webp
+          - msr.webp
+          - mxr.webp
       - path: MateLink/Resources
+        buildPhase: resources
         includes:
           - "**/*.json"
           - "**/*.strings"

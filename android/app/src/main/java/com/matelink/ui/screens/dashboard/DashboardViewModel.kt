@@ -35,6 +35,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import javax.inject.Inject
@@ -130,6 +132,8 @@ data class DashboardUiState(
     val dataReadinessCarId: Int? = null,
     val showReadinessIntro: Boolean = false,
     val customPhotoFile: java.io.File? = null,
+    val showroomVariant: String? = null,
+    val canSelectShowroom: Boolean = false,
     val isAmapConfigured: Boolean = false,
     val isHudDismissed: Boolean = false,
     val recentDrive: com.matelink.data.local.entity.DriveSummary? = null,
@@ -238,8 +242,10 @@ class DashboardViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(DashboardUiState())
     val uiState: StateFlow<DashboardUiState> = _uiState.asStateFlow()
 
+    private val showroomSelectionMutex = Mutex()
     private var requestGeneration = 0L
     private var activePhotoProof: Pair<com.matelink.data.local.HistoryReadScope, com.matelink.data.local.VehicleContext>? = null
+    private var pendingPhotoProof: Pair<com.matelink.data.local.HistoryReadScope, com.matelink.data.local.VehicleContext>? = null
     private val historyBinding = MutableStateFlow<DashboardHistoryBinding?>(null)
 
     private fun logVehicleSnapshot(audit: VehicleSnapshotAudit, state: DashboardUiState,
@@ -551,6 +557,10 @@ class DashboardViewModel @Inject constructor(
                     customPhotoFile = activePhotoProof?.let { (scope, vehicle) ->
                         vehiclePhotoStore.getScopedPhoto(scope, vehicle)
                     },
+                    showroomVariant = activePhotoProof?.let { (scope, vehicle) ->
+                        vehiclePhotoStore.getShowroomVariant(scope, vehicle)
+                    },
+                    canSelectShowroom = activePhotoProof != null,
                     isAmapConfigured = hasAmap,
                     isHudDismissed = _uiState.value.isHudDismissed,
                     recentDrive = recentDrives.firstOrNull(),
@@ -684,23 +694,70 @@ class DashboardViewModel @Inject constructor(
         }
     }
 
-    fun saveCustomPhoto(inputStream: java.io.InputStream) {
+    fun selectShowroomVariant(variant: String?) {
         val proof = activePhotoProof ?: return
         viewModelScope.launch {
-            val (scope, vehicle) = proof
-            if (activePhotoProof != proof ||
-                !vehicleContextRepository.isHistoryContextCurrentNow(scope, vehicle)) return@launch
+            showroomSelectionMutex.withLock {
+                val (scope, vehicle) = proof
+                if (activePhotoProof != proof ||
+                    !vehicleContextRepository.isHistoryContextCurrentNow(scope, vehicle)) return@withLock
+                try {
+                    withContext(Dispatchers.IO) {
+                        vehiclePhotoStore.setShowroomVariant(scope, vehicle, variant)
+                    }
+                    if (activePhotoProof == proof &&
+                        vehicleContextRepository.isHistoryContextCurrentNow(scope, vehicle)) {
+                        _uiState.update { it.copy(showroomVariant = variant) }
+                    }
+                } catch (e: CancellationException) { throw e }
+                  catch (_: Exception) {
+                    if (activePhotoProof == proof)
+                        _uiState.update { it.copy(error = "appearance_local_save_failed") }
+                }
+            }
+        }
+    }
+
+    fun beginCustomPhotoSelection() {
+        pendingPhotoProof = activePhotoProof
+    }
+
+    fun cancelCustomPhotoSelection() {
+        pendingPhotoProof = null
+    }
+
+    fun saveCustomPhoto(inputStream: java.io.InputStream) {
+        val proof = pendingPhotoProof
+        pendingPhotoProof = null
+        if (proof == null) {
+            runCatching { inputStream.close() }
+            return
+        }
+        viewModelScope.launch {
             try {
+                val (scope, vehicle) = proof
+                if (activePhotoProof != proof ||
+                    !vehicleContextRepository.isHistoryContextCurrentNow(scope, vehicle)) return@launch
                 val file = withContext(Dispatchers.IO) {
                     vehiclePhotoStore.saveScopedPhoto(scope, vehicle, inputStream)
                 }
-                if (activePhotoProof != proof ||
-                    !vehicleContextRepository.isHistoryContextCurrentNow(scope, vehicle)) return@launch
-                _uiState.update { it.copy(customPhotoFile = file) }
+                showroomSelectionMutex.withLock {
+                    if (activePhotoProof != proof ||
+                        !vehicleContextRepository.isHistoryContextCurrentNow(scope, vehicle)) return@withLock
+                    withContext(Dispatchers.IO) {
+                        vehiclePhotoStore.setShowroomVariant(scope, vehicle, null)
+                    }
+                    if (activePhotoProof == proof &&
+                        vehicleContextRepository.isHistoryContextCurrentNow(scope, vehicle)) {
+                        _uiState.update { it.copy(customPhotoFile = file, showroomVariant = null) }
+                    }
+                }
             } catch (e: CancellationException) { throw e }
               catch (_: Exception) {
                 if (activePhotoProof == proof)
                     _uiState.update { it.copy(error = "photo_local_save_failed") }
+            } finally {
+                runCatching { inputStream.close() }
             }
         }
     }

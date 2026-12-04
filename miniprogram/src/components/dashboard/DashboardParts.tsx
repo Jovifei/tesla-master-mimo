@@ -1,4 +1,3 @@
-import { APP_DISPLAY_CONTRACT } from '../../domain/app_display_contract'
 import { createElement } from 'react'
 import { Button, Text, View } from '@tarojs/components'
 import type { Car, CarStatus, Drive } from '../../services/types'
@@ -55,17 +54,24 @@ export function DashboardHud({ status, dismissed, onDismiss, onExpand, onOpen }:
   </View>
 }
 
-export function DashboardVehicleArt({ car, imageSrc, imageLoading, imageError, onRetryImage, onManagePhoto, appearanceLabel }: { car: Pick<Car, 'model'>; imageSrc: string | null; imageLoading: boolean; imageError: boolean; onRetryImage: () => void; onManagePhoto?: () => void; appearanceLabel?: string | null }) {
- return <View className="dashboard-vehicle-art" style={{ height: `${APP_DISPLAY_CONTRACT.vehicleHeroHeight}px` }}>
-      {createElement('vehicle-asset', { id: 'matelink-vehicle-asset', className: 'dashboard-vehicle-image', style: `height:${APP_DISPLAY_CONTRACT.vehicleImageHeight}px`, 'aria-label': `${car.model ? `Model ${car.model}` : '车辆'} 车型外观` })}
-      {!imageSrc ? <View className="dashboard-vehicle-placeholder dashboard-art-placeholder"><DashboardIcon name="car" tone="muted" /><Text>{imageLoading ? '正在载入车辆外观…' : imageError ? '车辆外观暂时无法载入' : '车型外观尚未识别'}</Text>{imageError ? <Button className="dashboard-text-button" onClick={event => { event.stopPropagation(); onRetryImage() }}>重试车辆图片</Button> : null}</View> : null}
+export function DashboardVehicleArt({ car, imageSrc, imageLoading, imageError, onRetryImage, onManagePhoto, appearanceLabel, onToggleImage, onShowOriginal, onShowCredits }: { car: Pick<Car, 'model'>; imageSrc: string | null; imageLoading: boolean; imageError: boolean; onRetryImage: () => void; onManagePhoto?: () => void; appearanceLabel?: string | null; onToggleImage?: () => void; onShowOriginal?: () => void; onShowCredits?: () => void }) {
+ return <View className="dashboard-vehicle-art">
+    <View className="dashboard-vehicle-frame">
+      {createElement('vehicle-asset', { id: 'matelink-vehicle-asset', className: 'dashboard-vehicle-image', 'aria-label': `${car.model ? `Model ${car.model}` : '车辆'} 车型外观` })}
+      {!imageSrc ? <View className="dashboard-vehicle-placeholder dashboard-art-placeholder"><DashboardIcon name="car" tone="muted" /><Text>{imageLoading ? '正在载入车辆外观…' : imageError ? '车辆外观暂时无法载入' : '车型外观尚未识别，请选择款式'}</Text>{imageError ? <Button className="dashboard-text-button" onClick={event => { event.stopPropagation(); onRetryImage() }}>重试车辆图片</Button> : null}</View> : null}
+    </View>
       {appearanceLabel ? <Text className="dashboard-appearance-label">{appearanceLabel}</Text> : null}
-      <Button className="dashboard-camera-button" ariaLabel="选择车辆外观" disabled={!onManagePhoto} onClick={event => { event.stopPropagation(); onManagePhoto?.() }}><DashboardIcon name="camera" /></Button>
+      <View className="dashboard-image-actions">
+        {onToggleImage && imageSrc ? <Button className="dashboard-image-reference" onClick={event => { event.stopPropagation(); onToggleImage() }}>{imageSrc.includes('/images/') && imageSrc.endsWith('.webp') ? '车型实拍' : '查看车型图'}</Button> : null}
+        {onShowOriginal && imageSrc && !imageSrc.endsWith('.png') ? <Button className="dashboard-image-original" onClick={event => { event.stopPropagation(); onShowOriginal() }}>配置原图</Button> : null}
+        {onShowCredits && imageSrc?.endsWith('.webp') ? <Button className="dashboard-image-credits" onClick={event => { event.stopPropagation(); onShowCredits() }}>素材署名</Button> : null}
+        <Button className="dashboard-camera-button" ariaLabel="选择车辆外观" disabled={!onManagePhoto} onClick={event => { event.stopPropagation(); onManagePhoto?.() }}><DashboardIcon name="camera" /></Button>
+      </View>
     </View>
 }
 
-export function DashboardHero({ car, status, imageSrc, imageLoading, imageError, onRetryImage, onOpenBattery, onManagePhoto, appearanceLabel, onCommand, commandBusy, commandReady = true }: {
-  car: Car; status: CarStatus; imageSrc: string | null; imageLoading: boolean; imageError: boolean; onRetryImage: () => void; onOpenBattery: () => void; onManagePhoto?: () => void; appearanceLabel?: string | null
+export function DashboardHero({ car, status, imageSrc, imageLoading, imageError, onRetryImage, onOpenBattery, onManagePhoto, appearanceLabel, onToggleImage, onShowOriginal, onShowCredits, onCommand, commandBusy, commandReady = true }: {
+  car: Car; status: CarStatus; imageSrc: string | null; imageLoading: boolean; imageError: boolean; onRetryImage: () => void; onOpenBattery: () => void; onManagePhoto?: () => void; appearanceLabel?: string | null; onToggleImage?: () => void; onShowOriginal?: () => void; onShowCredits?: () => void
   onCommand?: (command: string) => void; commandBusy?: string | null; commandReady?: boolean
 }) {
   const power = dashboardPower(status.power), shift = dashboardShift(status.shiftState), driving = status.state?.toLowerCase() === 'driving'
@@ -82,7 +88,7 @@ export function DashboardHero({ car, status, imageSrc, imageLoading, imageError,
     : null
   return <View className="dashboard-hero" onClick={onOpenBattery}>
     <View className="dashboard-hero-heading"><View><DashboardIcon name="car" /><Text>车辆</Text></View><View className="dashboard-hero-meta">{updatedText ? <Text className="dashboard-update-time">{updatedText}</Text> : null}<Text className="dashboard-vehicle-state">{dashboardState(status.state)}</Text></View></View>
-    <DashboardVehicleArt car={car} imageSrc={imageSrc} imageLoading={imageLoading} imageError={imageError} onRetryImage={onRetryImage} onManagePhoto={onManagePhoto} appearanceLabel={appearanceLabel} />
+    <DashboardVehicleArt car={car} imageSrc={imageSrc} imageLoading={imageLoading} imageError={imageError} onRetryImage={onRetryImage} onManagePhoto={onManagePhoto} appearanceLabel={appearanceLabel} onToggleImage={onToggleImage} onShowOriginal={onShowOriginal} onShowCredits={onShowCredits} />
     {driving ? <View className="dashboard-driving-strip">
       {status.speed != null ? <View ariaLabel={`速度 ${dashboardMetric(status.speed, 'km/h', 0)}`}><DashboardIcon name="speed" /><Text>{dashboardMetric(status.speed, 'km/h', 0)}</Text><Text>速度</Text></View> : null}
       {status.power != null ? <View ariaLabel={`${power.label} ${dashboardMetric(power.value, 'kW')}，原始功率 ${status.power} kW`}><DashboardIcon name="bolt" tone={status.power < 0 ? 'primary' : 'warning'} /><Text>{dashboardMetric(power.value, 'kW')}</Text><Text>{power.label}</Text></View> : null}

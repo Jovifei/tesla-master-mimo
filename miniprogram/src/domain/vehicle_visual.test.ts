@@ -5,7 +5,7 @@ import { vehicleVisualAssets } from './vehicle_visual_manifest'
 
 it('offers every original body, colour and wheel combination through manual selection', () => {
   const selected = new Set<string>()
-  for (const variant of APPEARANCE_VARIANTS) for (const paint of variant.paints) for (const wheel of variant.wheels) {
+  for (const variant of APPEARANCE_VARIANTS.filter(item => item.code !== 'myl' && item.code !== 'ct' && item.code !== 'msr' && item.code !== 'mxr')) for (const paint of variant.paints) for (const wheel of variant.wheels) {
     const plan = resolveVehicleVisual({ model: variant.model, variant: variant.code, exteriorColor: paint, wheelType: wheel, modelYear: 2026 })
     expect(plan.quality).toBe('matched')
     expect(plan.assetKey).toBe(`${variant.code}_${paint}_${wheel}`)
@@ -16,20 +16,21 @@ it('offers every original body, colour and wheel combination through manual sele
 })
 
 it('does not turn a legacy-wheel car into a refreshed car merely because of a shared paint colour', () => {
-  expect(resolveVehicleVisual({ model: 'Y', exteriorColor: 'PN00', wheelType: 'Gemini19', modelYear: 2025 }).assetKey).toBeNull()
-  expect(resolveVehicleVisual({ model: 'Y', exteriorColor: 'PN01', wheelType: 'WY19B', modelYear: 2026 }).assetKey).toBeNull()
+  expect(resolveVehicleVisual({ model: 'Y', exteriorColor: 'PN00', wheelType: 'Gemini19', modelYear: 2025 })).toMatchObject({ assetKey: 'my', quality: 'illustrative' })
+  expect(resolveVehicleVisual({ model: 'Y', exteriorColor: 'PN01', wheelType: 'WY19B', modelYear: 2026 })).toMatchObject({ assetKey: 'my', quality: 'illustrative' })
 })
 it.each([
   [{ model: 'Y', exteriorColor: 'MidnightSilver', wheelType: 'Gemini19' }, 'my_PMNG_WY19B'],
   [{ model: 'Y', exteriorColor: 'PBSB', wheelType: 'WY19B' }, 'my_PBSB_WY19B'],
+  [{ model: 'Y', exteriorColor: '珍珠白', wheelType: '19" Gemini' }, 'my_PPSW_WY19B'],
   [{ model: 'Model 3', exteriorColor: 'Deep Blue Metallic', wheelType: 'Pinwheel18CapKit' }, 'm3_PPSB_W38B'],
   [{ model: 'Y', exteriorColor: 'DiamondBlack', wheelType: 'Crossflow19', trim: '74D' }, 'myj_PX02_WY19P'],
   [{ model: 'Y', exteriorColor: 'PN01', wheelType: 'Photon18', trim: '50' }, 'myjs_PN01_WY18P'],
   [{ model: 'Y', exteriorColor: 'PB02', wheelType: 'WY21A', trim: 'P74D' }, 'myjp_PB02_WY21A'],
   [{ model: '3', exteriorColor: 'UltraRed', wheelType: 'Performance20', trim: 'Performance' }, 'm3hp_PR01_W30P'],
   [{ model: '3', exteriorColor: 'Stealth Grey', wheelType: 'W38A' }, 'm3h_PN01_W38A'],
-  [{ model: 'S', exteriorColor: 'Red', wheelType: 'Tempest19' }, 'ms_PPMR_WT19'],
-  [{ model: 'X', exteriorColor: 'PPSB', wheelType: 'Turbine22' }, 'mx_PPSB_WT22'],
+  [{ model: 'S', variant: 'ms', exteriorColor: 'Red', wheelType: 'Tempest19' }, 'ms_PPMR_WT19'],
+  [{ model: 'X', variant: 'mx', exteriorColor: 'PPSB', wheelType: 'Turbine22' }, 'mx_PPSB_WT22'],
 ])('maps actual model/paint/wheel contract %j to %s rather than fixed white', (config, key) => {
   const plan = resolveVehicleVisual(config)
   expect(plan.assetKey).toBe(key); expect(plan.assetPath).toMatch(new RegExp(`/images/${key}\\.png$`))
@@ -42,10 +43,28 @@ it('uses wheel variants instead of one image per model, while labelling an unava
   expect(second.quality).toBe('fallback_wheel')
 })
 it.each([{ model: 'Y' }, { model: 'Y', exteriorColor: 'unverified-pink' }, { model: 'Y', exteriorColor: 'MidnightCherryRed' },
-  { model: 'Cybertruck', exteriorColor: 'PBSB' }, { model: 'Y', exteriorColor: 'PN00', variant: 'myjs' },
   { model: '3', exteriorColor: 'PBSB', variant: 'my' }])('does not replace missing/unknown/unavailable paint or wrong variant with white: %j', config => {
   const plan = resolveVehicleVisual(config)
   expect(plan.assetPath).toBeNull(); expect(plan.quality).toBe('unknown')
+})
+it.each([
+  [{ model: '3', variant: 'highland' }, 'm3h'],
+  [{ model: '3', wheelType: 'W38A' }, 'm3h'],
+  [{ model: 'Y', variant: 'myjs', exteriorColor: 'PN00' }, 'myjs'],
+  [{ model: 'Y', wheelType: 'WY19P', exteriorColor: 'unrecognized' }, 'myj'],
+])('shows a representative image for known generation with missing or unavailable paint: %j', (config, key) => {
+  expect(resolveVehicleVisual(config)).toMatchObject({ assetKey: key, quality: 'illustrative' })
+})
+it.each(['S', 'X'])('asks for %s generation instead of assuming a classic body', model => {
+  expect(resolveVehicleVisual({ model, exteriorColor: 'PPSW', wheelType: 'WT19' })).toMatchObject({ assetKey: null, quality: 'unknown', reason: 'variant_unknown' })
+})
+it.each([
+  ['Y', 'myl'], ['CT', 'ct'], ['S', 'msr'], ['X', 'mxr'],
+])('resolves %s %s as a representative appearance without implying configured paint', (model, variant) => {
+  const plan = resolveVehicleVisual({ model, variant, exteriorColor: 'SHOW', wheelType: 'SHOW' })
+  expect(plan).toMatchObject({ assetKey: variant, quality: 'illustrative', reason: 'representative_appearance' })
+  expect(plan.alt).toContain('示意')
+  expect(resolveVehicleVisual({ model, variant, exteriorColor: 'PPSW', wheelType: 'SHOW' }).quality).toBe('unknown')
 })
 it('merges status-only offline configuration without erasing existing car fields or mutating either source', () => {
   const car = { model: 'Y', exteriorColor: 'PBSB', wheelType: 'Gemini19', trim: '74D' }

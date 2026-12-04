@@ -18,7 +18,11 @@ function environment(loader) {
   vm.runInNewContext(fs.readFileSync(path.join(directory, 'index.js'), 'utf8'), {
     Component(value) { definition = value }, Promise,
     Date: { now: () => now },
-    require(name) { return name === './manifest.js' ? manifest : { [packageName]: loader } },
+    require(name) {
+      if (name === './manifest.js') return manifest
+      if (name === './showroom-manifest.js' || name === './showroom-packages.js') return {}
+      return { [packageName]: loader }
+    },
     setTimeout(fn, duration) { const id = ++serial; timers.set(id, { fn, at: now + duration }); return id },
     clearTimeout(id) { timers.delete(id) },
   }, { filename: 'original-native-vehicle-asset.js' })
@@ -37,7 +41,7 @@ function environment(loader) {
     }
     now = target; await flush()
   }
-  const loaded = component => component._onImageLoad({ currentTarget: { dataset: { generation: component.data.generation, assetKey: component.data.assetKey } }, detail: { width: 720, height: 405 } })
+  const loaded = component => component._onImageLoad({ currentTarget: { dataset: { generation: component.data.generation, assetKey: component.data.assetKey, src: component.data.src } }, detail: { width: 720, height: 405 } })
   return { host, advance, loaded }
 }
 
@@ -79,7 +83,7 @@ test('clearing a native image rejects its old consumer and ignores a late image 
   const env = environment(() => Promise.resolve({ packageName })), component = env.host()
   const first = component.ensureAsset(key).catch(error => error.code)
   await flush()
-  const stale = { currentTarget: { dataset: { generation: component.data.generation, assetKey: key } }, detail: { width: 720, height: 405 } }
+  const stale = { currentTarget: { dataset: { generation: component.data.generation, assetKey: key, src: component.data.src } }, detail: { width: 720, height: 405 } }
   const next = component.ensureAsset(otherKey)
   await flush(); component._onImageLoad(stale)
   assert.equal(await first, 'stale_request')

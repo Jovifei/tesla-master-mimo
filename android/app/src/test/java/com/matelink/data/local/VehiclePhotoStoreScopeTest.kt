@@ -62,4 +62,13 @@ class VehiclePhotoStoreScopeTest {
         } catch (_: IllegalStateException) {}
         assertArrayEquals(original,store.getScopedPhoto(scope("alice"),vehicle("first"))!!.readBytes())
     }
+    @Test fun showroomSelectionIsIsolatedByAccountAndVehicle() {
+        store.setShowroomVariant(scope("alice"), vehicle("first"), "myl")
+        assertEquals("myl", store.getShowroomVariant(scope("alice"), vehicle("first")))
+        assertNull(store.getShowroomVariant(scope("bob"), vehicle("first")))
+        assertNull(store.getShowroomVariant(scope("alice"), vehicle("second")))
+        store.setShowroomVariant(scope("alice"), vehicle("first"), null)
+        assertNull(store.getShowroomVariant(scope("alice"), vehicle("first")))
+    }
+
 }

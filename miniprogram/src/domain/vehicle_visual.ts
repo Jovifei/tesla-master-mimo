@@ -1,12 +1,13 @@
 import { vehicleVisualAssets } from './vehicle_visual_manifest'
+import { showroomVisualAssets } from './showroom_visual_manifest'
 
 export type VehicleVisualConfig = { model?: string | null; exteriorColor?: string | null; wheelType?: string | null; trim?: string | null; variant?: string | null; modelYear?: number | null }
-export type VehicleVisualPlan = { assetKey: string | null; assetPath: string | null; packageName: string | null; alt: string; quality: 'matched' | 'fallback_wheel' | 'unknown'; reason: string | null }
+export type VehicleVisualPlan = { assetKey: string | null; assetPath: string | null; packageName: string | null; alt: string; quality: 'matched' | 'fallback_wheel' | 'illustrative' | 'unknown'; reason: string | null }
 const clean = (value: unknown): string | null => typeof value === 'string' && value.trim() && value.length <= 160 && !/[\u0000-\u001f\u007f]/.test(value) ? value.trim() : null
 const normalize = (value: unknown) => (clean(value) ?? '').toLowerCase().replace(/[\s_-]/g, '')
 const paintNames: Record<string, string> = {
   black: 'PBSB', solidblack: 'PBSB', obsidianblack: 'PMBL', midnightsilver: 'PMNG', midnightsilvermetallic: 'PMNG', steelgrey: 'PMNG',
-  silver: 'PMSS', silvermetallic: 'PMSS', white: 'PPSW', pearlwhite: 'PPSW', pearlwhitemulticoat: 'PPSW',
+  silver: 'PMSS', silvermetallic: 'PMSS', white: 'PPSW', pearlwhite: 'PPSW', pearlwhitemulticoat: 'PPSW', '珍珠白': 'PPSW',
   deepblue: 'PPSB', deepbluemetallic: 'PPSB', blue: 'PPSB', red: 'PPMR', redmulticoat: 'PPMR',
   quicksilver: 'PN00', stealthgrey: 'PN01', stealthgray: 'PN01', midnightcherryred: 'PR00', ultrared: 'PR01',
   diamondblack: 'PX02', blackdiamond: 'PX02', glacierblue: 'PB01', marineblue: 'PB02',
@@ -58,18 +59,41 @@ export function mergeVehicleVisualConfig(car?: VehicleVisualConfig | null, statu
   return merged
 }
 export function resolveVehicleVisual(config: VehicleVisualConfig): VehicleVisualPlan {
-  const model = (clean(config.model) ?? '').toUpperCase().replace(/^MODEL[\s_-]*/, '')
+  const rawModel = (clean(config.model) ?? '').toUpperCase().replace(/^MODEL[\s_-]*/, '')
+  const model = rawModel === 'CYBERTRUCK' ? 'CT' : rawModel.replace(/[\s_-]/g, '') === 'YL' ? 'YL' : rawModel
   const unknown = (reason: string): VehicleVisualPlan => ({ assetKey: null, assetPath: null, packageName: null, alt: '车辆配置尚未匹配 · 中性示意', quality: 'unknown', reason })
-  if (!['3', 'Y', 'S', 'X'].includes(model)) return unknown('model_unknown')
-  const color = clean(config.exteriorColor)
-  if (!color) return unknown('paint_unknown')
-  const rawCode = color.toUpperCase(), alias = normalize(color)
-  const paint = Object.prototype.hasOwnProperty.call(paintLabels, rawCode) ? rawCode : Object.prototype.hasOwnProperty.call(paintNames, alias) ? paintNames[alias] : undefined
-  if (!paint) return unknown('paint_unknown')
-  const wheel = normalize(config.wheelType), trim = normalize(config.trim)
   const requestedVariant = clean(config.variant)?.toLowerCase()
+  const illustration = requestedVariant ?? (model === 'CT' ? 'ct' : model === 'YL' ? 'myl' : '')
+  const specialModels: Record<string, string> = { myl: 'Y', ct: 'CT', msr: 'S', mxr: 'X' }
+  if (Object.prototype.hasOwnProperty.call(specialModels, illustration)) {
+    const matches = specialModels[illustration] === model || illustration === 'myl' && model === 'YL'
+    if (!matches || requestedVariant && (config.exteriorColor !== 'SHOW' || config.wheelType !== 'SHOW')) return unknown('variant_unknown')
+    const asset = showroomVisualAssets[illustration]
+    if (!asset) return unknown('illustration_unavailable')
+    const labels: Record<string, string> = { myl: 'Model Y L', ct: 'Cybertruck', msr: 'Model S 焕新版', mxr: 'Model X 焕新版' }
+    const label = labels[illustration]
+    return { assetKey: illustration, ...asset, alt: `${label} · 代表外观示意`, quality: 'illustrative', reason: 'representative_appearance' }
+  }
+  if (!['3', 'Y', 'S', 'X'].includes(model)) return unknown('model_unknown')
+  const wheel = normalize(config.wheelType), trim = normalize(config.trim)
   const aliases: Record<string, string> = { juniper: 'myj', 'juniper-standard': 'myjs', 'juniper-performance': 'myjp', highland: 'm3h', 'highland-performance': 'm3hp', legacy: model === '3' ? 'm3' : model === 'Y' ? 'my' : model === 'S' ? 'ms' : 'mx' }
   const explicit = requestedVariant ? Object.prototype.hasOwnProperty.call(aliases, requestedVariant) ? aliases[requestedVariant] : requestedVariant : undefined
+  const knownWheels = model === '3'
+    ? ['w38b', 'w39b', 'w32d', 'w32p', 'aero18', 'pinwheel18', 'sport19', 'stiletto19', 'uberturbine20', 'photon18', 'glider18', 'nova18', 'nova19', 'helix19', 'w38a', 'w30p']
+    : ['wy19b', 'wy18b', 'wy20p', 'gemini19', 'induction20', 'pinwheel18', 'aero18', 'uberturbine21', 'photon18', 'wy18p', 'crossflow19', 'wy19p', 'helix20', 'wy20a', 'wy21a']
+  const evidenceVariant = explicit ?? (['3', 'Y'].includes(model) && knownWheels.some(prefix => wheel.startsWith(prefix)) ? inferredVariant(model, '', wheel, trim) : undefined)
+  const belongsToModel = (variant: string) => model === '3' ? variant.startsWith('m3') : model === 'Y' ? variant.startsWith('my') : model === 'S' ? variant === 'ms' : variant === 'mx'
+  const representative = (reason: string): VehicleVisualPlan => {
+    if (!evidenceVariant || !belongsToModel(evidenceVariant) || !Object.prototype.hasOwnProperty.call(defaults, evidenceVariant)) return unknown(reason)
+    const asset = showroomVisualAssets[evidenceVariant]
+    return asset ? { assetKey: evidenceVariant, ...asset, alt: `Model ${model} · 代表外观示意`, quality: 'illustrative', reason } : unknown(reason)
+  }
+  if (['S', 'X'].includes(model) && !explicit) return unknown('variant_unknown')
+  const color = clean(config.exteriorColor)
+  if (!color) return representative('paint_unknown')
+  const rawCode = color.toUpperCase(), alias = normalize(color)
+  const paint = Object.prototype.hasOwnProperty.call(paintLabels, rawCode) ? rawCode : Object.prototype.hasOwnProperty.call(paintNames, alias) ? paintNames[alias] : undefined
+  if (!paint) return representative('paint_unknown')
   const variant = explicit ?? inferredVariant(model, paint, wheel, trim)
   const base = variant.startsWith('m3') ? '3' : variant.startsWith('my') ? 'Y' : variant === 'ms' ? 'S' : variant === 'mx' ? 'X' : null
   if (base !== model || !Object.prototype.hasOwnProperty.call(defaults, variant)) return unknown('variant_unknown')
@@ -81,6 +105,6 @@ export function resolveVehicleVisual(config: VehicleVisualConfig): VehicleVisual
   }
   const assetKey = `${variant}_${paint}_${wheelCode}`, asset = vehicleVisualAssets[assetKey]
   // A known paint that has no original resource stays unknown; never exchange it for PPSW.
-  if (!asset) return unknown('paint_asset_unavailable')
+  if (!asset) return representative('paint_asset_unavailable')
   return { assetKey, ...asset, alt: `Model ${model} · ${paintLabels[paint]} · ${wheelCode}${fallback ? ' 轮毂示意' : ''}`, quality: fallback ? 'fallback_wheel' : 'matched', reason: fallback ? 'wheel_asset_fallback' : null }
 }
