@@ -526,7 +526,6 @@ private fun UnifiedTripCard(
             }
 
             if (stats != null) {
-                val sampled = detail.verifiedCoveredNetEnergy().takeIf { stats.energy.energyKwh == null }
                 HorizontalDivider(
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
                 )
@@ -557,7 +556,7 @@ private fun UnifiedTripCard(
                             horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             Text(
-                                text = stringResource(if (sampled == null) R.string.efficiency else R.string.drive_sampled_energy),
+                                text = stringResource(R.string.efficiency),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1
@@ -575,15 +574,14 @@ private fun UnifiedTripCard(
                             )
                         }
                         Text(
-                            text = stats.energy.efficiencyWhKm?.let { visualTripNumber(it / 10.0) }
-                                ?: sampled?.valueKwh?.let { "≈${visualTripNumber(it, 3)}" } ?: notAvailableLabel,
+                            text = driveHistoryEfficiencyText(stats.energy) ?: notAvailableLabel,
                             style = MaterialTheme.typography.bodyLarge,
                             fontSize = 20.sp,
                             color = Color(0xFF10B981),
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = if (sampled == null) "kWh/100km" else "kWh",
+                            text = DRIVE_EFFICIENCY_UNIT,
                             style = MaterialTheme.typography.labelSmall,
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant

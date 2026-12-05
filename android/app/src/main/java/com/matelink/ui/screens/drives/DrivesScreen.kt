@@ -104,7 +104,6 @@ import androidx.compose.ui.zIndex
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.matelink.R
 import com.matelink.data.api.models.DriveData
-import com.matelink.data.api.models.verifiedCoveredNetEnergy
 import com.matelink.data.api.models.Units
 import com.matelink.data.repository.HISTORY_IDENTITY_UNAVAILABLE
 import com.matelink.domain.model.UnitFormatter
@@ -773,9 +772,8 @@ private fun DriveRowItem(
     val energyPres = drive.historyEnergy(metrics)
     val unavailable = stringResource(R.string.not_available)
 
-    val wholeEfficiency = driveHistoryEfficiencyText(energyPres)
-    val sampledEnergy = if (energyPres.energyKwh == null) drive.verifiedCoveredNetEnergy()?.valueKwh else null
-    val effText = wholeEfficiency ?: sampledEnergy?.let { "≈${visualTripNumber(it, 3)}" } ?: unavailable
+    val effText = driveHistoryEfficiencyText(energyPres) ?: unavailable
+    val sampledEnergy = if (energyPres.energyKwh == null) drive.historySampledEnergyKwh(metrics) else null
     val distText = drive.distance
         ?.takeIf { it.isFinite() && it >= 0.0 }
         ?.let { visualTripNumber(it) } ?: unavailable
@@ -867,10 +865,10 @@ private fun DriveRowItem(
             metrics = listOf(
                 TelemetryMetricSpec(
                     icon = Icons.Default.Eco,
-                    label = stringResource(if (sampledEnergy == null) R.string.efficiency else R.string.drive_sampled_energy),
+                    label = stringResource(R.string.efficiency),
                     value = effText,
                     tint = Color(0xFF10B981),
-                    unit = if (sampledEnergy != null) "kWh" else "kWh/100km".takeIf { effText != unavailable }
+                    unit = DRIVE_EFFICIENCY_UNIT
                 ),
                 TelemetryMetricSpec(
                     icon = CustomIcons.SteeringWheel,
@@ -896,6 +894,13 @@ private fun DriveRowItem(
             ),
             numberFontSize = 16.sp
         )
+        if (sampledEnergy != null) {
+            Text(
+                text = stringResource(R.string.drive_sampled_electric_energy, visualTripNumber(sampledEnergy, 3)),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
     }
 }
 
@@ -1317,10 +1322,12 @@ internal fun DrivesChartPage(
 
 /** Display-only precision: a nonzero observation must not look like a true zero. */
 internal fun driveHistoryEfficiencyText(energy: DriveDetailEnergyPresentation): String? =
-    energy.efficiencyWhKm?.takeIf(Double::isFinite)?.let {
+    energy.efficiencyWhKm?.takeIf { energy.energyKwh?.isFinite() == true && it.isFinite() }?.let {
         val value = visualTripNumber(it / 10.0)
         if (energy.isEstimated) "≈$value" else value
     }
+
+internal const val DRIVE_EFFICIENCY_UNIT = "kWh/100 km"
 
 internal fun visualTripNumber(value: Double, decimals: Int = 1): String {
     return com.matelink.ui.components.formatTelemetryNumber(value, decimals)

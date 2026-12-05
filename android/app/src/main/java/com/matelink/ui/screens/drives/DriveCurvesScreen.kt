@@ -328,18 +328,19 @@ private fun CurvesKpiOverviewCard(
                     } ?: "—",
                     modifier = Modifier.weight(1f)
                 )
+                val batteryUsed = stats?.batteryUsed
+                val netEnergy = stats?.energy?.energyKwh
+                val showNetEnergy = batteryUsed == null && netEnergy != null
                 KpiItem(
-                    label = stringResource(R.string.used),
-                    value = stats?.batteryUsed?.let { "$it%" }
-                        ?: stats?.energy?.energyKwh?.let { "%.1f kWh".format(it) }
-                        ?: "—",
+                    label = stringResource(if (showNetEnergy) R.string.drive_net_electric_energy else R.string.used),
+                    value = batteryUsed?.let { "$it%" } ?: netEnergy?.let { "${visualTripNumber(it)} kWh" } ?: "—",
                     modifier = Modifier.weight(1f)
                 )
-                val efficiencyValue = stats?.energy?.efficiencyWhKm?.let { UnitFormatter.formatEfficiency(it, units) }
-                val powerValue = stats?.powerAvg?.let { "%.1f kW".format(it) }
+                val efficiency = stats?.energy?.let(::driveHistoryEfficiencyText)
+                val sampledPower = if (efficiency == null) stats?.powerAvg?.let { "%.1f kW".format(it) } else null
                 KpiItem(
-                    label = stringResource(if (efficiencyValue != null) R.string.efficiency else R.string.drive_detail_sample_mean),
-                    value = efficiencyValue ?: powerValue ?: stringResource(R.string.not_available),
+                    label = stringResource(if (sampledPower != null) R.string.drive_detail_sample_mean else R.string.efficiency),
+                    value = sampledPower ?: "${efficiency ?: "—"} $DRIVE_EFFICIENCY_UNIT",
                     modifier = Modifier.weight(1f)
                 )
             }

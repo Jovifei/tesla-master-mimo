@@ -10,6 +10,7 @@ import com.matelink.data.api.models.EnergyContract
 import com.matelink.data.api.models.forDriveEnergyResolution
 import com.matelink.data.api.models.driveEnergySource
 import com.matelink.data.api.models.legacyScalarEnergyAllowed
+import com.matelink.data.api.models.verifiedCoveredNetEnergy
 import com.matelink.domain.analytics.DriveEnergyResolver
 import com.matelink.domain.analytics.DriveEnergySource
 import com.matelink.domain.analytics.toAnalysisDriveData
@@ -179,7 +180,8 @@ data class DriveHistoryMetrics(
     val historySource: String? = null,
     val startDate: String? = null,
     val endDate: String? = null,
-    val energyContract: EnergyContract? = null
+    val energyContract: EnergyContract? = null,
+    val sampledEnergyKwh: Double? = null
 )
 
 /** Same qualified projection used by the actual history list card.
@@ -194,9 +196,22 @@ internal fun DriveSummary.toQualifiedHistoryMetrics(): DriveHistoryMetrics {
         coverageRatio = energyCoverageRatio,
         evidence = qualified.energyContract?.netEnergy,
         historySource = qualified.source, startDate = qualified.startDate, endDate = qualified.endDate,
-        energyContract = qualified.energyContract
+        energyContract = qualified.energyContract,
+        sampledEnergyKwh = qualified.verifiedCoveredNetEnergy()?.valueKwh
     )
 }
+
+private fun DriveHistoryMetrics.matchesHistoryWindow(drive: DriveData): Boolean {
+    val start = parseIsoInstant(drive.startDate) ?: return false
+    val end = parseIsoInstant(drive.endDate) ?: return false
+    return historySource == drive.source && end.isAfter(start) &&
+        parseIsoInstant(startDate) == start && parseIsoInstant(endDate) == end
+}
+
+internal fun DriveData.historySampledEnergyKwh(metrics: DriveHistoryMetrics?): Double? =
+    // Require the current Room receipt even when a visible fallback row still exists.
+    metrics?.takeIf { it.matchesHistoryWindow(this) }?.sampledEnergyKwh
+        ?.takeIf { it == verifiedCoveredNetEnergy()?.valueKwh }
 
 /** The actual card uses the same qualified evidence as detail and persisted history. */
 @JvmOverloads
@@ -207,13 +222,7 @@ internal fun DriveData.historyEnergy(
     trimBadging: String? = null
 ): DriveDetailEnergyPresentation {
     if (sourceRecordIdentity.conflicted) return presentDriveDetailEnergy(null, null, null, null, null, null)
-    val windowStart = parseIsoInstant(startDate)
-    val windowEnd = parseIsoInstant(endDate)
-    val matching = metrics?.takeIf {
-        it.historySource == source &&
-        windowStart != null && windowEnd != null && windowEnd.isAfter(windowStart) &&
-        parseIsoInstant(it.startDate) == windowStart && parseIsoInstant(it.endDate) == windowEnd
-    }
+    val matching = metrics?.takeIf { it.matchesHistoryWindow(this) }
     val evidence = if (matching != null) matching.evidence else energyContract?.netEnergy
     if (metrics != null && matching == null) return presentDriveDetailEnergy(null, null, null, null, null, evidence)
     val energy = if (matching != null) matching.energyKwh else netEnergyKwh
@@ -1092,6 +1101,7 @@ class DrivesViewModel @Inject constructor(
                         allDrives = allDrives.map { drive ->
                             val next = cached[drive.driveId]?.toAnalysisDriveData()
                             if (drive.driveId in replacedIds) drive.copy(energyConsumedNet = null, consumptionNet = null,
+                                coveredNetEnergy = null,
                                 energyContract = EnergyContract(netEnergy = EnergyMetric(reason = "history_source_window_changed")))
                             else if (next == null || next.source != drive.source) drive else {
                                 val sameReceipt = displayedAddressReceipts[drive.driveId] != null &&

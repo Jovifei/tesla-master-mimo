@@ -17,11 +17,15 @@ class DriveListEnergyConsumerTest {
         source = "teslamate_archive", odometerDetails = DriveOdometerDetails(distance = 2.0),
         energyConsumedNet = energy)
 
-    @Test fun listCardShowsTotalNetEnergyAlongsideEfficiency() {
+    @Test fun listAndDashboardDisplayQualifiedEfficiencyPer100Km() {
         val drive = drive(0.5)
-        val card = drive.historyEnergy(drive.toSyncSummary(-7)!!.toQualifiedHistoryMetrics())
+        val saved = drive.toSyncSummary(-7)!!
+        val card = drive.historyEnergy(saved.toQualifiedHistoryMetrics())
         assertEquals(0.5, card.energyKwh ?: Double.NaN, 1e-12)
         assertEquals(250.0, card.efficiencyWhKm ?: Double.NaN, 1e-12)
+        assertEquals(visualTripNumber(25.0), driveHistoryEfficiencyText(card))
+        assertEquals(visualTripNumber(25.0),
+            driveHistoryEfficiencyText(saved.toAnalysisDriveData().historyEnergy()))
     }
 
     @Test fun listCardPreservesSignedNetEnergyAndEfficiency() {
@@ -29,11 +33,16 @@ class DriveListEnergyConsumerTest {
         val card = drive.historyEnergy(drive.toSyncSummary(-7)!!.toQualifiedHistoryMetrics())
         assertEquals(-0.5, card.energyKwh ?: Double.NaN, 1e-12)
         assertEquals(-250.0, card.efficiencyWhKm ?: Double.NaN, 1e-12)
+        assertEquals(visualTripNumber(-25.0), driveHistoryEfficiencyText(card))
     }
 
     @Test fun listCardDistinguishesRealZeroFromMissingEnergy() {
         assertEquals(0.0, drive(0.0).historyEnergy().energyKwh ?: Double.NaN, 0.0)
         assertNull(drive(null).historyEnergy().energyKwh)
+        assertEquals(visualTripNumber(0.0), driveHistoryEfficiencyText(drive(0.0).historyEnergy()))
+        assertNull(driveHistoryEfficiencyText(drive(null).historyEnergy()))
+        val withoutDistance = drive(0.5).copy(odometerDetails = DriveOdometerDetails(distance = 0.0))
+        assertNull(driveHistoryEfficiencyText(withoutDistance.historyEnergy()))
     }
 
     @Test fun detailSavedToRoomRestoresSocCapacityEstimateInListAndOfflineReload() {
@@ -78,6 +87,7 @@ class DriveListEnergyConsumerTest {
         val card = reloadedDrive.historyEnergy(reloadedMetrics)
         assertEquals(3.92, card.energyKwh ?: Double.NaN, 1e-12)
         assertEquals(196.0, card.efficiencyWhKm ?: Double.NaN, 1e-12)
+        assertEquals("≈${visualTripNumber(19.6)}", driveHistoryEfficiencyText(card))
 
         // 5. Offline detail reopen (cached.toAnalysisDriveData().asCachedDetail().resolveDriveEnergy())
         val offlineDetail = reloadedDrive.asCachedDetail().resolveDriveEnergy()

@@ -88,6 +88,7 @@ import com.matelink.domain.model.resolveVehicleHeroProfile
 import com.matelink.domain.analytics.SocTrendPoint
 import com.matelink.domain.analytics.SocTrendUnavailable
 import com.matelink.domain.analytics.dailySocTrend
+import com.matelink.domain.analytics.toAnalysisDriveData
 import java.time.Instant
 import com.matelink.ui.theme.StatusSuccess
 import com.matelink.ui.theme.StatusWarning
@@ -98,6 +99,9 @@ import com.matelink.ui.components.launchExternalIntentSafely
 import com.matelink.ui.screens.readiness.DataReadinessRows
 import com.matelink.ui.screens.readiness.readinessDashboardValue
 import com.matelink.ui.screens.battery.classifyBatteryCharge
+import com.matelink.ui.screens.drives.DRIVE_EFFICIENCY_UNIT
+import com.matelink.ui.screens.drives.driveHistoryEfficiencyText
+import com.matelink.ui.screens.drives.historyEnergy
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Eco
@@ -1935,8 +1939,7 @@ private fun DashboardRecentDriveCard(
 
     val distText = if (drive.distance >= 0.0) UnitFormatter.formatDistance(drive.distance, units, 1) else "--"
     val durText = if (drive.durationMin >= 0) "${drive.durationMin} min" else "--"
-    val effText = drive.efficiency?.let { "%.0f Wh/km".format(it) }
-        ?: drive.energyConsumed?.let { "%.1f kWh".format(it) } ?: "--"
+    val effText = driveHistoryEfficiencyText(drive.toAnalysisDriveData().historyEnergy())
     val speedText = if (drive.speedMax >= 0) "${drive.speedMax} km/h" else "--"
 
     val socRange = if (drive.startBatteryLevel > 0 || drive.endBatteryLevel > 0) {
@@ -2041,12 +2044,13 @@ private fun DashboardRecentDriveCard(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 val capsuleModifier = Modifier.weight(1f)
-                if (effText != "--") DashboardMetricCapsule(
+                if (effText != null) DashboardMetricCapsule(
                     icon = Icons.Default.Eco,
-                    label = "能耗",
+                    label = stringResource(R.string.efficiency),
                     value = effText,
                     tint = Color(0xFF10B981),
-                    modifier = capsuleModifier
+                    modifier = capsuleModifier,
+                    unit = DRIVE_EFFICIENCY_UNIT
                 )
                 DashboardMetricCapsule(
                     icon = Icons.Default.Speed,
@@ -2080,7 +2084,8 @@ private fun DashboardMetricCapsule(
     label: String,
     value: String,
     tint: Color,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    unit: String? = null
 ) {
     Surface(
         modifier = modifier,
@@ -2118,6 +2123,9 @@ private fun DashboardMetricCapsule(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            unit?.let {
+                Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
     }
 }
