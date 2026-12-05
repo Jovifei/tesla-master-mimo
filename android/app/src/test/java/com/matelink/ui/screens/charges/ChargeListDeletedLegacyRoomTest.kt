@@ -18,7 +18,8 @@ import java.time.Instant
 import java.time.ZoneId
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -69,6 +70,18 @@ class ChargeListDeletedLegacyRoomTest {
             Clock.fixed(Instant.parse("2026-10-25T08:00:00Z"), ZoneId.of("Asia/Shanghai")), SavedStateHandle())
     }
 
+    private suspend fun closePage(f: HistoryResourceFixture, vm: ChargesViewModel?) {
+        try {
+            vm?.viewModelScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+        } finally {
+            try {
+                f.close()
+            } finally {
+                Dispatchers.resetMain()
+            }
+        }
+    }
+
     @Test fun deletedExactPriceMustNotFallBackToLegacySameNumericId() = runBlocking<Unit> {
         Dispatchers.setMain(UnconfinedTestDispatcher())
         val f = fixture("list-deleted-legacy")
@@ -99,7 +112,7 @@ class ChargeListDeletedLegacyRoomTest {
             assertTrue(rows.any { it.deleted && it.manualTotalAmount == 20.0 && it.version == 2L })
             assertTrue(rows.any { it.sessionKey == "legacy" && it.manualTotalAmount == 55.0 && !it.deleted })
             assertTrue(rows.any { it.currencyCode == "USD" && it.manualTotalAmount == 31.0 && !it.deleted })
-        } finally { vm?.viewModelScope?.cancel(); f.close(); Dispatchers.resetMain() }
+        } finally { closePage(f, vm) }
     }
 
     @Test fun otherSessionTombstoneDoesNotHideCurrentSessionsLegacyAmount() = runBlocking<Unit> {
@@ -122,7 +135,7 @@ class ChargeListDeletedLegacyRoomTest {
             assertEquals(55.0, state.pendingLegacyAmounts[64] ?: error("legacy amount hidden by other session"), 0.0)
             val rows = f.db.chargeCostOverrideDao().getRecordsForCharge(local, 64)
             assertTrue(rows.any { it.deleted && it.sourceInstanceId == "synthetic-other" })
-        } finally { vm?.viewModelScope?.cancel(); f.close(); Dispatchers.resetMain() }
+        } finally { closePage(f, vm) }
     }
 
     @Test fun tombstoneInOtherCurrencyDoesNotSuppressCurrentCurrency() = runBlocking<Unit> {
@@ -151,7 +164,7 @@ class ChargeListDeletedLegacyRoomTest {
             val rows = f.db.chargeCostOverrideDao().getRecordsForCharge(local, 64)
             assertTrue(rows.any { it.currencyCode == "USD" && it.deleted && it.version == 2L })
             assertTrue(rows.any { it.currencyCode == "GBP" && !it.deleted && it.manualTotalAmount == 31.0 })
-        } finally { vm?.viewModelScope?.cancel(); f.close(); Dispatchers.resetMain() }
+        } finally { closePage(f, vm) }
     }
 
     @Test fun referenceEstimateEqualToClearedAmountDoesNotRestoreManualRecord() = runBlocking<Unit> {
@@ -185,6 +198,6 @@ class ChargeListDeletedLegacyRoomTest {
             val records = f.db.chargeCostOverrideDao().getRecordsForCharge(local, 65)
             assertTrue(records.any { it.deleted && it.version == 2L && it.manualTotalAmount == 20.0 })
             assertTrue(records.any { it.sessionKey == "legacy" && !it.deleted && it.manualTotalAmount == 55.0 })
-        } finally { vm?.viewModelScope?.cancel(); f.close(); Dispatchers.resetMain() }
+        } finally { closePage(f, vm) }
     }
 }

@@ -786,11 +786,19 @@ class AppReleaseAuthSelectionTest {
         val vm = f.vm()
         try {
             withTimeout(5000) { vm.onboardingStateRestored.first { it } }
-            vm.retryTeslaOnboarding(); awaitReady(vm)
+            vm.retryTeslaOnboarding()
+            awaitRequest(vm)
+            assertEquals(TeslaLoginOnboardingState.Ready, vm.postLoginOnboarding.value)
             assertTrue(vm.openDashboardAfterLogin.value)
             assertEquals("The selected /cars row must reach every main navigation consumer", 7,
                 SettingsRepository(f.app).currentCarId.first())
-        } finally { vm.viewModelScope.cancel(); Dispatchers.resetMain() }
+        } finally {
+            try {
+                vm.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
+            } finally {
+                Dispatchers.resetMain()
+            }
+        }
     }
 
     @Test fun accountChangeRepairsOldGlobalSelectionUsingOnlyCurrentAuthenticatedCars() = runBlocking {
