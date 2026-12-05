@@ -119,6 +119,32 @@ func TestHistorySampleMetricsPostgresPageDetailChargeSOCAndScope(t *testing.T) {
 	}
 }
 
+func TestHistorySampleMetricsPostgresDrivePowerAtLimit(t *testing.T) {
+	db := boundedHistoryTestStore(t)
+	user, car := boundedHistoryTestTenant(t, db, "power-at-limit")
+	start := time.Date(2026, 10, 7, 0, 0, 0, 0, time.UTC)
+	power := 12.0
+	route := make([]historyImportRoutePoint, drivePowerMaxSamples)
+	for index := range route {
+		// Repeat identical samples across the fixture's 17-minute window.
+		at := start.Add(time.Duration(index%103) * 10 * time.Second)
+		route[index] = historyImportRoutePoint{Date: at.Format(time.RFC3339), Power: &power}
+	}
+	boundedHistoryInsertSession(t, db, user, car, "drive", start, "teslamate_archive", "observed", route, "power-at-limit")
+
+	service := &telemetryService{store: db}
+	rows, _, total, _, err := service.historyPageContext(context.Background(), user, car, "drive", time.Time{}, time.Time{}, 1, 1)
+	if err != nil || total != 1 || len(rows) != 1 {
+		t.Fatalf("history page: total=%d rows=%d err=%v", total, len(rows), err)
+	}
+	contract, _ := rows[0]["energy_contract"].(map[string]any)
+	netEnergy, _ := contract["net_energy"].(map[string]any)
+	energy, ok := netEnergy["value_kwh"].(float64)
+	if netEnergy["method"] != drivePowerContractMethod || !ok || math.Abs(energy-3.4) > 1e-6 {
+		t.Fatalf("eligible power estimate missing or changed: %v", contract)
+	}
+}
+
 func TestHistorySampleMetricsPostgres200kScalarResourcesAndDeadline(t *testing.T) {
 	db := boundedHistoryTestStore(t)
 	user, car := boundedHistoryTestTenant(t, db, "sample-200k")

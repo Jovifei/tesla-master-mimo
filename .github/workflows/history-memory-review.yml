@@ -196,7 +196,12 @@ jobs:
           set -euo pipefail
           python3 -m unittest discover -s deploy/teslamate-home-docker/qualification -p 'test_*.py' -v 2>&1 | tee evidence/upstream-qualification-tests.log
           (cd deploy/teslamate-home-docker/adapter && go test ./... -count=1) 2>&1 | tee evidence/upstream-adapter-tests.log
-          (cd deploy/teslamate-home-docker/archive-bridge && go test ./... -count=1) 2>&1 | tee evidence/upstream-bridge-tests.log
+          # Mount isolation must be read from the bridge's container namespace.
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges \
+            --volume "$GITHUB_WORKSPACE/deploy/teslamate-home-docker:/upstream:ro" \
+            --workdir /upstream/archive-bridge --env CGO_ENABLED=0 golang:1.24-alpine \
+            go test ./... -count=1 -json 2>&1 | tee evidence/upstream-bridge-tests.log
+          grep -Eq '"Action":"pass".*"Test":"TestCurrentContainerMountInfoCanBeRead"' evidence/upstream-bridge-tests.log
           (cd deploy/teslamate-home-docker/archive-bridge && go test -race -v -count=1 -run '^TestExistingBridge.*Pending503' ./cmd/battery-trend) 2>&1 | tee evidence/upstream-bridge-race.log
           grep -Fq -- '--- PASS: TestExistingBridgeRetriesArchivePending503WithoutAdvancing' evidence/upstream-bridge-race.log
           grep -Fq -- '--- PASS: TestExistingBridgeRestartsPending503FromFrozenState' evidence/upstream-bridge-race.log
@@ -280,7 +285,7 @@ jobs:
           retention-days: 14
           path: evidence/
   android:
-    if: github.ref == 'refs/heads/codex/reliable-data-stage-20261007' || github.ref == 'refs/heads/codex/per-drive-energy-20261012' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/app-foundation-ui-integrate-20261025' || (startsWith(github.ref, 'refs/heads/codex/miniprogram-') || startsWith(github.ref, 'refs/heads/codex/apk-'))
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/codex/reliable-data-stage-20261007' || github.ref == 'refs/heads/codex/per-drive-energy-20261012' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/app-foundation-ui-integrate-20261025' || (startsWith(github.ref, 'refs/heads/codex/miniprogram-') || startsWith(github.ref, 'refs/heads/codex/apk-'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -316,7 +321,7 @@ jobs:
             android/app/build/outputs/apk/
             android/app/schemas/
   android-summary:
-    if: always() && (github.ref == 'refs/heads/codex/reliable-data-stage-20261007' || github.ref == 'refs/heads/codex/per-drive-energy-20261012' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/app-foundation-ui-integrate-20261025' || (startsWith(github.ref, 'refs/heads/codex/miniprogram-') || startsWith(github.ref, 'refs/heads/codex/apk-')))
+    if: always() && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/codex/reliable-data-stage-20261007' || github.ref == 'refs/heads/codex/per-drive-energy-20261012' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/app-foundation-ui-integrate-20261025' || (startsWith(github.ref, 'refs/heads/codex/miniprogram-') || startsWith(github.ref, 'refs/heads/codex/apk-')))
     needs: android
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -344,7 +349,7 @@ jobs:
           print('COUNTS',counts)
           PY
   source-audit:
-    if: github.ref == 'refs/heads/codex/reliable-data-stage-20261007' || github.ref == 'refs/heads/codex/per-drive-energy-20261012' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/app-foundation-ui-integrate-20261025' || (startsWith(github.ref, 'refs/heads/codex/miniprogram-') || startsWith(github.ref, 'refs/heads/codex/apk-'))
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/codex/reliable-data-stage-20261007' || github.ref == 'refs/heads/codex/per-drive-energy-20261012' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/app-foundation-ui-integrate-20261025' || (startsWith(github.ref, 'refs/heads/codex/miniprogram-') || startsWith(github.ref, 'refs/heads/codex/apk-'))
     strategy:
       fail-fast: false
       max-parallel: 3

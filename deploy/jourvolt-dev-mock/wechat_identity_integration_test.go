@@ -371,8 +371,11 @@ func TestWeChatRealPostgresReplaySurvivesStoreReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer secondStore.close()
-	secondApp := *f.app
-	secondApp.store = secondStore
+	secondApp := &app{
+		store:    secondStore,
+		wechat:   f.app.wechat,
+		provider: wechatTestVehicles{store: secondStore},
+	}
 	w := httptest.NewRecorder()
 	secondApp.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/auth/wechat/restore", strings.NewReader(`{"code":"reopen-code"}`)))
 	requireWeChatStatus(t, w, 401, "wechat_code_invalid")
