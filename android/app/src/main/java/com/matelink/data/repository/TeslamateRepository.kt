@@ -623,7 +623,8 @@ class TeslamateRepository @Inject constructor(
         startDate: String? = null,
         endDate: String? = null,
         page: Int = 1,
-        show: Int = 50000
+        show: Int = 50000,
+        requiredCloudMode: Boolean? = null
     ): ApiResult<List<ChargeData>> {
         if (isMockMode()) {
             return ApiResult.Success(
@@ -631,7 +632,7 @@ class TeslamateRepository @Inject constructor(
                 ApiResponseMetadata(availability = "available", source = BuildConfig.JOURVOLT_MOCK_SOURCE, coveragePercent = 100.0)
             )
         }
-        return executeWithFallback { api ->
+        return executeWithFallback(requiredCloudMode = requiredCloudMode, noRetry = requiredCloudMode == true) { api ->
             try {
                 val response = api.getCharges(carId, startDate, endDate, page = page, show = show)
                 if (response.isSuccessful) {

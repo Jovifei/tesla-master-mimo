@@ -7,12 +7,15 @@ import com.matelink.data.api.models.ChargeData
 import com.matelink.data.api.models.ChargePoint
 import com.matelink.data.api.models.ChargerDetails
 import com.matelink.data.local.HistoryConnectionSource
+import com.matelink.data.local.HistorySourceReceiptArchive
 import com.matelink.data.local.StatsDatabase
 import com.matelink.data.local.VehicleContext
 import com.matelink.data.local.cloudOriginVehicleStableIdentity
 import com.matelink.data.local.entity.HistoryDetailReceiptState
 import com.matelink.data.sync.toSyncSummary
+import com.matelink.data.sync.toAggregate
 import com.matelink.domain.analytics.toAnalysisChargeData
+import com.matelink.domain.analytics.toRawAnalysisChargeData
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -108,6 +111,76 @@ class HistoryDetailRoomIntegrationTest {
             assertEquals(persisted.receipt, reopened.receipt)
             val logs = ShadowLog.getLogsForTag("HistorySync").map { it.msg }.filter { it.startsWith(logPrefix) }
             assertEquals(replacements.map { (_, field) -> "$logPrefix mismatch=$field" }, logs)
+        } finally { db.close() }
+    }
+
+    @Test fun independentFreshSummaryRecoversNativeDetailsAndArchivesTheFormerReceipt() = runBlocking {
+        val db = open()
+        try {
+            val car = context.localHistoryCarId
+            val dao = db.chargeSummaryDao()
+            val store = HistoryDetailRepository(db.historyDetailDao())
+            val previousStart = "2026-10-20T09:59:00Z"
+            val previous = ChargeData(64, startDate = previousStart, endDate = end,
+                source = "telemetry_mqtt", sourceInstanceId = "former-instance",
+                sourceRecordId = "former-record",
+                qualityState = "observed", address = "Former address").toSyncSummary(car)!!
+            dao.upsert(previous)
+            val priorDetail = detail().copy(startDate = previousStart,
+                source = "telemetry_mqtt", sourceInstanceId = "former-instance", sourceRecordId = "former-record")
+            val retained = checkNotNull(persistVerifiedChargeDetail(db, store, context, priorDetail) {})
+            val previousIdentity = checkNotNull(previous.verifiedDetailIdentity(context))
+            val archive = checkNotNull(HistorySourceReceiptArchive.capture(retained.summary))
+            val staleAggregate = priorDetail.toAggregate(car, computedAt = 10L)
+            db.aggregateDao().upsertChargeAggregate(staleAggregate)
+            val current = ChargeData(64, startDate = start, endDate = end,
+                source = "telemetry_mqtt", sourceInstanceId = "", qualityState = "incomplete")
+            val currentDetail = priorDetail.copy(startDate = start, sourceInstanceId = "",
+                sourceRecordId = null, qualityState = "incomplete")
+            val currentSummary = current.toSyncSummary(car)!!
+            val priorEvidence = checkNotNull(retained.summary.apiEvidence)
+            assertNull(persistVerifiedChargeDetail(db, store, context, currentDetail) {})
+            dao.upsertPreservingEvidence(listOf(currentSummary))
+            assertEquals(retained.summary, dao.get(car, 64))
+
+            for (foreign in listOf(current.copy(source = "teslamate_archive"),
+                current.copy(sourceInstanceId = "other-instance"),
+                current.copy(sourceRecordId = "another-record"),
+                current.copy(endDate = "2026-10-20T10:39:00.000001Z"))) {
+                val refreshed = RefetchedChargeSummary(priorEvidence, foreign.toSyncSummary(car)!!)
+                assertNull(persistVerifiedChargeDetail(db, store, context, currentDetail, refreshed) {})
+                assertEquals(retained.summary, dao.get(car, 64))
+                assertEquals(staleAggregate, db.aggregateDao().getChargeAggregate(car, 64))
+            }
+            val stale = RefetchedChargeSummary("stale eTag", currentSummary)
+            assertNull(persistVerifiedChargeDetail(db, store, context, currentDetail, stale) {})
+            assertEquals(retained.summary, dao.get(car, 64))
+
+            val accepted = RefetchedChargeSummary(priorEvidence, currentSummary)
+            var fences = 0
+            var cancelled = false
+            try {
+                persistVerifiedChargeDetail(db, store, context, currentDetail, accepted) {
+                    if (++fences == 2) throw CancellationException("scope changed during summary replacement")
+                }
+            } catch (_: CancellationException) {
+                cancelled = true
+            }
+            assertTrue(cancelled)
+            assertEquals(retained.summary, dao.get(car, 64))
+            assertEquals(staleAggregate, db.aggregateDao().getChargeAggregate(car, 64))
+            assertEquals(0, dao.archiveExists(archive.receiptId))
+            val recovered = checkNotNull(persistVerifiedChargeDetail(db, store, context, currentDetail, accepted) {})
+            val saved = checkNotNull(dao.get(car, 64))
+            assertTrue(saved.toRawAnalysisChargeData().sourceInstanceId.isNullOrBlank())
+            assertEquals("incomplete", saved.qualityState)
+            assertNull(saved.toAnalysisChargeData().address)
+            assertEquals(1, dao.archiveExists(archive.receiptId))
+            assertNull(db.aggregateDao().getChargeAggregate(car, 64))
+            assertEquals(priorDetail, store.readCharge(previousIdentity).detail)
+            assertNull(persistVerifiedChargeDetail(db, store, context, priorDetail) {})
+            assertEquals(3, recovered.receipt?.pointCount)
+            assertEquals(currentDetail, store.readCharge(checkNotNull(saved.verifiedDetailIdentity(context))).detail)
         } finally { db.close() }
     }
 

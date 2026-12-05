@@ -26,7 +26,7 @@ interface ChargeSummaryDao {
     suspend fun countDiagnosticEnergy(carId: Int): Int
 
 
-    /** Serialize read/merge/upsert without deleting older records or detail aggregates. */
+    /** Serialize summary refresh and preserve older raw receipts. */
     @Transaction
     suspend fun upsertPreservingEvidence(rows: List<ChargeSummary>) {
         persistChargeRowsWithoutEvidenceLoss(rows, ::getAnyForPersistence, ::upsert) { previous ->
@@ -34,6 +34,10 @@ interface ChargeSummaryDao {
             if (original != null) archivePrior(original)
         }
     }
+
+    /** An aggregate is a rebuildable projection keyed by number, rather than by source receipt. */
+    @Query("DELETE FROM charge_detail_aggregates WHERE carId = :carId AND chargeId = :chargeId")
+    suspend fun discardChargeAggregate(carId: Int, chargeId: Int)
 
     @Transaction
     suspend fun mergeDetail(carId: Int, detail: ChargeDetail, ensureCurrent: suspend () -> Unit): Boolean {
