@@ -343,11 +343,14 @@ func (s *telemetryService) attachDrivePowerEnergyContracts(ctx context.Context, 
 	if len(candidates) == 0 {
 		return
 	}
+	// Enforce the existing power-sample limit before transferring a route.
 	rows, err := s.store.pool.Query(ctx, `
 SELECT id, route_json
 FROM jourvolt_telemetry_sessions
 WHERE user_id=$1 AND vehicle_id=$2 AND id = ANY($3::text[])
-`, userID, vehicleID, ids)
+  AND CASE WHEN jsonb_typeof(route_json) = 'array'
+           THEN jsonb_array_length(route_json) <= $4 ELSE false END
+`, userID, vehicleID, ids, drivePowerMaxSamples)
 	if err != nil {
 		return
 	}
