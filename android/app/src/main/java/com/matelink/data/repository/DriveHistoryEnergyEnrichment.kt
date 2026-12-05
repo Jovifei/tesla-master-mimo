@@ -3,6 +3,7 @@ package com.matelink.data.repository
 import androidx.room.withTransaction
 import com.matelink.data.api.models.DriveDetail
 import com.matelink.data.api.models.forDriveEnergyResolution
+import com.matelink.data.api.models.verifiedCoveredNetEnergy
 import com.matelink.data.local.HistoryConnectionSource
 import com.matelink.data.local.StatsDatabase
 import com.matelink.data.local.entity.DriveSummary
@@ -60,7 +61,8 @@ private suspend fun qualifiedSummaryEnergy(detail: DriveDetail) = withContext(Di
         it.netEnergy?.quality == "unknown" && it.netEnergy?.reason == "local_detail_scope_or_window_mismatch"
     })
     val resolved = cleanDetail.resolveDriveEnergy().takeIf {
-        it.estimate.energyKwh != null && it.estimate.source != DriveEnergySource.UNAVAILABLE
+        (it.estimate.energyKwh != null && it.estimate.source != DriveEnergySource.UNAVAILABLE) ||
+            detail.verifiedCoveredNetEnergy() != null
     } ?: return@withContext null
     // The resolver has validated a supplied contract. A new local integral in
     // the background still requires the complete power window.
@@ -112,7 +114,8 @@ internal suspend fun enrichDriveHistoryEnergy(
                     startDate = detail.startDate, endDate = detail.endDate, source = detail.source,
                     sourceInstanceId = detail.sourceInstanceId, sourceId = detail.sourceId,
                     sourceRecordId = detail.sourceRecordId, energyConsumedNet = null,
-                    consumptionNet = null, energyContract = null)
+                    consumptionNet = null, energyContract = null,
+                    coveredNetEnergy = detail.verifiedCoveredNetEnergy())
                 val resolved = latest.withResolvedDriveEnergy(summaryDetail, energy)
                 ensureCandidate()
                 dao.upsert(latest.copy(
@@ -127,7 +130,7 @@ internal suspend fun enrichDriveHistoryEnergy(
         val summaryDetail = row.toAnalysisDriveData().asCachedDetail()
         val summaryEnergy = qualifiedSummaryEnergy(summaryDetail)
         ensureCandidate()
-        if (summaryEnergy != null && mergeEnergySummary(summaryDetail, summaryEnergy)) {
+        if (summaryEnergy != null && summaryEnergy.estimate.energyKwh != null && mergeEnergySummary(summaryDetail, summaryEnergy)) {
             synchronized(attempted) { attempted[key] = Any() }
             continue
         }

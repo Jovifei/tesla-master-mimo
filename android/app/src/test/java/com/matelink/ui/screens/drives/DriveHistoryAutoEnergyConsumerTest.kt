@@ -13,6 +13,7 @@ import com.matelink.data.api.models.DriveOdometerDetails
 import com.matelink.data.api.models.DrivePosition
 import com.matelink.data.api.models.EnergyContract
 import com.matelink.data.api.models.EnergyMetric
+import com.matelink.data.api.models.verifiedCoveredNetEnergy
 import com.matelink.data.repository.HistoryDetailRepository
 import com.matelink.data.repository.HistoryDetailCodec
 import com.matelink.data.repository.HistoryDetailIdentity
@@ -34,6 +35,8 @@ import com.matelink.domain.analytics.HistorySummaryEvidenceCodec
 import com.matelink.domain.analytics.asCachedDetail
 import com.matelink.domain.analytics.resolveDriveEnergy
 import com.matelink.domain.analytics.toAnalysisDriveData
+import com.matelink.domain.analytics.toRawAnalysisDriveData
+import com.squareup.moshi.Moshi
 import java.io.File
 import java.lang.reflect.Proxy
 import java.time.Clock
@@ -253,6 +256,160 @@ class DriveHistoryAutoEnergyConsumerTest {
             f.close()
             Dispatchers.resetMain()
         }
+    }
+
+    @Test fun firstHistoryLoadPublishesCoveredEnergyAndRetainsItAcrossSparseRefreshAndReopen() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val f = HistoryResourceFixture(File(temp.root, "automatic-covered-energy.db"))
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var page: DrivesViewModel? = null
+        try {
+            f.initialize(cloud = true)
+            val row = drive(66, "telemetry_mqtt").copy(energyContract = EnergyContract(netEnergy = EnergyMetric(
+                source = "telemetry_mqtt", reason = "no_verified_driving_net_energy")))
+            val car = f.localId(1)
+            val dao = f.db.driveSummaryDao()
+            var listRow = row
+            var includeSubset = true
+            fun listReceipt() = HistorySummaryEvidenceCodec.sourceJson(listRow.toSyncSummary(car)!!.apiEvidence)!!
+            fun rawSourceFields(receipt: String?) = Moshi.Builder().build().adapter(Map::class.java)
+                .fromJson(requireNotNull(receipt))!!.filterKeys { it != "_matelink_received_temperature_unit" }
+            val subset = """{"value_kwh":-0.125,"unit":"kWh","source":"${row.source}",
+                "method":"pack_power_integral","measurement_point":"battery_terminal",
+                "start_date":"${row.startDate}","end_date":"${row.endDate}",
+                "coverage_seconds":10.0,"coverage_ratio":0.5}""".trimIndent()
+            f.onRequest = { if (it.endsWith("/drives/66")) { entered.complete(Unit); release.await() } }
+            f.detailResponse = { path -> when {
+                path.endsWith("/history-context") -> """{"data":{"capability_version":1,"car_id":1,"vehicle_uid":"synthetic-vehicle-1"}}"""
+                path.endsWith("/drives") -> """{"data":{"units":{"unit_of_length":"km"},"drives":[${listReceipt()}]}}"""
+                path.endsWith("/drives/66") -> response(row, "null").replace("\"drive_details\":",
+                    "\"energy_contract\":{\"version\":1,\"net_energy\":{\"source\":\"${row.source}\",\"reason\":\"no_verified_driving_net_energy\"}}," +
+                        (if (includeSubset) "\"covered_net_energy\":$subset," else "") + "\"drive_details\":")
+                else -> null
+            } }
+            assertNull(dao.get(car, row.driveId))
+            val vm = createPage(f)
+            page = vm
+            vm.setCarId(1)
+            withTimeout(10_000) { entered.await() }
+            assertEquals(row.driveId, vm.uiState.value.drives.single().driveId)
+            assertNull(vm.uiState.value.drives.single().verifiedCoveredNetEnergy())
+            release.complete(Unit)
+            awaitLatestHistoryLoad(vm)
+            currentEnergyJob(vm).join()
+            val saved = requireNotNull(dao.get(car, row.driveId))
+            assertNotNull("automatic detail must retain the verified fragment", saved.toAnalysisDriveData().verifiedCoveredNetEnergy())
+            val state = withTimeout(10_000) { vm.uiState.first { it.drives.singleOrNull()?.verifiedCoveredNetEnergy() != null } }
+            val displayed = state.drives.single()
+            assertEquals(-0.125, displayed.verifiedCoveredNetEnergy()!!.valueKwh!!, 0.0)
+            val whole = displayed.historyEnergy(state.driveMetrics[row.driveId])
+            assertNull(whole.energyKwh)
+            assertNull(driveHistoryEfficiencyText(whole))
+            val matching = checkNotNull(state.driveMetrics[row.driveId])
+            assertEquals(-0.125, displayed.historySampledEnergyKwh(matching)!!, 0.0)
+            assertNull(displayed.historySampledEnergyKwh(null))
+            assertNull(displayed.historySampledEnergyKwh(matching.copy(sampledEnergyKwh = null)))
+            assertNull(displayed.historySampledEnergyKwh(matching.copy(endDate = matching.startDate)))
+            assertNull(saved.energyConsumed)
+            assertNull(saved.efficiency)
+            assertNull(dao.sumEnergyConsumed(car))
+            assertEquals(rawSourceFields(listReceipt()), rawSourceFields(HistorySummaryEvidenceCodec.sourceJson(saved.apiEvidence)))
+            assertNull(saved.toRawAnalysisDriveData().coveredNetEnergy)
+            assertEquals(1, f.calls.count { it.endsWith("/drives/66") })
+
+            listRow = row.copy(startAddress = "sparse-list-refresh")
+            includeSubset = false
+            vm.refresh()
+            withTimeout(10_000) { vm.uiState.first { it.drives.singleOrNull()?.startAddress == listRow.startAddress } }
+            awaitLatestHistoryLoad(vm)
+            currentEnergyJob(vm).join()
+            assertEquals(-0.125, vm.uiState.value.drives.single().verifiedCoveredNetEnergy()!!.valueKwh!!, 0.0)
+            val refreshed = dao.get(car, row.driveId)!!
+            assertEquals(rawSourceFields(listReceipt()), rawSourceFields(HistorySummaryEvidenceCodec.sourceJson(refreshed.apiEvidence)))
+            assertNull(refreshed.toRawAnalysisDriveData().coveredNetEnergy)
+
+            vm.viewModelScope.coroutineContext[Job]!!.cancelAndJoin()
+            page = null
+            f.reopen()
+            f.status = { if (it.endsWith("/drives")) 503 else 200 }
+            val reopened = createPage(f)
+            page = reopened
+            reopened.setCarId(1)
+            val restored = withTimeout(10_000) { reopened.uiState.first { it.drives.singleOrNull()?.verifiedCoveredNetEnergy() != null } }
+            assertEquals(-0.125, restored.drives.single().verifiedCoveredNetEnergy()!!.valueKwh!!, 0.0)
+            assertNull(restored.driveMetrics[row.driveId]?.energyKwh)
+            assertNull(f.db.driveSummaryDao().sumEnergyConsumed(car))
+        } finally {
+            release.complete(Unit)
+            page?.viewModelScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+            f.close()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun automaticCoveredEnergyRejectsWrongWindowRecordAndExplicitRevocation() = runBlocking {
+        val f = HistoryResourceFixture(File(temp.root, "automatic-covered-energy-rejected.db"))
+        try {
+            f.initialize(cloud = true)
+            val car = f.localId(1)
+            f.detailResponse = { path -> if (path.endsWith("/history-context"))
+                """{"data":{"capability_version":1,"car_id":1,"vehicle_uid":"synthetic-vehicle-1"}}""" else null }
+            val history = UnifiedHistoryRepository(f.apiRepo, f.vehicleContexts, f.db.driveSummaryDao(), f.db.chargeSummaryDao())
+            val proof = (history.resolveContext(1) as ApiResult.Success).data
+            assertTrue(proof.remoteAuthorized)
+            for (id in 67..69) {
+                val input = drive(id, "telemetry_mqtt")
+                val row = input.toSyncSummary(car)!!
+                f.db.driveSummaryDao().upsert(row)
+                val end = if (id == 67) Instant.parse(input.endDate).plusSeconds(1).toString() else input.endDate
+                val subset = """{"value_kwh":0.25,"unit":"kWh","source":"${input.source}",
+                    "method":"pack_power_integral","measurement_point":"battery_terminal",
+                    "start_date":"${input.startDate}","end_date":"$end","coverage_seconds":10.0,"coverage_ratio":0.5}""".trimIndent()
+                val contract = if (id == 69) "\"energy_contract\":{\"version\":1,\"net_energy\":{\"source\":\"${input.source}\",\"quality\":\"unknown\",\"reason\":\"counter_reset\"}}," else ""
+                f.detailResponse = { path -> if (path.endsWith("/drives/$id")) response(input, "null")
+                    .replace("\"drive_details\":", "$contract\"covered_net_energy\":$subset,\"drive_details\":")
+                    .let { if (id == 68) it.replace("\"source_id\":\"${input.sourceId}\"", "\"source_id\":\"different-record\"") else it }
+                    else null }
+                enrichDriveHistoryEnergy(proof, listOf(row), f.apiRepo, f.db,
+                    HistoryDetailRepository(f.db.historyDetailDao()), mutableMapOf()) {
+                    if (!history.isContextCurrent(proof)) throw CancellationException("scope changed")
+                }
+                val saved = f.db.driveSummaryDao().get(car, id)!!
+                assertNull("unqualified fragment $id must not be adopted", saved.toAnalysisDriveData().verifiedCoveredNetEnergy())
+                assertNull(saved.energyConsumed)
+                assertEquals(row.apiEvidence, saved.apiEvidence)
+                assertEquals(1, f.calls.count { it.endsWith("/drives/$id") })
+            }
+        } finally { f.close() }
+    }
+
+    @Test fun coveredSummaryDoesNotHideStrongerCachedWholeEnergy() = runBlocking {
+        val f = HistoryResourceFixture(File(temp.root, "covered-to-whole-energy.db"))
+        try {
+            f.initialize()
+            val car = f.localId(1)
+            val input = drive(70, "telemetry_mqtt").let { it.copy(coveredNetEnergy = EnergyMetric(
+                valueKwh = 0.1, source = it.source, method = "pack_power_integral", measurementPoint = "battery_terminal",
+                startDate = it.startDate, endDate = it.endDate, coverageSeconds = 10.0, coverageRatio = 0.5)) }
+            val row = input.toSyncSummary(car)!!
+            val dao = f.db.driveSummaryDao()
+            dao.upsert(row)
+            val history = UnifiedHistoryRepository(f.apiRepo, f.vehicleContexts, dao, f.db.chargeSummaryDao())
+            val proof = (history.resolveContext(1) as ApiResult.Success).data
+            val store = HistoryDetailRepository(f.db.historyDetailDao())
+            val full = detail(input).copy(coveredNetEnergy = null, energyContract = EnergyContract(netEnergy = EnergyMetric(
+                valueKwh = 0.4, method = "api_reported_net", measurementPoint = "reported_net", quality = "reported",
+                source = input.source, startDate = input.startDate, endDate = input.endDate)))
+            assertTrue(store.saveDrive(row.verifiedDetailIdentity(proof.context)!!, full) is HistoryDetailWriteResult.Stored)
+            enrichDriveHistoryEnergy(proof, listOf(row), f.apiRepo, f.db, store, mutableMapOf()) {
+                if (!history.isContextCurrent(proof)) throw CancellationException("scope changed")
+            }
+            val restored = dao.get(car, input.driveId)!!.toAnalysisDriveData()
+            assertEquals(0.4, restored.netEnergyKwh ?: Double.NaN, 1e-9)
+            assertNull(restored.verifiedCoveredNetEnergy())
+            assertTrue(f.calls.none { it.endsWith("/drives/70") })
+        } finally { f.close() }
     }
 
     @Test fun cachedSameIdentityPointsAreRecomputedWithoutNetwork() = runBlocking {

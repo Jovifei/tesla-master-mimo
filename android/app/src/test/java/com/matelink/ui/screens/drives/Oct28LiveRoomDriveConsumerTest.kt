@@ -626,6 +626,51 @@ class Oct28LiveRoomDriveConsumerTest {
 
     @Test
     @Config(shadows = [Oct28GatedAmapReverseShadow::class])
+    fun placeholderAndStreetAddressesPublishResolvedPlacesAndSurviveRefresh() = runBlocking {
+        withGatedGeocoding("oct28-geocode-placeholder-street.db",
+            startAddress = "未知起点", endAddress = "人民路") { fixture, page, localCarId, remote, gate ->
+            gate.complete(Unit)
+            awaitInitialLoad(page)
+            awaitAddressEnrichment(page)
+            val filled = withTimeout(10_000) {
+                page.uiState.first { state -> state.drives.singleOrNull()?.let {
+                    it.startAddress == "Older geocoded origin A" && it.endAddress == "Older geocoded destination A"
+                } == true }
+            }.drives.single()
+            assertEquals("Older geocoded origin A", filled.startAddress)
+            assertEquals("Older geocoded destination A", filled.endAddress)
+
+            val row = requireNotNull(fixture.db.driveSummaryDao().get(localCarId, remote.driveId))
+            fixture.db.driveSummaryDao().upsert(row.copy(qualityReason = "synthetic-observer-tick"))
+            val observed = withTimeout(10_000) {
+                page.uiState.first { it.drives.singleOrNull()?.qualityReason == "synthetic-observer-tick" }
+            }.drives.single()
+            assertEquals(filled.startAddress, observed.startAddress)
+            assertEquals(filled.endAddress, observed.endAddress)
+
+            page.refreshForForeground()
+            awaitInitialLoad(page)
+            awaitAddressEnrichment(page)
+            val refreshed = page.uiState.value.drives.single()
+            assertEquals(filled.startAddress, refreshed.startAddress)
+            assertEquals(filled.endAddress, refreshed.endAddress)
+
+            Oct28GatedAmapReverseShadow.lookup = { _, _ -> null }
+            val correction = remote.copy(startAddress = "用户修正社区", endLatitude = 32.3, endLongitude = 122.5)
+            fixture.db.driveSummaryDao().upsert(requireNotNull(correction.toSyncSummary(localCarId)))
+            val corrected = withTimeout(10_000) {
+                page.uiState.first { state -> state.drives.singleOrNull()?.let {
+                    it.startAddress == correction.startAddress && it.endLatitude == correction.endLatitude &&
+                        it.endLongitude == correction.endLongitude
+                } == true }
+            }.drives.single()
+            assertEquals("用户修正社区", corrected.startAddress)
+            assertEquals("人民路", corrected.endAddress)
+        }
+    }
+
+    @Test
+    @Config(shadows = [Oct28GatedAmapReverseShadow::class])
     fun lateAddressCannotCrossVehicle() = runBlocking {
         withGatedGeocoding("oct28-geocode-car-switch.db") { fixture, page, _, remote, gate ->
             val previous = currentAddressJob(page)
@@ -889,6 +934,8 @@ class Oct28LiveRoomDriveConsumerTest {
     private suspend fun withGatedGeocoding(
         databaseName: String,
         cloud: Boolean = false,
+        startAddress: String? = null,
+        endAddress: String? = null,
         body: suspend (HistoryResourceFixture, DrivesViewModel, Int, DriveData, CompletableDeferred<Unit>) -> Unit
     ) {
         Dispatchers.setMain(UnconfinedTestDispatcher())
@@ -900,7 +947,7 @@ class Oct28LiveRoomDriveConsumerTest {
             fixture.initialize(cloud = cloud)
             val localCarId = fixture.localId(1)
             val remote = drive(BASE_ID, "2026-10-28", 8, 2.0).copy(
-                startAddress = null, endAddress = null,
+                startAddress = startAddress, endAddress = endAddress,
                 startLatitude = 31.2, startLongitude = 121.4, endLatitude = 31.3, endLongitude = 121.5)
             fixture.db.driveSummaryDao().upsertAll(listOf(requireNotNull(remote.toSyncSummary(localCarId))))
             fixture.detailResponse = { path -> when {

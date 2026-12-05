@@ -11,6 +11,7 @@ import com.matelink.data.local.VehicleContext
 import com.matelink.data.local.completionScopeKey
 import com.matelink.data.api.models.DriveData
 import com.matelink.data.api.models.ChargeData
+import com.matelink.data.api.models.ChargeDetail
 import com.matelink.data.local.dao.ChargeSummaryDao
 import com.matelink.data.local.dao.DriveSummaryDao
 import com.matelink.data.local.dao.AggregateDao
@@ -34,7 +35,10 @@ import com.matelink.data.repository.historyFailureDiagnostic
 import com.matelink.data.repository.safeApiException
 import com.matelink.data.repository.HistoryDetailRepository
 import com.matelink.data.repository.HistoryDetailPointSaveRejected
+import com.matelink.data.repository.RefetchedChargeSummary
+import com.matelink.data.repository.canRefetchNativeChargeSummary
 import com.matelink.data.repository.persistVerifiedChargeDetail
+import com.matelink.data.repository.verifiedDetailIdentity
 import com.matelink.data.repository.persistVerifiedDriveDetail
 import com.matelink.data.repository.GeocodingRepository
 import com.matelink.data.repository.TeslamateRepository
@@ -438,10 +442,13 @@ class SyncRepository @Inject constructor(
                             chargeSummaryDao.mergeDetail(historyCarId, result.data) {
                                 requireIdentity(scope, historyCarId, remoteApiCarId)
                             }
-                        } else persistVerifiedChargeDetail(statsDatabase, historyDetailStore,
-                            context, result.data) {
-                            requireIdentity(scope, historyCarId, remoteApiCarId)
-                        } != null
+                        } else {
+                            val fresh = refetchNativeChargeSummary(summary, result.data, context, scope, budget)
+                            persistVerifiedChargeDetail(statsDatabase, historyDetailStore,
+                                context, result.data, fresh) {
+                                requireIdentity(scope, historyCarId, remoteApiCarId)
+                            } != null
+                        }
                     } catch (e: CancellationException) { throw e }
                     catch (_: HistoryDetailPointSaveRejected) {
                         return ApiResult.Error("charge_detail_points_not_saved",
@@ -471,6 +478,29 @@ class SyncRepository @Inject constructor(
         }
         return null
     }
+    private suspend fun refetchNativeChargeSummary(
+        summary: ChargeSummary, detail: ChargeDetail, context: VehicleContext,
+        scope: HistoryReadScope, budget: DriveDetailRequestBudget
+    ): RefetchedChargeSummary? {
+        val proof = summary.verifiedDetailIdentity(context) ?: return null
+        if (!proof.canRefetchNativeChargeSummary(context, detail)) return null
+        val previous = summary.apiEvidence ?: return null
+        val start = parseIsoInstant(detail.startDate) ?: return null
+        if (!budget.consume()) return null
+        requireIdentity(scope, context.localHistoryCarId, context.remoteApiCarId)
+        val response = teslamateRepository.getCharges(context.remoteApiCarId, start.toString(),
+            start.plusMillis(1).toString(), show = 8, requiredCloudMode = true)
+        requireIdentity(scope, context.localHistoryCarId, context.remoteApiCarId)
+        val candidate = (response as? ApiResult.Success)?.data
+            ?.singleOrNull { it.chargeId == detail.chargeId }
+        if (candidate == null) {
+            Log.w("HistorySync", "stage=charge_summary_refetch result=record_unavailable")
+            return null
+        }
+        val saved = candidate.toSyncSummary(context.localHistoryCarId) ?: return null
+        return RefetchedChargeSummary(previous, saved)
+    }
+
     private suspend fun enqueueGeocoding(carId: Int) {
         try {
             if (!geocodingRepository.isExternalAllowed()) return
