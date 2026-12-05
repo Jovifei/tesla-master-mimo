@@ -28,8 +28,10 @@ export TZ=Asia/Shanghai
 # on a demonstrated 429 and keep every attempt log. Do not change repository,
 # TLS, dependencies, compiler switches, or tests between attempts.
 status=1
+attempt_started="$root/android-evidence/.gradle-attempt-started"
 for attempt in 1 2 3; do
   echo "full-gradle-attempt=$attempt" >> "$root/android-evidence/ATTEMPTS.txt"
+  touch "$attempt_started"
   set +e
   bash ./gradlew :app:testDebugUnitTest :app:testReleaseUnitTest :app:lintDebug :app:lintRelease :app:assembleDebug :app:assembleRelease \
     --no-daemon --continue --max-workers=1 \
@@ -43,8 +45,9 @@ for attempt in 1 2 3; do
   set -e
   cp "$root/android-evidence/gradle-attempt-$attempt.log" "$root/android-evidence/gradle.log"
   if [[ "$status" == 0 ]]; then break; fi
-  if [[ "$attempt" -lt 3 ]] && grep -Eq '(Received status code 429|Too Many Requests|HTTP 429)' "$root/android-evidence/gradle.log"; then
-    echo "dependency_rate_limited_429 attempt=$attempt" >> "$root/android-evidence/ATTEMPTS.txt"
+  if [[ "$attempt" -lt 3 ]] && reason="$(python3 "$root/tools/energy-stage/android_dependency_retry.py" \
+    "$attempt_started" "$root/android-evidence/gradle.log" app/build/test-results)"; then
+    echo "dependency_rate_limited_429 attempt=$attempt $reason" >> "$root/android-evidence/ATTEMPTS.txt"
     sleep "$((attempt * 20))"
     continue
   fi

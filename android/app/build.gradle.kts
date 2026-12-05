@@ -175,6 +175,13 @@ hilt {
     enableAggregatingTask = false
 }
 
+tasks.withType<Test>().configureEach {
+    // Robolectric resolves Android SDK jars separately from Gradle's Maven repositories.
+    val repository = providers.systemProperty("robolectric.dependency.repo.url")
+        .getOrElse("https://repo.maven.apache.org/maven2")
+    systemProperty("robolectric.dependency.repo.url", repository)
+}
+
 // Production App Link guard: a Release build must carry explicitly provided
 // JourVolt API / App Link configuration. Silent fallbacks (api.jourvolt.com /
 // auth.jourvolt.com) must never reach a signed package, so a Release task graph
