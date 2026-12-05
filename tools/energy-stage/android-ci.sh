@@ -19,6 +19,11 @@ after='\n'.join(line for line in before.decode().splitlines() if line.split('=',
 p.write_text(after)
 Path('../android-evidence/CI_ENV_TRANSFORM.txt').write_text('disposable checkout only; remove workstation Gradle proxy keys\nsource_sha256='+hashlib.sha256(before).hexdigest()+'\nci_sha256='+hashlib.sha256(after.encode()).hexdigest()+'\n')
 PY
+# Provision the verified SDK once, before the competing JVM test downloads.
+robolectric_repo="$RUNNER_TEMP/matelink-robolectric-maven"
+bash "$root/tools/energy-stage/prepare-robolectric-sdk.sh" "$robolectric_repo" 2>&1 | tee "$root/android-evidence/robolectric-sdk.txt"
+export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }-Dmaven.repo.local=$robolectric_repo"
+
 free -m > "$root/android-evidence/RUNNER_MEMORY.txt"
 # Existing date-format tests assert China-local presentation; make the runner explicit.
 # This only affects disposable CI and does not change the owner's timezone.
