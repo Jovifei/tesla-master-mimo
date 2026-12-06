@@ -490,6 +490,26 @@ describe('MateLink API transport', () => {
     })
   })
 
+  it.each([
+    [true, true], [false, false], [null, null], [undefined, null], ['true', null], [1, null], [0, null],
+  ])('preserves the installed software and tri-state update flag %s', async (flag, expected) => {
+    const { api } = await modules()
+    mocks.request.mockResolvedValue({ statusCode: 200, data: { data: { status: { car_versions: {
+      version: '2026.44.3', update_available: flag,
+      software_update: { status: 'downloading', download_percent: 42, install_percent: 0 },
+    } } } }, header: {} })
+    await expect(api.matelinkApi.getCarStatus(11)).resolves.toMatchObject({
+      softwareVersion: '2026.44.3', updateAvailable: expected,
+      softwareUpdate: { status: 'downloading', downloadPercent: 42, installPercent: 0 },
+    })
+  })
+
+  it.each([null, { version: ' ', update_available: 'false' }, { version: 42, update_available: {} }])('keeps absent or malformed software values unknown: %s', async versions => {
+    const { api } = await modules()
+    mocks.request.mockResolvedValue({ statusCode: 200, data: { data: { status: { car_versions: versions } } }, header: {} })
+    await expect(api.matelinkApi.getCarStatus(11)).resolves.toMatchObject({ softwareVersion: null, updateAvailable: null })
+  })
+
   it('preserves canonical source record identity in normalizeDrive and normalizeCharge', async () => {
     const { api } = await modules()
     const drive = api.normalizeDrive({

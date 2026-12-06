@@ -124,6 +124,8 @@ export type CarStatus = {
   valetMode?: boolean | null
   speedLimitMode?: { active?: boolean | null; currentLimitKmh?: number | null; pinCodeRequired?: boolean | null } | null
   mediaInfo?: { mediaState?: string | null; title?: string | null; artist?: string | null; album?: string | null } | null
+  softwareVersion?: string | null
+  updateAvailable?: boolean | null
   softwareUpdate?: { status?: string | null; downloadPercent?: number | null; installPercent?: number | null; expectedDurationSec?: number | null } | null
   driverTempSetting?: number | null
   passengerTempSetting?: number | null
@@ -170,7 +172,7 @@ export type RawCarStatus = {
       install_percent?: number | null
       expected_duration_sec?: number | null
     } | null
-  }
+  } | null
   battery_details?: {
     battery_level?: number | null
     rated_battery_range?: number | null
