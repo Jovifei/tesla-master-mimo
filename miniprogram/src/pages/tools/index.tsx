@@ -20,7 +20,11 @@ import type { SoftwareUpdate } from '../../services/analysis_types'
 import { readAppSession } from '../../services/session'
 import { useSessionRecoveryReload } from '../../services/use_session_recovery'
 import { carSelectionStorageKey, type Car, type CarStatus, type Charge, type ClimateSample, type Drive } from '../../services/types'
-import { readTpmsCache } from '../../services/tpms_cache'
+import { observeTpmsCache, readTpmsCache } from '../../services/tpms_cache'
+import { readCarsCache } from '../../services/cars_cache'
+import { displayVehicleStatus, mergeVehicleStatus, previousStatusNotice, readVehicleCache, writeVehicleCache } from '../../services/vehicle_cache'
+import { mergeLastObservations, readLastObservations, requestLastObservations } from '../../services/last_observations'
+import type { LastObservation } from '../../domain/last_observations'
 import { readTpmsProfile } from '../../services/tpms_profile'
 import { canStoreCache, localStorageUsage } from '../../services/cache_budget'
 import { annualReport, historyCsv, historyJson, reportPdf } from '../../domain/reports'
@@ -98,6 +102,8 @@ export default function ToolsPage() {
   const [temperatureInsideSampleIndex, setTemperatureInsideSampleIndex] = useState(0)
   const [climateSamples, setClimateSamples] = useState<Partial<Record<7 | 30, ClimateSample[]>>>({})
   const [temperatureFaults, setTemperatureFaults] = useState<{ status?: string; drives?: string; 7?: string; 30?: string }>({})
+  const [statusCached, setStatusCached] = useState(false)
+  const [lastLocation, setLastLocation] = useState<LastObservation | undefined>()
   const [showAboutHistory, setShowAboutHistory] = useState(false)
   const [zoom, setZoom] = useState(1), [pan, setPan] = useState({ x: 0, y: 0 })
   const [previewOpen, setPreviewOpen] = useState({ doors: false, frunk: false, port: false })
@@ -117,7 +123,7 @@ export default function ToolsPage() {
     let beforeScope: string | null = null
     try { beforeScope = scopeKey() } catch { /* An invalid origin cannot own the old display. */ }
     if (owner.current && owner.current !== beforeScope) { setTariff(blankTariff()); nextPage = 1 }
-    if (nextPage === 1) { setStatus(null); setDrives([]); setCharges([]); setUpdates([]); setUpdatesHasMore(false); setCar(null); setHistoricPosition(null); setHistoricReason(null); setClimateSamples({}); setTemperatureFaults({}) }
+    if (nextPage === 1) { setStatus(null); setStatusCached(false); setLastLocation(undefined); setDrives([]); setCharges([]); setUpdates([]); setUpdatesHasMore(false); setCar(null); setHistoricPosition(null); setHistoricReason(null); setClimateSamples({}); setTemperatureFaults({}) }
     if (nextPage === 1) { setUpdatesLoaded(false); setSoftwareFaults({}); setSoftwareLoading({ status: false, history: false }); setHistoryCoverage({}); setHistoryFaults({}) }
     setLoading(true)
     await ensureWechatSession()
@@ -136,32 +142,54 @@ export default function ToolsPage() {
         setLoading(false); return
       }
       const valid = () => { try { return epoch.current === operation && scopeKey() === scope } catch { return false } }
+      const session = readAppSession(Taro)!, preferred = Taro.getStorageSync(carSelectionStorageKey(session.userId))
+      if (!session.userId) throw new Error('请先在更多中完成特斯拉账号登录')
+      const user = session.userId
+      const origin = getApiOrigin()
+      const restore = (selected: Car) => {
+        setCar(selected)
+        const savedStatus = readVehicleCache(Taro, user, origin, selected.stableId)
+        setStatus(savedStatus); setStatusCached(Boolean(savedStatus))
+        const saved = readLastObservations(Taro, selected, user, origin)
+        const prior = car?.stableId === selected.stableId && beforeScope === scope && lastLocation ? { car_id: selected.id, fields: { location: lastLocation } } : null
+        setLastLocation(saved ? mergeLastObservations(prior, saved).fields.location : prior?.fields.location)
+      }
+      const cachedCars = readCarsCache(Taro, user, origin), cachedCar = cachedCars.find(item => item.stableId === preferred) || cachedCars[0]
+      if (cachedCar && ['temperature', 'location', 'tpms', 'tpmsSettings', 'sentry'].includes(kind)) restore(cachedCar)
       const cars = await matelinkApi.getCars()
       if (!valid()) return
-      const session = readAppSession(Taro)!, preferred = Taro.getStorageSync(carSelectionStorageKey(session.userId))
       const selected = cars.find(item => item.stableId === preferred) || cars[0]
       if (!selected) throw new Error('当前账号暂无车辆')
       setCar(selected)
-      const selectedCurrent = () => {
+      const vehicleCurrent = () => {
         try { return valid() && Taro.getStorageSync(carSelectionStorageKey(session.userId)) === preferred } catch { return false }
       }
+      const publishStatus = (response: CarStatus) => {
+        if (!vehicleCurrent()) return
+        const previous = car?.stableId === selected.stableId && beforeScope === scope ? status : readVehicleCache(Taro, user, origin, selected.stableId)
+        const value = mergeVehicleStatus(previous, response)
+        setStatus(value); setStatusCached(false)
+        writeVehicleCache(Taro, user, origin, selected.stableId, value)
+        if (value.tpms) observeTpmsCache(Taro, user, origin, selected.stableId, value.tpms)
+      }
+      if (['temperature', 'location', 'tpms', 'tpmsSettings', 'sentry'].includes(kind)) restore(selected)
       if (kind === 'updates') {
         if (nextPage > 1 && car?.stableId !== selected.stableId) { nextPage = 1; setStatus(null); setUpdates([]); setUpdatesLoaded(false); setUpdatesHasMore(false) }
         const readSoftwareStatus = nextPage === 1 || softwareLoading.status
         setSoftwareFaults(current => nextPage === 1 ? {} : { ...current, history: undefined })
         setSoftwareLoading({ status: readSoftwareStatus, history: true })
         const fail = (lane: 'status' | 'history', reason: unknown) => {
-          if (selectedCurrent()) setSoftwareFaults(current => ({ ...current, [lane]: reason instanceof ApiError ? reason.message : '读取失败，请重试' }))
+          if (vehicleCurrent()) setSoftwareFaults(current => ({ ...current, [lane]: reason instanceof ApiError ? reason.message : '读取失败，请重试' }))
         }
         await Promise.allSettled([
           ...(readSoftwareStatus ? [matelinkApi.getCarStatus(selected.id, selected)
-            .then(result => { if (selectedCurrent()) setStatus(result) })
+            .then(result => { if (vehicleCurrent()) setStatus(result) })
             .catch(reason => fail('status', reason))
-            .finally(() => { if (selectedCurrent()) setSoftwareLoading(current => ({ ...current, status: false })) })] : []),
-          analysisApi.getUpdates(selected, nextPage, { isCurrent: selectedCurrent })
-            .then(result => { if (selectedCurrent()) { setUpdates(result.items); setPage(nextPage); setUpdatesHasMore(result.hasMore); setUpdatesLoaded(true) } })
+            .finally(() => { if (vehicleCurrent()) setSoftwareLoading(current => ({ ...current, status: false })) })] : []),
+          analysisApi.getUpdates(selected, nextPage, { isCurrent: vehicleCurrent })
+            .then(result => { if (vehicleCurrent()) { setUpdates(result.items); setPage(nextPage); setUpdatesHasMore(result.hasMore); setUpdatesLoaded(true) } })
             .catch(reason => fail('history', reason))
-            .finally(() => { if (selectedCurrent()) setSoftwareLoading(current => ({ ...current, history: false })) }),
+            .finally(() => { if (vehicleCurrent()) setSoftwareLoading(current => ({ ...current, history: false })) }),
         ])
       } else if (kind === 'temperature') {
         const temperatureCurrent = () => {
@@ -174,16 +202,21 @@ export default function ToolsPage() {
         }
         // Each result is published independently so a slow or failed snapshot cannot hide history.
         await Promise.allSettled([
-          matelinkApi.getCarStatus(selected.id, selected).then(result => { if (temperatureCurrent()) setStatus(result) }).catch(reason => fail('status', reason)),
+          matelinkApi.getCarSnapshot(selected.id, selected).then(publishStatus).catch(reason => fail('status', reason)),
           analysisApi.getHistory(selected, 'drives', { isCurrent: temperatureCurrent }).then(result => { if (temperatureCurrent()) setDrives(result.items) }).catch(reason => fail('drives', reason)),
           ...([7, 30] as const).map(days => matelinkApi.getClimateHistory(selected.id, days, selected)
             .then(result => { if (temperatureCurrent()) setClimateSamples(current => ({ ...current, [days]: result.samples })) })
             .catch(reason => fail(days, reason))),
         ])
       } else if (['location', 'tpms', 'tpmsSettings', 'sentry'].includes(kind)) {
-        const result = await matelinkApi.getCarStatus(selected.id, selected)
-        if (!valid()) return
-        setStatus(result)
+        if (kind === 'location') void requestLastObservations(selected).then(result => {
+          if (vehicleCurrent()) setLastLocation(previous => mergeLastObservations({ car_id: selected.id, fields: previous ? { location: previous } : {} }, result).fields.location)
+        }).catch(reason => {
+          if (vehicleCurrent() && reason instanceof ApiError && [401, 403, 404].includes(reason.status ?? 0)) setLastLocation(undefined)
+        })
+        const result = await matelinkApi.getCarSnapshot(selected.id, selected)
+        if (!vehicleCurrent()) return
+        publishStatus(result)
         if (kind === 'tpms' || kind === 'temperature') {
           // TPMS: highway-factor evidence for the trend conclusion.
           // Temperature: drive records are the historical temperature
@@ -207,19 +240,19 @@ export default function ToolsPage() {
           } catch { /* dependent surfaces degrade to current-only data */ }
         }
       } else if (['countries', 'regions'].includes(kind)) {
-        const result = await analysisApi.getHistory(selected, 'drives', { isCurrent: selectedCurrent })
-        if (!selectedCurrent()) return
+        const result = await analysisApi.getHistory(selected, 'drives', { isCurrent: vehicleCurrent })
+        if (!vehicleCurrent()) return
         setDrives(result.items); setHistoryCoverage({ drives: result.complete })
       } else {
         await Promise.allSettled((['drives', 'charges'] as const).map(async lane => {
           try {
-            const result = await analysisApi.getHistory(selected, lane, { isCurrent: selectedCurrent })
-            if (!selectedCurrent()) return
+            const result = await analysisApi.getHistory(selected, lane, { isCurrent: vehicleCurrent })
+            if (!vehicleCurrent()) return
             if (lane === 'drives') setDrives(result.items as Drive[])
             else setCharges(result.items as Charge[])
             setHistoryCoverage(current => ({ ...current, [lane]: result.complete }))
           } catch (reason) {
-            if (selectedCurrent()) setHistoryFaults(current => ({ ...current, [lane]: reason instanceof ApiError ? reason.message : '读取失败，请重试' }))
+            if (vehicleCurrent()) setHistoryFaults(current => ({ ...current, [lane]: reason instanceof ApiError ? reason.message : '读取失败，请重试' }))
           }
         }))
       }
@@ -320,13 +353,18 @@ export default function ToolsPage() {
     } catch (reason) { if (valid()) setError(reason instanceof ApiError ? reason.message : '历史位置暂时无法读取') }
     finally { if (valid()) setLoading(false) }
   }
-  const coordinate = mapCoordinate(status?.location?.latitude, status?.location?.longitude)
+  const shownStatus = status ? displayVehicleStatus(status) : null
+  const historicalLocation = !status?.locationCleared && lastLocation && typeof lastLocation.value === 'object' && (!status || statusCached || status.missingFields?.includes('location')) ? lastLocation : undefined
+  const locationValue = status?.location ?? (historicalLocation && typeof historicalLocation.value === 'object' ? historicalLocation.value : null)
+  const coordinate = mapCoordinate(locationValue?.latitude, locationValue?.longitude)
+  const statusNotice = statusCached ? `上次状态报告 · ${status?.observedAt || '报告时间未提供'}；当前状态尚未刷新。` : previousStatusNotice(status)
   const historicCoordinate = mapCoordinate(historicPosition?.latitude, historicPosition?.longitude)
   const profileEpoch = epoch.current
   return <View className={`page tools-page subpage-page ${appearance.className}`}>
     <SubpageHeader title={titles[kind]} subtitle={car?.displayName || car?.name || (noFetch.has(kind) ? null : '所选车辆')} />
     {!noFetch.has(kind) ? <Button className="button button-secondary" loading={loading} onClick={() => { void load() }}>刷新数据</Button> : null}
     {error ? <Text className="error">{error}</Text> : null}
+    {statusNotice && ['temperature', 'location', 'tpms', 'tpmsSettings', 'sentry'].includes(kind) ? <Text className="metric-source">{statusNotice}</Text> : null}
     {kind === 'account' ? <AccountManagementPanel sessionUserId={session?.userId ?? null} /> : null}
     {kind === 'settings' ? <>
       <PresentationPreferences />
@@ -405,7 +443,7 @@ export default function ToolsPage() {
       <Button className="button button-secondary" onClick={() => { void Taro.setClipboardData({ data: 'https://github.com/Jovifei/tesla-master-mimo/issues' }) }}>复制问题反馈地址</Button>
     </View> : null}
 
-    {kind === 'location' ? coordinate ? <View className="card"><SectionHeading icon="map" title="车辆位置" /><Map onError={() => setError("地图暂时不可用，请检查微信权限后重试")} className="vehicle-map" latitude={coordinate.latitude} longitude={coordinate.longitude} scale={14} markers={[{ id: 1, ...coordinate, iconPath: '/assets/tabs/vehicle-selected.png', width: 24, height: 24, title: car?.displayName || '车辆位置' }]} /><Text className="metric-source">状态报告时间（非位置独立观测时间） · {status?.observedAt || '未提供'}</Text><Text className="muted">地图使用一次转换后的坐标；位置仅在线显示，不写入本机历史缓存。</Text><Button className="button button-secondary" onClick={() => Taro.navigateTo({ url: '/pages/tools/index?kind=whereWasI' })}>查询历史时刻的位置</Button></View> : <View className="card"><SectionHeading icon="map" title="车辆位置" /><Text>暂无有效的位置观测</Text></View> : null}
+    {kind === 'location' ? coordinate ? <View className="card"><SectionHeading icon="map" title="车辆位置" /><Map onError={() => setError("地图暂时不可用，请检查微信权限后重试")} className="vehicle-map" latitude={coordinate.latitude} longitude={coordinate.longitude} scale={14} markers={[{ id: 1, ...coordinate, iconPath: '/assets/tabs/vehicle-selected.png', width: 24, height: 24, title: car?.displayName || '车辆位置' }]} /><Text className="metric-source">{historicalLocation ? '上次位置观测' : '状态报告时间（非位置独立观测时间）'} · {historicalLocation?.observed_at || status?.observedAt || '未提供'}</Text><Text className="muted">地图底图仍需网络；上次位置不能确认车辆现在仍在原处。</Text><Button className="button button-secondary" onClick={() => Taro.navigateTo({ url: '/pages/tools/index?kind=whereWasI' })}>查询历史时刻的位置</Button></View> : <View className="card"><SectionHeading icon="map" title="车辆位置" /><Text>暂无有效的位置观测</Text></View> : null}
     {kind === 'whereWasI' ? <View className="card"><SectionHeading icon="clock" title="当时在哪里" /><Text className="muted">查询时刻使用本机显示时区；仅展示已有报告和实际采样，不插值或生成未知位置。{complete ? '已读历史已翻页完成。' : '当前为有界部分历史。'}</Text><View className="tools-actions"><Picker mode="date" value={targetDate} onChange={event => setTargetDate(event.detail.value)}><Text>{targetDate} ⌄</Text></Picker><Picker mode="time" value={targetTime} onChange={event => setTargetTime(event.detail.value)}><Text>{targetTime} ⌄</Text></Picker></View><Button className="button" loading={loading} disabled={!car} onClick={() => { void findHistoricPosition() }}>查询这个时刻</Button>{historicReason ? <Text className="muted">{historicReason}</Text> : null}{historicCoordinate && historicPosition ? <><Map className="vehicle-map" onError={() => setError('地图暂时不可用，位置报告已保留')} latitude={historicCoordinate.latitude} longitude={historicCoordinate.longitude} scale={14} markers={[{ id: 1, ...historicCoordinate, iconPath: '/assets/tabs/vehicle-selected.png', width: 24, height: 24 }]} /><Text className="muted">{historicPosition.label}</Text><Text className="metric-source">{historicPosition.at || '独立位置观测时间未知'} · {historicPosition.source || '来源未标明'}</Text></> : null}</View> : null}
     {kind === 'tpmsSettings' && car && session?.userId ? <TpmsSettingsPanel scope={{ origin: getApiOrigin(), userId: session.userId, stableId: car.stableId }} snapshot={status?.tpms} history={readTpmsCache(Taro, session.userId, getApiOrigin(), car.stableId)} isCurrent={() => { try { return epoch.current === profileEpoch && owner.current === scopeKey() } catch { return false } }} /> : null}
     {kind === 'tpms' ? <TpmsPanel profile={costScope && owner.current === scopeKey() ? readTpmsProfile(Taro, costScope) : null} snapshot={status?.tpms} report={status?.tpmsReport} history={car && session?.userId ? readTpmsCache(Taro, session.userId, getApiOrigin(), car.stableId) : null} trendDrives={drives.map(drive => ({ endDate: drive.endDate ?? null, speedMaxKmh: drive.speedMaxKmh ?? null }))} /> : null}
@@ -434,7 +472,7 @@ export default function ToolsPage() {
           ].filter(Boolean).join('\n')
           void Taro.showModal({ title: '温度数据说明', content: details + '\n可点击刷新数据重试。', showCancel: false })
         }}>!</Button> : null}
-        <View className="metric-grid"><MetricValue label="车内温度" value={status?.insideTemp} unit="°C" unavailableLabel="—" /><MetricValue label="车外温度" value={status?.outsideTemp} unit="°C" unavailableLabel="—" /></View>
+        <View className="metric-grid"><MetricValue label="车内温度" value={shownStatus?.insideTemp} unit="°C" unavailableLabel="—" /><MetricValue label="车外温度" value={shownStatus?.outsideTemp} unit="°C" unavailableLabel="—" /></View>
         <View className="tools-actions"><Button className={temperatureWindow === 7 ? 'button' : 'button-secondary'} onClick={() => chooseWindow(7)}>近7天</Button><Button className={temperatureWindow === 30 ? 'button' : 'button-secondary'} onClick={() => chooseWindow(30)}>近30天</Button></View>
         {insidePoints.length ? (
           <>

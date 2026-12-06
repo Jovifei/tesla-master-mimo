@@ -34,6 +34,37 @@ async function mount(kind: string, extra: Record<string, string> = {}) {
   await act(async () => { platform.show(); await new Promise(resolve => setTimeout(resolve, 0)) })
 }
 const text = () => JSON.stringify(renderer?.toJSON())
+it('restores the scoped temperature report before refresh and keeps it on a cars failure', async () => {
+  const { matelinkApi } = await import('../../services/api')
+  const { writeVehicleCache } = await import('../../services/vehicle_cache')
+  const [car] = await matelinkApi.getCars()
+  writeVehicleCache({ getStorageSync: key => platform.values.get(key), setStorageSync: (key, value) => platform.values.set(key, value) }, 'a', 'https://api.example.test', car.stableId,
+    { insideTemp: 0, outsideTemp: -2, observedAt: start, source: 'telemetry_mqtt' } as import('../../services/types').CarStatus)
+  platform.request.mockRejectedValue(Error('offline'))
+  await mount('temperature')
+  expect(text()).toContain('上次状态报告')
+  expect(text()).toContain(start)
+  const current = renderer!.root.findAllByType('text').map(node => node.children.join('')).join(' ')
+  expect(current).toContain('-2')
+  platform.values.set('matelink.wechat.session.v1', { apiOrigin: 'https://api.example.test', accessToken: 'synthetic-b', userId: 'b', refreshToken: null, expiresAt: null, linkRequired: false })
+  await act(async () => { platform.show(); await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(text()).not.toContain(start)
+})
+
+it.each([false, true])('uses a validated last position only when current coordinates were omitted, cleared=%s', async cleared => {
+  const previous = platform.request.getMockImplementation()!
+  const at = new Date(Date.now() - 3600000).toISOString()
+  platform.request.mockImplementation(async (request: { url: string }) => {
+    if (request.url.endsWith('/snapshot')) return response({ status: cleared ? { car_geodata: null } : {} })
+    if (request.url.endsWith('/last-observations')) return response({ car_id: 7, fields: { location: { value: { latitude: 25.03, longitude: 121.56 }, unit: 'WGS84', source: 'telemetry_mqtt', time_basis: 'collector_received_at', quality: 'last_observed', observed_at: at } } })
+    return previous(request)
+  })
+  await mount('location')
+  expect(renderer!.root.findAllByType('map')).toHaveLength(cleared ? 0 : 1)
+  if (!cleared) { expect(text()).toContain('上次位置观测'); expect(text()).toContain(at) }
+  expect(JSON.stringify([...platform.values.entries()].filter(([key]) => key.startsWith('matelink.status.')))).not.toMatch(/latitude|longitude/)
+})
+
 async function click(label: string) { const button = renderer!.root.findAllByType('button').find(node => node.children.join('') === label)!; expect(button).toBeDefined(); await act(async () => { await button.props.onClick(); await new Promise(resolve => setTimeout(resolve, 0)) }) }
 it('keeps version history collapsed until requested and retains all version entries', async () => {
   vi.stubEnv('TARO_APP_MINIPROGRAM_VERSION', '0.7.30')
@@ -84,7 +115,7 @@ it('applies TPMS rules only to the current account and stable vehicle', async ()
   let stableId = 'tools-car'
   platform.request.mockImplementation(async ({ url }: { url: string }) => {
     if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: stableId }] })
-    if (url.endsWith('/status')) return response({ status: { tpms_details: { pressure_unit: 'bar', source: 'telemetry_mqtt', time_basis: 'collector_received_at', tpms_pressure_fl: 2.1, tpms_pressure_fl_observed_at: new Date(Date.now() - 1000).toISOString() } } })
+    if (url.endsWith('/snapshot')) return response({ status: { tpms_details: { pressure_unit: 'bar', source: 'telemetry_mqtt', time_basis: 'collector_received_at', tpms_pressure_fl: 2.1, tpms_pressure_fl_observed_at: new Date(Date.now() - 1000).toISOString() } } })
     if (url.includes('/drives')) return response({ drives: [], meta: { page: 1, show: 20, total_pages: 1 } })
     throw new Error('unexpected route')
   })
@@ -375,7 +406,7 @@ it('temperature histories load independently while status is pending or fails, w
   let statusCalls = 0
   platform.request.mockImplementation(({ url }: { url: string }) => {
     if (url.endsWith('/cars')) return Promise.resolve(response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] }))
-    if (url.endsWith('/status')) { statusCalls++; return new Promise(resolve => { finishStatus = resolve }) }
+    if (url.endsWith('/snapshot')) { statusCalls++; return new Promise(resolve => { finishStatus = resolve }) }
     if (url.includes('/climate-history')) return Promise.resolve(response({ samples: [{ observed_at: new Date().toISOString(), inside_temp_c: 0, outside_temp_c: -2 }], meta: { source: 'telemetry_mqtt' } }))
     if (url.includes('/drives')) return Promise.resolve(response({ drives: [], meta: { page: 1, show: 20, total_pages: 1 } }))
     return Promise.resolve(response({}))
@@ -396,7 +427,7 @@ it('temperature histories load independently while status is pending or fails, w
 it('temperature climate histories remain available when drive history fails', async () => {
   platform.request.mockImplementation(async ({ url }: { url: string }) => {
     if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] })
-    if (url.endsWith('/status')) return response({ status: { inside_temp: 21 } })
+    if (url.endsWith('/snapshot')) return response({ status: { inside_temp: 21 } })
     if (url.includes('/climate-history')) return response({ samples: [{ observed_at: new Date().toISOString(), inside_temp_c: 12, outside_temp_c: 8 }] })
     if (url.includes('/drives')) return { statusCode: 503, data: { error: 'unavailable' }, header: {} }
     return response({})
@@ -412,7 +443,7 @@ it('temperature late responses do not cross account', async () => {
   let finishClimate!: (value: unknown) => void
   platform.request.mockImplementation(({ url }: { url: string }) => {
     if (url.endsWith('/cars')) return Promise.resolve(response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] }))
-    if (url.endsWith('/status')) return Promise.resolve(response({ status: {} }))
+    if (url.endsWith('/snapshot')) return Promise.resolve(response({ status: {} }))
     if (url.includes('/climate-history')) return new Promise(resolve => { finishClimate = resolve })
     if (url.includes('/drives')) return Promise.resolve(response({ drives: [], meta: { page: 1, show: 20, total_pages: 1 } }))
     return Promise.resolve(response({}))
@@ -426,7 +457,7 @@ it('temperature late responses do not cross account', async () => {
 it('temperature window-specific climate failures are reported independently', async () => {
   platform.request.mockImplementation(async ({ url }: { url: string }) => {
     if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] })
-    if (url.endsWith('/status')) return response({ status: {} })
+    if (url.endsWith('/snapshot')) return response({ status: {} })
     if (url.includes('climate-history?days=7')) return { statusCode: 503, data: { error: 'unavailable' }, header: {} }
     if (url.includes('climate-history?days=30')) return response({ samples: [{ observed_at: new Date().toISOString(), inside_temp_c: 12, outside_temp_c: 8 }] })
     if (url.includes('/drives')) return response({ drives: [], meta: { page: 1, show: 20, total_pages: 1 } })
@@ -446,7 +477,7 @@ it('temperature late climate responses do not cross selected vehicles', async ()
   platform.values.set('matelink.selected.car.v1.a', 'tools-car')
   platform.request.mockImplementation(({ url }: { url: string }) => {
     if (url.endsWith('/cars')) return Promise.resolve(response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] }))
-    if (url.endsWith('/status')) return Promise.resolve(response({ status: {} }))
+    if (url.endsWith('/snapshot')) return Promise.resolve(response({ status: {} }))
     if (url.includes('/climate-history')) return new Promise(resolve => { pending.push(resolve) })
     if (url.includes('/drives')) return Promise.resolve(response({ drives: [], meta: { page: 1, show: 20, total_pages: 1 } }))
     return Promise.resolve(response({}))

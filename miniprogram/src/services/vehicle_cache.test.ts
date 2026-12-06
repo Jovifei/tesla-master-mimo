@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { clearVehicleCachesForAccount, readVehicleCache, writeVehicleCache } from './vehicle_cache'
+import { clearVehicleCachesForAccount, displayVehicleStatus, mergeVehicleStatus, readVehicleCache, writeVehicleCache } from './vehicle_cache'
 import type { CarStatus } from './types'
 
 function store() {
@@ -11,6 +11,56 @@ const origin = 'https://api.example.test'
 const sample = { batteryLevel: 0, ratedRange: 0, speed: 0, power: -10, location: { latitude: 0, longitude: 0 }, locked: false,
   source: 'fleet_telemetry_native', observedAt: '2026-10-14T00:00:00Z' } as CarStatus
 describe('scoped vehicle snapshot cache', () => {
+  it('keeps an omitted 7 kW reading as historical without restoring current control state', () => {
+    const s = store()
+    writeVehicleCache(s, 'owner', origin, 'uid-A', { ...sample, chargerPower: 7 })
+    writeVehicleCache(s, 'owner', origin, 'uid-A', { ...sample, chargerPower: null, missingFields: ['chargerPower'] } as CarStatus)
+    const value = readVehicleCache(s, 'owner', origin, 'uid-A')!
+    expect(value.chargerPower).toBeNull()
+    expect(value).toMatchObject({ previousReadings: { chargerPower: { value: 7, reportedAt: sample.observedAt, source: sample.source } } })
+  })
+  it.each([0, null, -1])('replaces or revokes prior charging power with explicit %s', power => {
+    const s = store()
+    writeVehicleCache(s, 'owner', origin, 'uid-A', { ...sample, chargerPower: 7 })
+    writeVehicleCache(s, 'owner', origin, 'uid-A', { ...sample, chargerPower: power })
+    const value = readVehicleCache(s, 'owner', origin, 'uid-A')!
+    expect(value.chargerPower).toBe(power === 0 ? 0 : null)
+    expect((value as CarStatus & { previousReadings?: unknown }).previousReadings).toBeUndefined()
+  })
+  it('does not reuse an omitted reading across a source change', () => {
+    const s = store()
+    writeVehicleCache(s, 'owner', origin, 'uid-A', { ...sample, chargerPower: 7 })
+    writeVehicleCache(s, 'owner', origin, 'uid-A', { ...sample, source: 'another_source', chargerPower: null, missingFields: ['chargerPower'] } as CarStatus)
+    expect((readVehicleCache(s, 'owner', origin, 'uid-A') as CarStatus & { previousReadings?: unknown }).previousReadings).toBeUndefined()
+  })
+  it('does not let an earlier report replace a newer value or turn history into live state', () => {
+    const previous = { ...sample, chargerPower: 7 }
+    const next = mergeVehicleStatus(previous, { ...sample, observedAt: '2026-10-13T00:00:00Z', chargerPower: 0 })
+    expect(next.chargerPower).toBeNull()
+    expect(displayVehicleStatus(next).chargerPower).toBe(7)
+    expect(next.previousReadings?.chargerPower?.reportedAt).toBe(sample.observedAt)
+  })
+  it('preserves historical provenance through repeated omissions and storage failure', () => {
+    const s = store(), previous = { ...sample, chargerPower: 7 }
+    writeVehicleCache(s, 'owner', origin, 'uid-A', previous)
+    const missing = { ...sample, chargerPower: null, observedAt: '2026-10-15T00:00:00Z', missingFields: ['chargerPower'] } as CarStatus
+    const once = mergeVehicleStatus(readVehicleCache(s, 'owner', origin, 'uid-A'), missing)
+    const again = mergeVehicleStatus(once, { ...missing, observedAt: '2026-10-16T00:00:00Z' })
+    expect(again.previousReadings?.chargerPower).toEqual({ value: 7, source: sample.source, reportedAt: sample.observedAt })
+    expect(displayVehicleStatus(again).chargerPower).toBe(7)
+    expect(again.chargerPower).toBeNull()
+    const original = [...s.data.values()][0]
+    expect(writeVehicleCache({ ...s, setStorageSync: () => { throw Error('quota') } }, 'owner', origin, 'uid-A', again)).toBe(false)
+    expect([...s.data.values()][0]).toBe(original)
+  })
+  it('never projects credentials or positions supplied through historical readouts', () => {
+    const s = store()
+    writeVehicleCache(s, 'owner', origin, 'uid-A', { ...sample, missingFields: ['chargerPower', 'location', 'access_token'],
+      previousReadings: { chargerPower: { value: 7, source: sample.source, reportedAt: sample.observedAt, access_token: 'private-token' },
+        location: { value: { latitude: 25, longitude: 121 } }, access_token: 'private-token' } } as unknown as CarStatus)
+    expect(JSON.stringify([...s.data.values()])).not.toMatch(/private-token|latitude|longitude|access_token/)
+    expect(readVehicleCache(s, 'owner', origin, 'uid-A')?.previousReadings?.chargerPower?.value).toBeUndefined()
+  })
   it('reopens observed zero, negative power and false without inventing live state', () => {
     const s = store(); expect(writeVehicleCache(s, 'owner', origin, 'uid-A', sample)).toBe(true)
     const value = readVehicleCache(s, 'owner', origin, 'uid-A')!
