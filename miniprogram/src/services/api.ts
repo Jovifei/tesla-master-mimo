@@ -583,6 +583,10 @@ function normalizeCarStatus(raw: RawCarStatus, observedAt: string | null, source
         album: stringValue(raw.car_status.media_info.album),
       }
     } : {}),
+    ...(raw.car_versions !== undefined ? {
+      softwareVersion: stringValue(raw.car_versions?.version),
+      updateAvailable: bool(raw.car_versions?.update_available),
+    } : {}),
     ...(raw.car_versions?.software_update ? {
       softwareUpdate: {
         status: stringValue(raw.car_versions.software_update.status),
