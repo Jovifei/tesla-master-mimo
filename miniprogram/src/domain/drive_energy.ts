@@ -84,7 +84,7 @@ function metric(value: unknown): EnergyMetric | null {
     'observed_start_at', 'observed_end_at', 'time_basis', 'coverage_kind', 'activity_evidence', 'capacity_basis', 'gap_fill_method',
     'capacity_source_field', 'capacity_model', 'capacity_trim', 'current_polarity', 'calibration_basis', 'calibration_start_date', 'calibration_end_date']) if (own(input, key)) result[key] = text(input[key])
   for (const key of ['value_kwh', 'coverage_seconds', 'coverage_ratio', 'covered_energy_kwh', 'capacity_kwh', 'gap_fill_seconds',
-    'calculation_version', 'start_soc', 'end_soc', 'max_pair_skew_seconds', 'integration_max_gap_seconds', 'calibration_sample_count', 'calibration_agreement_ratio', 'calibration_counter_kwh', 'calibration_integral_ratio', 'calibration_coverage_seconds']) if (own(input, key)) result[key] = number(input[key])
+    'calculation_version', 'start_soc', 'end_soc', 'max_pair_skew_seconds', 'integration_max_gap_seconds', 'calibration_sample_count', 'calibration_agreement_ratio', 'calibration_counter_kwh', 'calibration_integral_ratio', 'calibration_coverage_seconds', 'calibration_max_age_hours']) if (own(input, key)) result[key] = number(input[key])
   if (own(input, 'reason')) result.reason = reason(input.reason)
   return result as EnergyMetric
 }
@@ -132,8 +132,10 @@ function qualified(metric: EnergyMetric | null | undefined, start: unknown, end:
       const nowMs = Date.now()
       const now = Number.isFinite(nowMs) ? { seconds: Math.floor(nowMs / 1000), nanos: (nowMs % 1000) * 1e6 } : null
       const proximity = calibrationStart && calibrationEnd ? Math.max(0, elapsed(calibrationEnd, first), elapsed(last, calibrationStart)) : Infinity
-      const previousHistorical = carries && metric.activity_evidence === 'same_vehicle_historical_calibration' &&
-        calibrationEnd !== null && compare(calibrationEnd, first) <= 0
+      // Older saved receipts retain the carry-forward evidence but may lack the server's age marker.
+      const historicalProof = metric.calibration_max_age_hours === 72 ||
+        !own(metric, 'calibration_max_age_hours') && carries && metric.activity_evidence === 'same_vehicle_historical_calibration'
+      const previousHistorical = historicalProof && calibrationEnd !== null && compare(calibrationEnd, first) <= 0
       valid = metric.unit === 'kWh' && metric.quality === 'estimated' && metric.measurement_point === 'battery_terminal' &&
         metric.source === 'telemetry_mqtt' && metric.source_field === 'PackVoltage*PackCurrent' && metric.time_basis === 'collector_received_at' &&
         metric.coverage_kind === 'time' && (carries || ratio !== null && ratio >= 0.85 && ratio <= 1 && seconds !== null && seconds > 0 && seconds <= windowSeconds &&

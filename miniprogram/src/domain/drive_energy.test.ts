@@ -541,6 +541,20 @@ describe('observed and carried drive energy', () => {
       calibration_end_date: net.calibration_end_date, activity_evidence: net.activity_evidence })).toBeNull()
   })
 
+  it('reads the server historical calibration marker when measured coverage needs no carried power', () => {
+    const net: EnergyMetric = { ...calibratedPack(0.1), calibration_max_age_hours: 72,
+      calibration_start_date: '2026-10-10T23:58:00Z', calibration_end_date: '2026-10-11T00:00:00.000000001Z' }
+    const input = (net_energy: EnergyMetric) => raw({ energy_contract: { version: 1, net_energy } })
+    expect(resolveDriveEnergy(input(net)).energyKwh).toBe(0.1)
+    const recorded = { ...drive(input(net)), id: '4' }
+    expect(restoreDriveEnergy(JSON.parse(JSON.stringify(recorded)) as Drive).energy?.energyKwh).toBe(0.1)
+    const { calibration_max_age_hours: _, ...legacy } = net
+    expect(resolveDriveEnergy(input(legacy)).energyKwh).toBeNull()
+    expect(resolveDriveEnergy(input({ ...net, calibration_max_age_hours: 73 })).energyKwh).toBeNull()
+    expect(resolveDriveEnergy(input({ ...net, calibration_end_date: '2026-10-11T00:00:00Z' })).energyKwh).toBeNull()
+    expect(resolveDriveEnergy(input({ ...net, calibration_start_date: '2026-10-16T03:00:00Z', calibration_end_date: '2026-10-16T03:02:00Z' })).energyKwh).toBeNull()
+  })
+
   it.each([
     { gap_fill_seconds: 31 }, { gap_fill_seconds: null }, { gap_fill_seconds: 0 },
     { gap_fill_method: 'unsupported' }, { coverage_seconds: 31 }, { current_polarity: null },

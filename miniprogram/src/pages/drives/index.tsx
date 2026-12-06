@@ -788,7 +788,10 @@ export default function DrivesPage() {
                 </View>
                 <View className="history-drive-end">
                   <Text className="history-drive-distance">{item.drive.distanceKm != null ? `${displayNumber(item.drive.distanceKm, 1)} km` : '—'}</Text>
-                  <Text className="history-drive-soc">{formatSocRange(item.drive.startBatteryLevel, item.drive.endBatteryLevel)}</Text>
+                  {(() => {
+                    const socRange = formatSocRange(item.drive.startBatteryLevel, item.drive.endBatteryLevel, '')
+                    return socRange ? <Text className="history-drive-soc">{socRange}</Text> : null
+                  })()}
                 </View>
                 <Text className="history-chevron">›</Text>
               </View>

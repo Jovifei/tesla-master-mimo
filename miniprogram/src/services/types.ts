@@ -482,6 +482,7 @@ export type EnergyMetric = {
   current_polarity?: string | null; calibration_basis?: string | null; calibration_sample_count?: number | null
   calibration_agreement_ratio?: number | null; calibration_counter_kwh?: number | null; calibration_integral_ratio?: number | null
   calibration_coverage_seconds?: number | null; calibration_start_date?: string | null; calibration_end_date?: string | null
+  calibration_max_age_hours?: number | null
 }
 
 export type EnergyContract = {

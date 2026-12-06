@@ -35,6 +35,18 @@ const evidence = (item: Omit<ReturnType<typeof drive>, 'battery_details'> & { ba
   { date: item.start_date, latitude: 39.9, longitude: 116.4, speed: 10, power: 2 },
   { date: item.end_date, latitude: 39.91, longitude: 116.41, speed: 20, power: -2 },
 ] })
+it('hides the list SOC caption only when neither endpoint is valid', async () => {
+  const missing = { ...drive(1, 0), battery_details: {}, energy_consumed_net: 0.4 }
+  const oneEndpoint = { ...drive(2, 0, 20), battery_details: { end_battery_level: 0 } }
+  const both = drive(3, 0, 40)
+  platform.request.mockImplementation(async ({ url }: { url: string }) => url.endsWith('/cars') ? response({ cars: [car] })
+    : response({ drives: [missing, oneEndpoint, both], meta: { page: 1, show: 20, total_pages: 1 } }))
+  const view = await mount()
+  const headings = view.root.findAllByProps({ className: 'history-drive-end' })
+  expect(headings).toHaveLength(3)
+  expect(headings.flatMap(heading => heading.findAllByProps({ className: 'history-drive-soc' }).map(node => node.props.children))).toEqual(['80% → 79%', '— → 0%'])
+  expect(view.root.findAllByProps({ ariaLabel: '平均能耗 20 kWh/100km' })).toHaveLength(1)
+})
 it('surfaces bounded partial energy as kWh in the list and leaves unsupported rows unknown', async () => {
   const first = drive(1, 0)
   const supported = { ...first, covered_net_energy: { value_kwh: 0.42, unit: 'kWh', method: 'drive_power_integral',
