@@ -55,6 +55,33 @@ func TestDriveCarryForwardRejectsUnplacedAndConflictingSamples(t *testing.T) {
 	}
 }
 
+func TestPackDuplicateConflictsNeverBecomeFillableGaps(t *testing.T) {
+	start := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+	six, nine := 6.0, 9.0
+	for _, field := range []string{"PackCurrent", "PackVoltage"} {
+		t.Run(field, func(t *testing.T) {
+			sample := driveSensorSample{ObservedAt: start.Format(time.RFC3339Nano), Field: field, Value: &six, Unit: driveSensorUnit(field), Source: "telemetry_mqtt", TimeBasis: "collector_received_at", Quality: "observed"}
+			different := sample
+			different.Value = &nine
+			if !drivePackObservationsHaveConflict([]driveSensorSample{sample, different}) {
+				t.Fatal("contradictory duplicate admitted")
+			}
+			if drivePackObservationsHaveConflict([]driveSensorSample{sample, sample}) {
+				t.Fatal("identical duplicate rejected")
+			}
+			missing := sample
+			missing.Value = nil
+			missing.Quality = "invalid"
+			if drivePackObservationsHaveConflict([]driveSensorSample{sample, {ObservedAt: start.Add(time.Second).Format(time.RFC3339Nano), Field: field, Unit: driveSensorUnit(field), Source: "telemetry_mqtt", TimeBasis: "collector_received_at", Quality: "invalid"}}) {
+				t.Fatal("ordinary missing value rejected")
+			}
+			if !drivePackObservationsHaveConflict([]driveSensorSample{sample, missing}) {
+				t.Fatal("contradictory duplicate missing value admitted")
+			}
+		})
+	}
+}
+
 func TestDriveCarryContractKeepsFractionalSeconds(t *testing.T) {
 	start := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
 	end := start.Add(1000000400 * time.Nanosecond)

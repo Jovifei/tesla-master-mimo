@@ -93,31 +93,37 @@ func (s *telemetryService) driveSOCSupportsEnergy(ctx context.Context, userID st
 	if session.EndAt == nil || energy == 0 {
 		return false
 	}
-	rows, err := s.store.pool.Query(ctx, `SELECT observed_at,value FROM jourvolt_drive_sensor_samples WHERE user_id=$1 AND vehicle_id=$2 AND source='telemetry_mqtt' AND field_name='Soc' AND quality='observed' AND unit='%' AND time_basis='collector_received_at' AND value BETWEEN 0 AND 100 AND observed_at >= $3 AND observed_at <= $4 ORDER BY observed_at,event_id LIMIT $5`, userID, vehicleID, session.StartAt, *session.EndAt, driveSensorMaxSamples+1)
+	rows, err := s.store.pool.Query(ctx, `SELECT observed_at,value,unit,time_basis,quality FROM jourvolt_drive_sensor_samples WHERE user_id=$1 AND vehicle_id=$2 AND source='telemetry_mqtt' AND field_name='Soc' AND observed_at >= $3 AND observed_at <= $4 ORDER BY observed_at,event_id LIMIT $5`, userID, vehicleID, session.StartAt, *session.EndAt, driveSensorMaxSamples+1)
 	if err != nil {
 		return false
 	}
 	defer rows.Close()
 	var first, last float64
-	var firstAt, lastAt time.Time
-	count := 0
+	var firstAt, lastAt, seenAt time.Time
+	count, scanned := 0, 0
 	for rows.Next() {
 		var at time.Time
-		var value float64
-		if rows.Scan(&at, &value) != nil {
+		var value *float64
+		var unit, basis, quality string
+		if rows.Scan(&at, &value, &unit, &basis, &quality) != nil {
 			return false
+		}
+		scanned++
+		if scanned > driveSensorMaxSamples || (scanned > 1 && at.Equal(seenAt)) || quality == "conflict" {
+			return false
+		}
+		seenAt = at
+		if quality != "observed" || unit != "%" || basis != "collector_received_at" || value == nil {
+			continue
+		}
+		if _, valid := validDriveSensorValue("Soc", *value); !valid {
+			continue
 		}
 		count++
-		if count > driveSensorMaxSamples {
-			return false
-		}
 		if count == 1 {
-			first, firstAt = value, at
+			first, firstAt = *value, at
 		}
-		if count > 1 && at.Equal(lastAt) {
-			return false
-		}
-		last, lastAt = value, at
+		last, lastAt = *value, at
 	}
 	return rows.Err() == nil && count >= 2 && lastAt.After(firstAt) && (first-last)*energy > 0
 }
@@ -147,7 +153,7 @@ func (s *telemetryService) attachDrivePackHistoricalEnergyContracts(ctx context.
 			continue
 		}
 		samples, valid := s.readDrivePackObservations(ctx, userID, vehicleID, session)
-		if !valid {
+		if !valid || drivePackObservationsHaveConflict(samples) {
 			continue
 		}
 		points := drivePackPowerSamples(samples)

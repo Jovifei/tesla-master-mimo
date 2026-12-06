@@ -35,6 +35,39 @@ type drivePackCalibration struct {
 	extended                                                   bool
 }
 
+// Keep conflicting raw V/I observations from being mistaken for missing samples.
+func drivePackObservationsHaveConflict(samples []driveSensorSample) bool {
+	values := make(map[string]*float64, len(samples))
+	for _, sample := range samples {
+		if sample.Field != "PackCurrent" && sample.Field != "PackVoltage" {
+			continue
+		}
+		if sample.Quality == "conflict" {
+			return true
+		}
+		at, err := time.Parse(time.RFC3339Nano, sample.ObservedAt)
+		if err != nil || at.IsZero() {
+			return true
+		}
+		value := sample.Value
+		if sample.Source != "telemetry_mqtt" || sample.TimeBasis != "collector_received_at" || sample.Unit != driveSensorUnit(sample.Field) || sample.Quality != "observed" || value == nil {
+			value = nil
+		} else if _, valid := validDriveSensorValue(sample.Field, *value); !valid {
+			value = nil
+		} else if sample.Field == "PackVoltage" && *value <= 0 {
+			value = nil
+		}
+		key := sample.Field + "/" + at.UTC().Format(time.RFC3339Nano)
+		if old, exists := values[key]; exists {
+			if (old == nil) != (value == nil) || (old != nil && value != nil && *old != *value) {
+				return true
+			}
+		}
+		values[key] = value
+	}
+	return false
+}
+
 func drivePackPowerSamples(samples []driveSensorSample) []drivePackPoint {
 	return drivePackPowerSamplesWithChargeVoltage(samples, false)
 }
@@ -506,7 +539,7 @@ func (s *telemetryService) attachDrivePackEnergyContracts(ctx context.Context, u
 			continue
 		}
 		samples, valid := s.readDrivePackObservations(ctx, userID, vehicleID, session)
-		if !valid {
+		if !valid || drivePackObservationsHaveConflict(samples) {
 			continue
 		}
 		points := drivePackPowerSamples(samples)

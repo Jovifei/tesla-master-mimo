@@ -128,6 +128,22 @@ FROM (SELECT $7::timestamptz + n*interval '1 second' AS at,n FROM generate_serie
 	if !historyHasNumericEnergy(list[0]) || !historyHasNumericEnergy(detail) {
 		t.Fatal("gap-filled energy was not available in the list and detail")
 	}
+	for _, field := range []string{"PackCurrent", "PackVoltage"} {
+		eventID := "duplicate-conflict-" + field
+		_, err = db.pool.Exec(ctx, `INSERT INTO jourvolt_drive_sensor_samples(user_id,vehicle_id,event_id,field_name,observed_at,observed_at_text,value,unit,source,time_basis,quality,value_hash)
+SELECT $1,$2,$3,field_name,observed_at,observed_at_text,value+1,unit,source,time_basis,quality,'conflict-test'
+FROM jourvolt_drive_sensor_samples WHERE user_id=$1 AND vehicle_id=$2 AND event_id=$4`, user, car, eventID, "historical-"+field+"-0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		conflicted, found, err := service.historyDetailContext(ctx, user, car, "drive", driveID)
+		if err != nil || !found || historyHasNumericEnergy(conflicted) {
+			t.Fatalf("%s conflict admitted as whole-trip energy", field)
+		}
+		if _, err = db.pool.Exec(ctx, `DELETE FROM jourvolt_drive_sensor_samples WHERE user_id=$1 AND vehicle_id=$2 AND event_id=$3`, user, car, eventID); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if foreign, _, _, _, err := service.historyPageContext(ctx, other, otherCar, "drive", time.Time{}, time.Time{}, 1, 20); err != nil || len(foreign) != 0 {
 		t.Fatal("other owner and vehicle must not receive the drive")
 	}
@@ -168,6 +184,15 @@ FROM (SELECT $3::timestamptz + n*interval '90 seconds' AS at,n FROM generate_ser
 	window := telemetrySession{StartAt: start, EndAt: &end}
 	if !service.driveSOCSupportsEnergy(ctx, user, car, window, 1) || service.driveSOCSupportsEnergy(ctx, user, car, window, -1) || service.driveSOCSupportsEnergy(ctx, other, car, window, 1) {
 		t.Fatal("same-trip SOC direction corroboration failed")
+	}
+	_, err = db.pool.Exec(ctx, `INSERT INTO jourvolt_drive_sensor_samples(user_id,vehicle_id,event_id,field_name,observed_at,observed_at_text,value,unit,source,time_basis,quality,value_hash)
+SELECT $1,$2,'trend-conflict','Soc',at,to_char(at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),NULL,'%','telemetry_mqtt','collector_received_at','invalid','test'
+FROM (SELECT $3::timestamptz AS at) q`, user, car, start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if service.driveSOCSupportsEnergy(ctx, user, car, window, 1) {
+		t.Fatal("conflicting SOC corroboration admitted")
 	}
 	cache := make(map[string]drivePackHistoricalCacheEntry)
 	if _, ok := service.drivePackHistoricalCalibrationContext(ctx, user, car, start, end, cache); !ok {
