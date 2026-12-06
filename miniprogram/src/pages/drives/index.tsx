@@ -861,6 +861,7 @@ export default function DrivesPage() {
             </View> : null}
             <InfoTip title="行程能耗" content={'总电耗是本次行程消耗的电能；平均能耗表示每行驶100公里消耗多少电能。' +
               (selected.energy?.evidence?.method === 'pack_power_integral' ? '本次由同车标定后的电池电压、电流估算，按接收时间对齐；正值耗电，负值为净回收。' : '') +
+              (selected.energy?.evidence?.gap_fill_method === 'last_valid_sample' ? '缺采样时段沿用该行程上一有效功率。' : '') +
               (selected.coveredEnergy ? driveEnergyReading(selected).note : '') +
               (efficiency(selected) == null ? energyValue(selected) == null ? '当前记录尚无合格的整程电耗结果，暂不计算平均值。'
                 : selected.distanceKm === 0 ? '行程里程为零，无法计算每百公里能耗。' : '缺少有效行程里程，无法计算每百公里能耗。' : '')} />

@@ -132,6 +132,8 @@ function qualified(metric: EnergyMetric | null | undefined, start: unknown, end:
       const nowMs = Date.now()
       const now = Number.isFinite(nowMs) ? { seconds: Math.floor(nowMs / 1000), nanos: (nowMs % 1000) * 1e6 } : null
       const proximity = calibrationStart && calibrationEnd ? Math.max(0, elapsed(calibrationEnd, first), elapsed(last, calibrationStart)) : Infinity
+      const previousHistorical = carries && metric.activity_evidence === 'same_vehicle_historical_calibration' &&
+        calibrationEnd !== null && compare(calibrationEnd, first) <= 0
       valid = metric.unit === 'kWh' && metric.quality === 'estimated' && metric.measurement_point === 'battery_terminal' &&
         metric.source === 'telemetry_mqtt' && metric.source_field === 'PackVoltage*PackCurrent' && metric.time_basis === 'collector_received_at' &&
         metric.coverage_kind === 'time' && (carries || ratio !== null && ratio >= 0.85 && ratio <= 1 && seconds !== null && seconds > 0 && seconds <= windowSeconds &&
@@ -144,7 +146,7 @@ function qualified(metric: EnergyMetric | null | undefined, start: unknown, end:
         calibrationCoverage !== null && calibrationCoverage >= 60 && timestamp(start) && timestamp(end) && timestamp(metric.start_date) && timestamp(metric.end_date) &&
         timestamp(metric.calibration_start_date) && timestamp(metric.calibration_end_date) && !!calibrationStart && !!calibrationEnd &&
         compare(calibrationEnd, calibrationStart) > 0 && calibrationCoverage <= elapsed(calibrationStart, calibrationEnd) &&
-        !!now && compare(calibrationEnd, now) <= 0 && proximity <= 48 * 3600
+        !!now && compare(calibrationEnd, now) <= 0 && proximity <= (previousHistorical ? 72 : 48) * 3600
       break
     }
     case 'energy_remaining_delta': valid = metric.quality === 'estimated' && metric.measurement_point === 'nominal_battery_remaining' &&

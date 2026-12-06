@@ -529,6 +529,18 @@ describe('observed and carried drive energy', () => {
       .toMatchObject({ energyKwh: 0.1, coverageSeconds: 0, observedEnergyKwh: 0, quality: 'estimated' })
   })
 
+  it('only accepts a preceding historical polarity proof up to 72 hours with carry-forward evidence', () => {
+    const net = { ...packWithGap(0.1), calibration_start_date: '2026-10-11T20:58:00Z',
+      calibration_end_date: '2026-10-11T21:00:00Z', activity_evidence: 'same_vehicle_historical_calibration' }
+    const estimate = (net_energy: EnergyMetric) => resolveDriveEnergy(raw({ energy_contract: { version: 1, net_energy } })).energyKwh
+    expect(estimate(net)).toBe(0.1)
+    expect(estimate({ ...net, activity_evidence: undefined })).toBeNull()
+    expect(estimate({ ...net, calibration_start_date: '2026-10-10T23:58:00Z', calibration_end_date: '2026-10-11T00:00:00Z' })).toBeNull()
+    expect(estimate({ ...net, calibration_start_date: '2026-10-16T03:00:00Z', calibration_end_date: '2026-10-16T03:02:00Z' })).toBeNull()
+    expect(estimate({ ...calibratedPack(0.1), calibration_start_date: net.calibration_start_date,
+      calibration_end_date: net.calibration_end_date, activity_evidence: net.activity_evidence })).toBeNull()
+  })
+
   it.each([
     { gap_fill_seconds: 31 }, { gap_fill_seconds: null }, { gap_fill_seconds: 0 },
     { gap_fill_method: 'unsupported' }, { coverage_seconds: 31 }, { current_polarity: null },

@@ -20,8 +20,9 @@ export function driveEnergyReading(drive: Pick<Drive, 'energy' | 'distanceKm' | 
   const averageKwh100Km = average != null && Number.isFinite(average) ? average : null
   const estimated = energy?.quality === 'estimated'
   const covered = drive.coveredEnergy
+  const carryNote = energy?.evidence?.gap_fill_method === 'last_valid_sample' ? '；缺采样时段沿用该行程上一有效功率' : ''
   const note = totalKwh != null
-    ? `整程净电耗${estimated ? '（估算）' : ''} ${decimal(totalKwh, 2)} kWh${averageKwh100Km == null ? '；缺少有效整程里程，暂不计算平均值。' : ''}`
+    ? `整程净电耗${estimated ? '（估算）' : ''} ${decimal(totalKwh, 2)} kWh${carryNote}${averageKwh100Km == null ? '；缺少有效整程里程，暂不计算平均值。' : ''}`
     : covered && Number.isFinite(covered.energyKwh) && Number.isFinite(covered.coverageRatio) && covered.coverageRatio > 0 && covered.coverageRatio < 1
       ? `片段净电耗（估算） ${decimal(covered.energyKwh, 2)} kWh，时间覆盖 ${decimal(covered.coverageRatio * 100, 1)}%；缺少合格整程净电耗。`
       : '缺少合格整程净电耗，暂不计算平均值。'
