@@ -635,7 +635,8 @@
     color: var(--dashboard-muted)
   }
   .recent-drive-capsules {
-    display:flex;
+    display:grid;
+    grid-template-columns:minmax(0, 1.7fr) repeat(3, minmax(0, 1fr));
     gap:12rpx
   }
   .recent-drive-capsule {
@@ -976,6 +977,10 @@
     margin-bottom:24rpx
   }
 }
+@media (max-width: 390px) {
+  .vehicle-page .recent-drive-capsules { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
 .vehicle-page .dashboard-art-placeholder  {
   position: absolute;
   inset: 0;
