@@ -32,7 +32,7 @@ beforeEach(() => {
     if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'uid7', name: '合成车辆' }] })
     if (url.includes('/battery-health')) return response({ battery_health: health, meta: healthMeta, ...(capacityHistory as object) })
     if (url.includes('/battery-trend/evidence')) return response({ schema_version: 1, units: { rated_range: 'km', temperature: 'C', soc: 'percent' }, snapshot_max_seq: trendObservations.length, complete: true, next_cursor: null, observations: trendObservations })
-    if (url.endsWith('/status')) return response({ status: { battery_details: { battery_level: 99, rated_battery_range: 123 }, driving_details: { speed: 60 }, climate_details: { outside_temp: 20 } }, units: { unit_of_length: 'km', unit_of_temperature: 'C' }, observed_at: start, source: 'telemetry_mqtt' })
+    if (url.endsWith('/snapshot')) return response({ status: { battery_details: { battery_level: 99, rated_battery_range: 123 }, driving_details: { speed: 60 }, climate_details: { outside_temp: 20 } }, units: { unit_of_length: 'km', unit_of_temperature: 'C' }, observed_at: start, source: 'telemetry_mqtt' })
     if (url.includes('/charges/current')) return response({ car: { car_id: 7 }, charge: current })
     if (url.includes('/drives?')) return response({ drives, units: { unit_of_length: 'km', unit_of_temperature: 'C' }, meta: { page: 1, show: 20, total: drives.length, total_pages: 1 } })
     if (url.includes('/charges?')) return response({ charges, meta: { page: 1, show: 20, total: charges.length, total_pages: 1 } })
@@ -51,6 +51,31 @@ async function mount(kind: string) {
   return tree!
 }
 const shown = () => tree!.root.findAllByType('text').map(node => node.children.join('')).join('\n')
+it('retains same-scope health while refresh fails without persisting health or leaking it to another account', async () => {
+  health = { current_capacity: 72, max_capacity: 80, battery_health_percentage: 90 }
+  healthMeta = { availability: 'available', source: 'teslamate_archive', observed_at: start }
+  const page = await mount('battery')
+  expect(shown()).toContain('72')
+  const previous = platform.request.getMockImplementation()!
+  let finishCars!: (value: unknown) => void
+  platform.request.mockImplementation(async (request: { url: string }) => {
+    if (request.url.endsWith('/cars')) return new Promise(resolve => { finishCars = resolve })
+    if (request.url.includes('/battery-health')) throw Error('refresh unavailable')
+    return previous(request)
+  })
+  await act(async () => { page.root.findByProps({ className: 'button-secondary insight-refresh' }).props.onClick(); await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(shown()).toContain('72')
+  expect(shown()).toContain('上次分析结果')
+  await act(async () => { finishCars(response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }] })); await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(shown()).toContain('72')
+  expect(JSON.stringify([...platform.values.values()])).not.toContain('current_capacity')
+  platform.values.set('matelink.wechat.session.v1', { apiOrigin: 'https://api.example.test', userId: 'other', accessToken: 'synthetic-other', refreshToken: null, expiresAt: null, linkRequired: false })
+  await act(async () => { platform.show(); await new Promise(resolve => setTimeout(resolve, 0)) })
+  await act(async () => { finishCars(response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }] })); await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(shown()).not.toContain('72')
+  expect(shown()).not.toContain('上次分析结果')
+})
+
 it('keeps failed-cache details on demand and preserves existing local records', async () => {
   const protectedValue = 'x'.repeat(900 * 1024)
   platform.values.set('matelink.manual-trips.owner.uid7', protectedValue)

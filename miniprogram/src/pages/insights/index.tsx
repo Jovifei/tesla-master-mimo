@@ -9,6 +9,7 @@ import { readAppSession } from '../../services/session'
 import { MOCK_FIXTURE_ENABLED } from '../../services/mock_fixture'
 import { useSessionRecoveryReload } from '../../services/use_session_recovery'
 import { readCarsCache } from '../../services/cars_cache'
+import { displayVehicleStatus, mergeVehicleStatus, previousStatusNotice, readVehicleCache, writeVehicleCache } from '../../services/vehicle_cache'
 import { historyCacheKey, readHistoryCache, writeHistoryCache } from '../../services/history_cache'
 import { carSelectionStorageKey, type Car, type CarStatus, type Charge, type Drive } from '../../services/types'
 import { aggregateDriveHistory, historyRowKey, isHistoryIdentityAmbiguous, isHistoryQuarantined } from '../../domain/history'
@@ -57,6 +58,7 @@ export default function InsightsPage() {
   const [editTrip, setEditTrip] = useState<ManualTrip | null>(null), [chosen, setChosen] = useState<string[]>([])
   const [legPage, setLegPage] = useState(0), [loading, setLoading] = useState(false), [error, setError] = useState<string | null>(null)
   const [cacheWarning, setCacheWarning] = useState(false)
+  const [healthHistorical, setHealthHistorical] = useState(false), [trendHistorical, setTrendHistorical] = useState(false), [statusCached, setStatusCached] = useState(false)
   const [rangeShown, setRangeShown] = useState(20)
   const epoch = useRef(0), currentCar = useRef<Car | null>(null), scope = useRef<TripScope | null>(null)
   const displayGeneration = useRef<number | null>(null), pageVisible = useRef(false)
@@ -64,6 +66,7 @@ export default function InsightsPage() {
   const invalidate = () => { epoch.current++; setLoading(false) }
   useDidHide(() => { pageVisible.current = false; invalidate() }); useUnload(() => { pageVisible.current = false; invalidate() })
   const clearDisplay = () => {
+    setHealthHistorical(false); setTrendHistorical(false); setStatusCached(false)
     setCars([]); setCar(null); setDrives([]); setCharges([]); setTrips([]); setSelectedTrip(null); setHealth(null); setHealthEvidence(null); setCapacityHistory(null); setRangeTrend([])
     setCurrentCharge(null); setStatus(null); currentCar.current = null; scope.current = null; setEditTrip(null); setChosen([]); setName(''); setCreating(false)
     setDriveCoverage(emptyCoverage); setChargeCoverage(emptyCoverage); setOffline(false)
@@ -74,12 +77,14 @@ export default function InsightsPage() {
     try {
       const current = readAppSession(Taro)
       if (scope.current && (scope.current.userId !== current?.userId || scope.current.origin !== getApiOrigin() || displayGeneration.current !== getApiSessionGeneration())) clearDisplay()
+      else if (scope.current) { setHealthHistorical(Boolean(health)); setTrendHistorical(rangeTrend.length > 0); setStatusCached(Boolean(status)) }
     } catch { clearDisplay() }
     setLoading(true)
     await ensureWechatSession()
     if (operation !== epoch.current) return
     const owner = readAppSession(Taro), generation = getApiSessionGeneration()
     if (!owner?.userId) { setLoading(false); setError('请先在“更多”中登录'); clearDisplay(); return }
+    const user = owner.userId
     let origin: string
     try { origin = getApiOrigin() } catch (reason) { setLoading(false); setError(message(reason)); clearDisplay(); return }
     if (scope.current && (scope.current.userId !== owner.userId || scope.current.origin !== origin || requested && requested.stableId !== scope.current.stableId)) clearDisplay()
@@ -104,7 +109,10 @@ export default function InsightsPage() {
     currentCar.current = next; scope.current = nextScope; displayGeneration.current = generation; setCar(next); setOffline(!remote)
     const saved = readManualTrips(Taro, nextScope); setTrips(saved)
     if (changed) { setCreating(params.mode === 'create'); setEditTrip(null); setName(''); setChosen([]); setLegPage(0); setRangeShown(20); setSelectedTrip(saved.find(trip => trip.id === params.tripId) ?? null); setQuery(emptyHistoryQuery()) }
-    setHealth(null); setHealthEvidence(null); setCapacityHistory(null); setRangeTrend([]); setCapacityPoint(0); setRangePoint(0); setStatus(null); setCurrentCharge(null)
+    if (changed) { setHealth(null); setHealthEvidence(null); setCapacityHistory(null); setRangeTrend([]); setCapacityPoint(0); setRangePoint(0); setHealthHistorical(false); setTrendHistorical(false) }
+    else { setHealthHistorical(Boolean(health)); setTrendHistorical(rangeTrend.length > 0) }
+    const cachedStatus = readVehicleCache(Taro, owner.userId, origin, next.stableId)
+    setStatus(cachedStatus ?? (changed ? null : status)); setStatusCached(true); setCurrentCharge(null)
     setDriveCoverage({ ...emptyCoverage, reason: remote ? 'loading' : 'cached' }); setChargeCoverage({ ...emptyCoverage, reason: remote ? 'loading' : 'cached' })
     setDrives(readHistoryCache<Drive>(Taro, historyCacheKey('drives', owner.userId, next.stableId, origin)))
     setCharges(readHistoryCache<Charge>(Taro, historyCacheKey('charges', owner.userId, next.stableId, origin)))
@@ -122,9 +130,14 @@ export default function InsightsPage() {
       if (!writeHistoryCache(Taro, historyCacheKey('charges', owner.userId, next.stableId, origin), result.items)) setCacheWarning(true)
     }).catch(reason => { if (valid()) failed.push(message(reason)) }))
     if (kind === 'battery' || kind === 'range') {
-      work.push(analysisApi.getBatteryHealth(next, { isCurrent: valid }).then(result => { if (valid()) { setHealth(result.batteryHealth); setHealthEvidence(result.meta); setCapacityHistory(result.capacityHistory) } }).catch(reason => { if (valid()) failed.push(message(reason)) }))
-      work.push(matelinkApi.getCarStatus(next.id, next).then(result => { if (valid()) setStatus(result) }).catch(reason => { if (valid()) failed.push(message(reason)) }))
-      if (kind === 'battery' && !MOCK_FIXTURE_ENABLED) work.push(analysisApi.getBatteryTrendEvidence(next, { isCurrent: valid }).then(result => { if (valid()) setRangeTrend(result) }).catch(reason => { if (valid()) failed.push(message(reason)) }))
+      work.push(analysisApi.getBatteryHealth(next, { isCurrent: valid }).then(result => { if (valid()) { setHealth(result.batteryHealth); setHealthEvidence(result.meta); setCapacityHistory(result.capacityHistory); setHealthHistorical(false) } }).catch(reason => { if (valid()) failed.push(message(reason)) }))
+      work.push(matelinkApi.getCarSnapshot(next.id, next).then(result => {
+        if (!valid()) return
+        const value = mergeVehicleStatus(changed ? cachedStatus : status ?? cachedStatus, result)
+        setStatus(value); setStatusCached(false)
+        if (!writeVehicleCache(Taro, user, origin, next.stableId, value)) setCacheWarning(true)
+      }).catch(reason => { if (valid()) failed.push(message(reason)) }))
+      if (kind === 'battery' && !MOCK_FIXTURE_ENABLED) work.push(analysisApi.getBatteryTrendEvidence(next, { isCurrent: valid }).then(result => { if (valid()) { setRangeTrend(result); setTrendHistorical(false) } }).catch(reason => { if (valid()) failed.push(message(reason)) }))
     }
     if (kind === 'currentCharge') work.push(analysisApi.getCurrentCharge(next, { isCurrent: valid }).then(result => { if (valid()) setCurrentCharge(result) }).catch(reason => { if (valid()) failed.push(message(reason)) }))
     await Promise.all(work)
@@ -133,6 +146,7 @@ export default function InsightsPage() {
   useSessionRecoveryReload(() => { if (pageVisible.current) void load() })
   useDidShow(() => { pageVisible.current = true; void load() })
   const filteredDrives = filterHistory(drives, query).map(insightDrive), filteredCharges = filterHistory(charges, query)
+  const shownStatus = status ? displayVehicleStatus(status) : null
   const activeSession = readAppSession(Taro)
   const costScope = activeSession?.userId && scope.current?.userId === activeSession.userId ? scope.current : null
   const allCostCharges = [
@@ -222,6 +236,8 @@ export default function InsightsPage() {
     </View>
     {loading ? <LoadingIndicator label="正在读取所选车辆数据…" compact /> : null}
     {error ? <Text className="error">{error}</Text> : null}
+    {healthHistorical || trendHistorical ? <Text className="metric-source">上次分析结果 · {healthEvidence?.observedAt || '报告时间未提供'}；刷新尚未取得新的合格结果。</Text> : null}
+    {status && (kind === 'battery' || kind === 'range') ? <Text className="metric-source">{statusCached ? `上次状态报告 · ${status.observedAt || '报告时间未提供'}` : previousStatusNotice(status) || '当前状态报告'}</Text> : null}
     {drives.some(isHistoryIdentityAmbiguous) || charges.some(isHistoryIdentityAmbiguous) ? (
       <View
         className="history-identity-badge"
@@ -253,7 +269,7 @@ export default function InsightsPage() {
           <MetricValue label="当前容量" value={health?.currentCapacityKwh ?? null} unit="kWh" />
           <MetricValue label="原始容量" value={health?.maxCapacityKwh ?? null} unit="kWh" />
           <MetricValue label="最大报告续航" value={health?.maxRangeKm ?? null} unit="km" />
-          <MetricValue label="当前报告续航" value={health?.currentRangeKm ?? status?.ratedRange ?? null} unit="km" />
+          <MetricValue label="当前报告续航" value={health?.currentRangeKm ?? shownStatus?.ratedRange ?? null} unit="km" />
         </View>
         <Text className="muted">{healthEvidence?.availability === 'unsupported' ? '此数据源尚未提供电池健康合同' : health ? MOCK_FIXTURE_ENABLED ? '合成容量报告' : '服务端容量报告' : '暂无合格容量报告'}</Text>
         <Text className="metric-source">{sourceLabel(healthEvidence?.source)} · {healthEvidence?.observedAt || '报告时间未提供'}</Text>
@@ -276,7 +292,7 @@ export default function InsightsPage() {
       <View className="card"><SectionHeading icon="route" title="个性化续航" /><MetricValue label="合格能耗与容量估算" value={range.rangeKm} unit="km" />
         <Text className="muted">{range.source === 'unavailable' ? '样本不足，暂无法估算' : '按合格能耗与容量估算'}</Text>
         {range.capacityKwh == null ? <Text className="muted">缺少带来源与报告时间的可用容量，个性化续航保持未知。</Text> : null}
-        <View className="metric-grid"><MetricValue label="配对平均能耗" value={range.efficiencyKwh100Km} unit="kWh/100km" /><MetricValue label="车辆额定续航读数" value={status?.ratedRange ?? null} unit="km" /></View>
+        <View className="metric-grid"><MetricValue label="配对平均能耗" value={range.efficiencyKwh100Km} unit="kWh/100km" /><MetricValue label="车辆额定续航读数" value={shownStatus?.ratedRange ?? null} unit="km" /></View>
       </View>
       <View className="card"><SectionHeading icon="speed" title="额定续航消耗偏差" /><MetricValue label="有效记录平均偏差" value={averageDeviation} unit="%" /></View>
       <View className="card"><SectionHeading icon="cloud" title="偏差影响因素" /><View className="metric-grid"><MetricValue label="夏季偏差（6–8月）" value={influences.summer} unit="%" /><MetricValue label="冬季偏差（12–2月）" value={influences.winter} unit="%" /><MetricValue label="低速偏差（≤40km/h）" value={influences.lowSpeed} unit="%" /><MetricValue label="高速偏差（>40km/h）" value={influences.highSpeed} unit="%" /></View></View>

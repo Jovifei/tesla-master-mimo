@@ -32,7 +32,7 @@ it('preserves an ambiguous old archive when the real Insights consumer writes on
     if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }] })
     if (url.includes('/drives?')) return response({ drives: [newRaw], meta: { page: 1, show: 20, total_pages: 1 } })
     if (url.includes('/battery-health')) return response({ battery_health: null })
-    if (url.endsWith('/status')) return response({ status: {} })
+    if (url.endsWith('/snapshot')) return response({ status: {} })
     throw new Error('unexpected synthetic route')
   })
   const Page = (await import('./index')).default

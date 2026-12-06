@@ -73,7 +73,18 @@ export type RawCar = {
   car_settings?: { free_supercharging?: boolean | null } | null
 }
 
+export type StatusReadingField = 'batteryLevel' | 'ratedRange' | 'idealRange' | 'estimatedRange' | 'odometer' |
+  'insideTemp' | 'outsideTemp' | 'power' | 'chargeEnergyAdded' | 'chargerPower' | 'chargerVoltage' |
+  'chargerActualCurrent' | 'timeToFullChargeHours'
+export type StatusReading = { value: number; reportedAt: string | null; source: string | null }
+
 export type CarStatus = {
+  /** Omitted response fields only; explicit null and rejected values must revoke old readouts. */
+  missingFields?: (StatusReadingField | 'location')[]
+  /** Read-only prior reports. Never promote these into current control state. */
+  previousReadings?: Partial<Record<StatusReadingField, StatusReading>>
+  /** Explicitly absent or rejected coordinates must not resurrect an old location. */
+  locationCleared?: boolean
   idealRange?: number | null
   estimatedRange?: number | null
   chargerVoltage?: number | null

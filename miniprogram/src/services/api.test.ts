@@ -477,7 +477,7 @@ describe('MateLink API transport', () => {
       },
       header: {},
     })
-    await expect(api.matelinkApi.getCarStatus(11)).resolves.toEqual({
+    await expect(api.matelinkApi.getCarStatus(11)).resolves.toMatchObject({
       state: 'online', model: '3', trim: 'Long Range', exteriorColor: 'Pearl White', wheelType: 'Aero',
       batteryLevel: 0, ratedRange: 0, odometer: 0, location: { latitude: 31.2, longitude: 121.4 },
       locked: false, sentryMode: true, windowsOpen: false, doorsOpen: false, trunkOpen: false, frunkOpen: false,
@@ -488,6 +488,16 @@ describe('MateLink API transport', () => {
       chargeLimitSoc: null, chargerPhases: null, chargeCurrentRequest: null, chargeCurrentRequestMax: null, chargePortDoorOpen: null,
       isPreconditioning: null, geofence: null, fieldSources: {},
     })
+  })
+
+  it.each([{ charging_details: {}, missing: true }, { charging_details: { charger_power: null }, missing: false },
+    { charging_details: null, missing: false }, { charging_details: { charger_power: 0 }, missing: false },
+    { charging_details: { charger_power: -1 }, missing: false }])('distinguishes omitted charging power from explicit null, invalid and real zero: $charging_details', async ({ charging_details, missing }) => {
+    const { api } = await modules()
+    mocks.request.mockResolvedValue({ statusCode: 200, data: { data: { status: { charging_details } } }, header: {} })
+    const value = await api.matelinkApi.getCarSnapshot(11)
+    expect(value.missingFields?.includes('chargerPower')).toBe(missing)
+    expect(value.chargerPower).toBe(charging_details?.charger_power === 0 ? 0 : null)
   })
 
   it('preserves canonical source record identity in normalizeDrive and normalizeCharge', async () => {
