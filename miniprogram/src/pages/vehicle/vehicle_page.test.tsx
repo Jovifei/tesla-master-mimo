@@ -104,6 +104,22 @@ async function mount(openDiagnostics = true) {
   return renderer!
 }
 const visible = () => JSON.stringify(renderer!.toJSON())
+it('hands the exact recent trip identity to the drives tab without location or account tokens', async () => {
+  const raw = { drive_id: 5, session_id: 'trip-5', source: 'telemetry_mqtt', source_instance_id: 'collector-A',
+    source_vehicle_id: 'car-A', source_record_id: 'record-5', quality_state: 'observed',
+    start_date: '2026-12-05T04:00:00Z', end_date: '2026-12-05T04:10:00Z',
+    start_address: '合成起点', end_address: '合成终点', odometer_details: { odometer_distance: 14.2 } }
+  platform.request.mockImplementation(async ({ url }: { url: string }) => url.includes('/drives?')
+    ? respond({ drives: [raw], meta: { page: 1, show: 20, total_pages: 1 } }) : online(url))
+  const page = await mount(false)
+  await act(async () => { page.root.findByProps({ className: 'dashboard-recent-drive' }).props.onClick() })
+  expect(platform.switchTab).toHaveBeenCalledWith({ url: '/pages/drives/index' })
+  const { getApiSessionGeneration } = await import('../../services/api')
+  expect(platform.values.get('matelink.ui.drive-detail.v1')).toEqual({ userId: 'a', origin: 'https://api.example.test',
+    stableVehicleId: 'uid7', sessionGeneration: getApiSessionGeneration(), at: expect.any(Number),
+    drive: { id: '5', sessionId: 'trip-5', source: 'telemetry_mqtt', sourceInstanceId: 'collector-A', sourceVehicleId: 'car-A',
+      sourceRecordId: 'record-5', startDate: raw.start_date, endDate: raw.end_date } })
+})
 it('opens the real readiness panel from More for the same signed-in owner', async () => {
   platform.values.set('matelink.ui.data-status.v1', { userId: 'a', origin: 'https://api.example.test', at: Date.now() })
   platform.request.mockImplementation(async ({ url }: { url: string }) => online(url))

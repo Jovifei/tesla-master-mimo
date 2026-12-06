@@ -27,6 +27,7 @@ import { carSelectionStorageKey, type Car, type CarStatus, type ReadinessItem, t
 import { readAppSession } from '../../services/session'
 import { useSessionRecoveryReload } from '../../services/use_session_recovery'
 import { consumeDataStatus } from '../../services/data_status_intent'
+import { clearDriveDetail, requestDriveDetail } from '../../services/drive_detail_intent'
 import { createRequestScopeGate } from '../../domain/request_scope'
 import { readCarsCache } from '../../services/cars_cache'
 import { readVehicleCache, writeVehicleCache } from '../../services/vehicle_cache'
@@ -922,6 +923,19 @@ export default function VehiclePage() {
   const navigate = (url: string) => { void Taro.navigateTo({ url }) }
   const settings = () => navigate('/pages/tools/index?kind=settings')
   const openBattery = () => navigate('/pages/insights/index?kind=battery')
+  const openRecentDrive = () => {
+    let requested = false
+    try {
+      clearDriveDetail(Taro)
+      const session = readAppSession(Taro), origin = getApiOrigin(), generation = getApiSessionGeneration()
+      if (foreground.current && session?.userId && car && recentDrive && pageOwner.current === `${session.userId}:${generation}` &&
+          pageOrigin.current === origin && selectedStableId.current === car.stableId) {
+        requested = requestDriveDetail(Taro, { userId: session.userId, origin, stableVehicleId: car.stableId, sessionGeneration: generation }, recentDrive)
+      }
+    } catch { /* Unavailable session/storage cannot authorize a record target. */ }
+    if (!requested) void Taro.showModal({ title: '无法定位最近行程', content: '记录身份暂不可验证，已保留行程列表供查看。', showCancel: false })
+    void Taro.switchTab({ url: '/pages/drives/index' })
+  }
   const locationText = locationDisplayText({ geofence: status?.geofence, location: status?.location, recentDrive })
   const coordinates = status?.location ? `${status.location.latitude.toFixed(4)}, ${status.location.longitude.toFixed(4)}` : null
   const location = locationText && locationText === coordinates ? '已获取位置 · 点击查看地图' : locationText ?? '暂无数据'
@@ -988,7 +1002,7 @@ export default function VehiclePage() {
           {currentSocHistory?.error ? <View className="dashboard-soc-failure"><Text>电量历史读取失败</Text><Button className="dashboard-text-button" ariaLabel="重试电量历史" disabled={socLoading} onClick={() => { setSocLoading(true); setSocRetry(value => value + 1) }}>重试</Button></View> : null}
           <DailySocTrend trend={socTrend} windowDays={socWindow} notice={socNotice} timeWindow={currentSocHistory?.history ? { start: currentSocHistory.history.meta.window_start, end: currentSocHistory.history.meta.window_end } : undefined} loading={socLoading} onWindowChange={days => { if (days !== socWindow && car.remoteVerified !== false && socKey) setSocLoading(true); setSocWindow(days) }} />
         </View> : null}
-        {recentDrive ? <DashboardRecentDrive drive={recentDrive} onOpen={() => { void Taro.switchTab({ url: '/pages/drives/index' }) }} /> : null}
+        {recentDrive ? <DashboardRecentDrive drive={recentDrive} onOpen={openRecentDrive} /> : null}
         {newTrip ? <View className="dashboard-new-trip">
           <View className="dashboard-new-trip-main">
             <DashboardIcon name="car" tone="primary" />

@@ -1,4 +1,4 @@
-import { driveConsumptionPoints } from '../../domain/drive_consumption'
+import { driveConsumptionPoints, driveEnergyReading } from '../../domain/drive_consumption'
 import InfoTip from '../../components/InfoTip'
 import { VerticalDayStack } from '../../components/PresentationControls'
 import { calendarHistoryGroups, civilDay, historyDayGroups } from '../../domain/ui_presentation'
@@ -25,6 +25,7 @@ import type { ParkedDetail } from '../../services/analysis_types'
 import { createParkedProofVerifier, parkedProofKey, type ParkedCandidate } from '../../services/parked_proof'
 import { carSelectionStorageKey, type Car, type Drive, type HistoryPage, type HistoryPageMeta } from '../../services/types'
 import { readAppSession } from '../../services/session'
+import { clearDriveDetail, consumeDriveDetail, currentDriveDetailIntent, matchesDriveDetailTarget, type DriveDetailIntent } from '../../services/drive_detail_intent'
 import { useSessionRecoveryReload } from '../../services/use_session_recovery'
 import { historyCacheKey, readHistoryCache, writeHistoryCache } from '../../services/history_cache'
 import LoadingIndicator from '../../components/LoadingIndicator'
@@ -51,24 +52,16 @@ function value(value: string | number | null | undefined): string {
 }
 
 function energyValue(item: Drive): number | null {
-  const number = item.energy?.quality === 'unknown' || !item.energy ? null : item.energy.energyKwh
-  return number != null && Number.isFinite(number) ? number : null
+  return driveEnergyReading(item).totalKwh
 }
 function metric(number: number | null | undefined, unit: string): string {
   return number == null || !Number.isFinite(number) ? copy('common.noData') : `${displayNumber(number)} ${unit}`
 }
 function efficiency(item: Drive): number | null {
-  const number = item.energy?.quality === 'unknown' ? null : item.energy?.efficiencyWhKm
-  return number != null && Number.isFinite(number) ? number / 10 : null
+  return driveEnergyReading(item).averageKwh100Km
 }
 function listEnergyReading(item: Drive) {
-  const average = efficiency(item)
-  if (average != null) return { label: copy('drives.energyUse'), value: average, unit: 'kWh/100km', digits: 1 }
-  const total = energyValue(item)
-  if (total != null) return { label: copy('drives.totalEnergy'), value: total, unit: 'kWh', digits: 2 }
-  const covered = item.coveredEnergy?.energyKwh
-  if (covered != null && Number.isFinite(covered)) return { label: copy('drives.coveredEnergy'), value: covered, unit: 'kWh', digits: 2 }
-  return { label: copy('drives.energyUse'), value: null }
+  return { label: copy('drives.energyUse'), value: efficiency(item), unit: 'kWh/100km', digits: 1 }
 }
 function duration(minutes: number | null) {
   return { value: minutes != null && Number.isFinite(minutes) && minutes >= 0 ? minutes : null, unit: '分钟' }
@@ -85,6 +78,7 @@ export default function DrivesPage() {
   const [detailTab, setDetailTab] = useState<'speed' | 'power' | 'consumption' | 'battery'>('speed')
   const daySelection = useRef<{ owner: string; scope: string; key: string } | null>(null)
   const initialDaySelection = useRef<{ scope: string; key: string; authoritative: boolean } | null>(null)
+  const [dashboardSelectionEpoch, setDashboardSelectionEpoch] = useState(0)
   const [cars, setCars] = useState<Car[]>([])
   const [car, setCar] = useState<Car | null>(null)
   const [items, setItems] = useState<Drive[]>([])
@@ -176,6 +170,7 @@ export default function DrivesPage() {
   const loadingMoreRef = useRef(false)
   const pageRef = useRef(0)
   const lifecycleEpoch = useRef(0)
+  const dashboardIntent = useRef<{ intent: DriveDetailIntent; epoch: number } | null>(null)
   const displayOwner = useRef<string | null>(null)
   const scopeGate = useRef(createRequestScopeGate())
   const currentOwner = () => {
@@ -350,7 +345,8 @@ export default function DrivesPage() {
     }
   }
 
-  const load = async () => {
+  const load = async (intent: DriveDetailIntent | null = null) => {
+    dashboardIntent.current = null
     invalidatePage()
     verifiedCarRef.current = false
     setOffline(false)
@@ -372,6 +368,7 @@ export default function DrivesPage() {
     displayOwner.current = currentOwner()
     setError(null)
     setLoading(true)
+    dashboardIntent.current = intent ? { intent, epoch: pageEpoch } : null
     try {
       const cachedCars = readCarsCache(Taro, session.userId, getApiOrigin())
       const stored = Taro.getStorageSync(carSelectionStorageKey(session.userId))
@@ -433,6 +430,21 @@ export default function DrivesPage() {
     setLoading(true)
     await ensureWechatSession()
     if (!pageVisible.current || showEpoch !== lifecycleEpoch.current) return
+    const session = readAppSession(Taro)
+    let intent: DriveDetailIntent | 'rejected' | null = null
+    try {
+      const origin = session?.userId ? getApiOrigin() : ''
+      intent = consumeDriveDetail(Taro, { userId: session?.userId ?? '', origin, sessionGeneration: getApiSessionGeneration() })
+    } catch {
+      try { clearDriveDetail(Taro) } catch { /* unavailable storage cannot authorize a target */ }
+    }
+    if (intent) {
+      void setSelected(null)
+      const owner = currentOwner(), loadingPage = load(intent === 'rejected' ? null : intent), epoch = lifecycleEpoch.current
+      await loadingPage
+      if (intent === 'rejected' && pageVisible.current && epoch === lifecycleEpoch.current && owner === currentOwner()) setError('最近行程定位已失效，请从当前列表选择记录。')
+      return
+    }
     const context = detailContext.current
     const sameOwner = () => {
       try {
@@ -480,6 +492,7 @@ export default function DrivesPage() {
   useSessionRecoveryReload(() => { if (pageVisible.current) void showPage() })
   useDidShow(() => { void showPage() })
   useDidHide(() => {
+    dashboardIntent.current = null
     const context = detailContext.current
     detailCacheBaseline.current = null
     if (context) {
@@ -491,10 +504,11 @@ export default function DrivesPage() {
     }
     pageVisible.current = false; displayedMapEvidence.current = null; fittedMapEvidence.current = null; fittingMapAttempt.current = null; invalidatePage(); setSelectedState(null); closeParked(); void nativeTabBar(false)
   })
-  useUnload(() => { pageVisible.current = false; detailContext.current = null; detailCacheBaseline.current = null; fittingMapAttempt.current = null; invalidatePage(); closeParked(); void nativeTabBar(false) })
+  useUnload(() => { dashboardIntent.current = null; pageVisible.current = false; detailContext.current = null; detailCacheBaseline.current = null; fittingMapAttempt.current = null; invalidatePage(); closeParked(); void nativeTabBar(false) })
   usePageScroll(event => { if (pageVisible.current && !detailContext.current) listScrollTop.current = event.scrollTop })
 
   const selectCar = (event: { detail: { value: number | string } }) => {
+    dashboardIntent.current = null
     const next = cars[Number(event.detail.value)]
     const session = readAppSession(Taro)
     if (!next || !session?.userId) return
@@ -538,22 +552,33 @@ export default function DrivesPage() {
   }
   const closeParked = () => { setParkedOpen(null); setParkedCloud(null); void nativeTabBar(false) }
 
-  const openDetail = async (item: Drive) => {
+  const openDetail = async (item: Drive, fromDashboard = false) => {
     if (!car) return
-    const canonical = itemsRef.current.find(row => sameHistoryIdentity(row, item))
+    const canonical = itemsRef.current.find(row => sameHistoryIdentity(row, item) && (!fromDashboard || row.id === item.id &&
+      sameEnergyInstant(row.startDate, item.startDate) && sameEnergyInstant(row.endDate, item.endDate)))
     if (!canonical || canonical.id !== item.id || isHistoryQuarantined(canonical) || isHistoryQuarantined(item)) return
     let ticket: { isCurrent(): boolean }
     try { ticket = scopeGate.current.begin('detail') } catch { return }
-    if (ticket.isCurrent()) { setSelected(canonical); setSelectedEvidence(null); setMapFailed(false); setRouteStatus('unavailable') }
+    const owner = currentOwner()
+    const isCurrent = () => {
+      if (!ticket.isCurrent()) return false
+      if (!fromDashboard) return true
+      try {
+        const userId = readAppSession(Taro)?.userId, stored = userId ? Taro.getStorageSync(carSelectionStorageKey(userId)) : null
+        return pageVisible.current && owner === currentOwner() && (!stored || String(stored) === car.stableId)
+      } catch { return false }
+    }
+    if (isCurrent()) { if (!fromDashboard) void setSelected(canonical); setSelectedEvidence(null); setMapFailed(false); setRouteStatus('unavailable') }
     try {
       if (!verifiedCarRef.current || car.remoteVerified === false) return
       setRouteStatus('loading')
-      const evidence = await analysisApi.getDriveEvidence(car, item.id, { isCurrent: ticket.isCurrent })
-      if (!ticket.isCurrent()) return
+      const evidence = await analysisApi.getDriveEvidence(car, item.id, { isCurrent })
+      if (!isCurrent()) return
       const detail = evidence.drive
-      if (detail && sameHistoryIdentity(canonical, detail)) {
+      if (detail && sameHistoryIdentity(canonical, detail) && (!fromDashboard || detail.id === canonical.id &&
+          sameEnergyInstant(canonical.startDate, detail.startDate) && sameEnergyInstant(canonical.endDate, detail.endDate))) {
         const state = acceptHistoryDetail({ pages: pagesRef.current, items: itemsRef.current, page: pageRef.current }, canonical, detail)
-        if (state.items === itemsRef.current) { setRouteStatus('unavailable'); return }
+        if (state.items === itemsRef.current) { setRouteStatus('unavailable'); if (fromDashboard) setError('最近行程详情无法验证，请从当前列表选择记录。'); return }
         itemsRef.current = state.items
         pagesRef.current = state.pages
         setItems(state.items)
@@ -566,9 +591,9 @@ export default function DrivesPage() {
         setError(null)
         const session = readAppSession(Taro)
         if (session?.userId) setCacheWarning(!writeHistoryCache(Taro, historyCacheKey('drives', session.userId, car.stableId, getApiOrigin()), state.items))
-      } else setRouteStatus('unavailable')
+      } else { setRouteStatus('unavailable'); if (fromDashboard) setError('最近行程详情身份或时间窗已变化，请从当前列表选择记录。') }
     } catch (reason) {
-      if (ticket.isCurrent()) { setRouteStatus('failed'); setError(errorMessage(reason)) }
+      if (isCurrent()) { setRouteStatus('failed'); setError(errorMessage(reason)) }
     }
   }
 
@@ -606,6 +631,33 @@ export default function DrivesPage() {
     try { return JSON.stringify([getApiOrigin(), daySession.userId, getApiSessionGeneration(), car.stableId]) } catch { return null }
   })()
   const dayScope = dayOwner ? JSON.stringify([dayOwner, query]) : null
+  useEffect(() => {
+    const pending = dashboardIntent.current
+    if (!pending || loading || !pageVisible.current) return
+    if (pending.epoch !== lifecycleEpoch.current) { dashboardIntent.current = null; return }
+    const session = readAppSession(Taro)
+    if (!session?.userId || !car || !verifiedCarRef.current || car.remoteVerified === false || !currentDriveDetailIntent(pending.intent,
+      { userId: session.userId, origin: getApiOrigin(), stableVehicleId: car.stableId, sessionGeneration: getApiSessionGeneration() })) {
+      dashboardIntent.current = null
+      setError('最近行程作用域无法验证，请从当前列表选择记录。')
+      return
+    }
+    const matches = (interval?.items ?? items).filter(row => matchesDriveDetailTarget(pending.intent, row))
+    if (matches.length === 0 && !interval && !error) return
+    dashboardIntent.current = null
+    const target = matches.length === 1 ? matches[0] : null
+    const day = target ? civilDay(target.startDate) : null
+    if (!target || !day || !dayOwner) { setError('未找到唯一匹配的最近行程，请从当前列表选择记录。'); return }
+    // A dashboard target may bypass saved filters once; normal tab visits keep their saved range.
+    const nextQuery = filterHistory([target], queryRef.current).length ? queryRef.current : normalizeHistoryQuery({ ...emptyHistoryQuery(), startDate: day, endDate: day })
+    setQuery(nextQuery)
+    daySelection.current = { owner: dayOwner, scope: JSON.stringify([dayOwner, nextQuery]), key: day }
+    setDashboardSelectionEpoch(epoch => epoch + 1)
+    if (!itemsRef.current.some(row => matchesDriveDetailTarget(pending.intent, row))) {
+      itemsRef.current = sortHistoryByStartDate([...itemsRef.current, target]); setItems(itemsRef.current)
+    }
+    void openDetail(target, true)
+  }, [car, items, interval, loading, error, dayOwner])
   useEffect(() => {
     if (dayOwner && daySelection.current && (daySelection.current.owner !== dayOwner || !loading && daySelection.current.scope !== dayScope)) daySelection.current = null
   }, [dayOwner, dayScope, loading])
@@ -700,7 +752,7 @@ export default function DrivesPage() {
           <Text className="section-title">行程历史</Text>
           {historyItems.length === 0 && visibleItems.length === 0 && trustedItems.length > 0 ? <Text className="muted">{copy('history.noMatchedDrives')}</Text> : null}
           {loading && trustedItems.length === 0 ? <View className="history-day-placeholder"><LoadingIndicator label="正在读取行程与日期…" compact /></View> : <VerticalDayStack groups={dayGroups} initialKey={initialDay}
-            scopeKey={dayScope ?? ''} loading={loading} rememberedKey={rememberedDay}
+            scopeKey={JSON.stringify([dayScope, dashboardSelectionEpoch])} loading={loading} rememberedKey={rememberedDay}
             onSelection={key => { if (dayOwner && dayScope) daySelection.current = key ? { owner: dayOwner, scope: dayScope, key } : null }}>
           {group => group.items.map(item => item.kind === 'parked' ? (
             <View key={item.key} className="history-record history-parked" onClick={() => { void openParked(item) }}>
@@ -749,6 +801,7 @@ export default function DrivesPage() {
                 <MetricValue presentation="telemetry" label={copy('history.duration')} value={duration(item.drive.durationMinutes).value} unit={duration(item.drive.durationMinutes).unit} icon="metricTime" digits={Number.isInteger(item.drive.durationMinutes) ? 0 : 1} />
                 <MetricValue presentation="telemetry" label="最高速度" value={peakSpeedKmh(item.drive)} unit="km/h" icon="metricSpeed" digits={Number.isInteger(peakSpeedKmh(item.drive)) ? 0 : 1} />
               </View>
+              <Text className="muted history-record-energy-note">{driveEnergyReading(item.drive).note}</Text>
               <HistoryRecordAction label={`行程 ${historyDetailDateTime(item.drive.startDate)}`} onOpen={() => { void openDetail(item.drive) }}
                 onBack={hasDetailRecord && detailRecordKey === item.key ? closeDetail : undefined}
                 headerTop={navGeo.navBarTop} headerHeight={navGeo.headerTotalHeight} />
