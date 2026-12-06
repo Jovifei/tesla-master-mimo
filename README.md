@@ -1,6 +1,6 @@
 # Tesla MateLink MIMO
 
-当前工程审核与问题记录：[Docs 入口](docs/README.md)。审核以最新 `main` 为准；代码同步、手机安装和线上部署状态分别记录。
+从 [现行项目交接](docs/handbook/README.md) 进入 [需求与验收](docs/handbook/USER-REQUIREMENTS.md)、[下一阶段计划](docs/handbook/NEXT-STAGE-20261206.md) 和 [文档索引](docs/README.md)。源码、手机实装、线上灰度和发布分别核对。变更追溯见 [执行规范](docs/EXECUTION-PLAYBOOK.md) 和 [版本记录](docs/版本记录.md)。
 
 提交与版本追溯：[提交规范](docs/提交规范.md) · [版本记录](docs/版本记录.md)。暂用候选的主干合并不等于正式发布。
 

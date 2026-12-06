@@ -1,5 +1,12 @@
 # MateLink Documentation Index
 
+## 当前需求、进度和计划
+
+- [交接入口](handbook/README.md) 汇总当前需求、阶段门槛和执行手册。
+- [当前状态](handbook/CURRENT-STATE.md) 记录源码、实装包和未验项。
+- [App 全盘审核](handbook/APP-REVIEW-20261206.md) 和 [下阶段计划](handbook/NEXT-STAGE-20261206.md) 记录本轮对照、阶段顺序和出关条件。
+- [微信项目开发纪律](PROJECT-REQUIREMENTS.md) 仍用于小程序工程。
+
 > **Notice**: Historical documentation in subdirectories serves as audit evidence and historical records only; it does NOT represent current active configuration. Always consult the root authority files for current contracts and configuration.
 
 ## Current Authority & Index Files (Root)
@@ -11,7 +18,7 @@
 - [APP-ISSUE-VERSIONS.md](APP-ISSUE-VERSIONS.md) - Issues tracked across application versions.
 - [BUG-REGISTER.md](BUG-REGISTER.md) - Historical bug catalog and resolutions.
 - [CHANGE-INDEX.md](CHANGE-INDEX.md) - Change index and delivery milestones.
-- [LOCAL-CONFIG.md](LOCAL-CONFIG.md) - Local development environment conventions.
+- [Local execution checklist](EXECUTION-PLAYBOOK.md) - Local preflight and development verification.
 
 ## Categorized Historical Archives
 
