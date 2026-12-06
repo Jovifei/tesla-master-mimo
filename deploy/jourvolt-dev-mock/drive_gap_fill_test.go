@@ -41,3 +41,61 @@ func TestDriveCarryForwardKeepsObservedIntegralsSeparate(t *testing.T) {
 		t.Fatalf("unexpected integral: %#v ok=%v", got, ok)
 	}
 }
+
+func TestDriveCarryForwardRejectsUnplacedAndConflictingSamples(t *testing.T) {
+	start := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+	a, b := 6.0, 9.0
+	for _, samples := range [][]drivePowerSample{
+		{{At: start, PowerKW: &a}, {At: time.Time{}, PowerKW: nil}},
+		{{At: start, PowerKW: &a}, {At: start.Add(time.Second), PowerKW: &a}, {At: start.Add(time.Second), PowerKW: &b}},
+	} {
+		if result, ok := integrateDrivePowerWithGapFill(start, start.Add(time.Minute), samples, 5); ok {
+			t.Fatalf("ambiguous observation admitted: %#v", result)
+		}
+	}
+}
+
+func TestDriveCarryContractKeepsFractionalSeconds(t *testing.T) {
+	start := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+	end := start.Add(1000000400 * time.Nanosecond)
+	power := 6.0
+	points := []drivePowerSample{{At: start, PowerKW: &power}, {At: start.Add(500000333 * time.Nanosecond), PowerKW: &power}}
+	integral, ok := integrateDrivePowerWithGapFill(start, end, points, 5)
+	if !ok {
+		t.Fatal("fractional sample rejected")
+	}
+	session := telemetrySession{Source: "teslamate_archive", StartAt: start, EndAt: &end}
+	item := map[string]any{"start_date": start.Format(time.RFC3339Nano), "end_date": end.Format(time.RFC3339Nano)}
+	net := drivePowerEnergyContract(item, session, integral)["net_energy"].(map[string]any)
+	observed := net["coverage_seconds"].(float64)
+	filled := net["gap_fill_seconds"].(float64)
+	if observed != integral.CoverageSeconds || filled != integral.GapFillSeconds || observed+filled > integral.WindowSeconds+1e-9 {
+		t.Fatalf("inconsistent fractional duration: %#v", net)
+	}
+}
+
+func TestExtendedPackCalibrationWindowAndMarker(t *testing.T) {
+	start := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	session := telemetrySession{StartAt: start, EndAt: &end}
+	item := map[string]any{"start_date": start.Format(time.RFC3339Nano), "end_date": end.Format(time.RFC3339Nano)}
+	integral := drivePowerIntegral{EnergyKwh: 3, CoverageSeconds: 3000, WindowSeconds: 3600, GapFillSeconds: 600, ObservedStartAt: start}
+	cal := drivePackCalibration{Start: start.Add(-52 * time.Hour), End: start.Add(-51 * time.Hour), ChargeSign: 1, extended: true}
+	contract := drivePackContract(item, session, integral, cal)
+	if contract == nil || contract["net_energy"].(map[string]any)["activity_evidence"] != "same_vehicle_historical_calibration" {
+		t.Fatal("eligible historical calibration missing")
+	}
+	cal.End = start.Add(-72*time.Hour - time.Second)
+	if drivePackContract(item, session, integral, cal) != nil {
+		t.Fatal("calibration beyond 72 hours admitted")
+	}
+	cal.End = start.Add(time.Second)
+	if drivePackContract(item, session, integral, cal) != nil {
+		t.Fatal("future calibration admitted")
+	}
+	cal.End = start.Add(-51 * time.Hour)
+	integral.GapFillSeconds = 0
+	if drivePackContract(item, session, integral, cal) != nil {
+		t.Fatal("extended calibration without gap fill admitted")
+	}
+}

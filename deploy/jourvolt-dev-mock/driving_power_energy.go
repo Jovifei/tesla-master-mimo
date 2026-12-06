@@ -56,14 +56,16 @@ func integrateDrivePowerWithGapFill(start, end time.Time, samples []drivePowerSa
 		return drivePowerIntegral{}, false
 	}
 	type grouped struct {
-		at       time.Time
-		power    *float64
-		conflict bool
+		at    time.Time
+		power *float64
 	}
 	groups := make(map[int64]grouped, len(samples))
 	for _, sample := range samples {
+		if sample.At.IsZero() {
+			return drivePowerIntegral{}, false
+		}
 		at := sample.At.UTC()
-		if at.IsZero() || at.Before(start) || at.After(end) {
+		if at.Before(start) || at.After(end) {
 			continue
 		}
 		value := sample.PowerKW
@@ -72,8 +74,8 @@ func integrateDrivePowerWithGapFill(start, end time.Time, samples []drivePowerSa
 		}
 		key := at.UnixNano()
 		old, exists := groups[key]
-		if exists && (old.conflict || old.power == nil || value == nil || *old.power != *value) {
-			groups[key] = grouped{at: at, conflict: true}
+		if exists && (old.power == nil || value == nil || *old.power != *value) {
+			return drivePowerIntegral{}, false
 		} else {
 			groups[key] = grouped{at: at, power: value}
 		}
@@ -86,9 +88,7 @@ func integrateDrivePowerWithGapFill(start, end time.Time, samples []drivePowerSa
 	result := drivePowerIntegral{WindowSeconds: end.Sub(start).Seconds()}
 	var held *float64
 	for i, point := range points {
-		if point.conflict {
-			held = nil
-		} else if point.power != nil {
+		if point.power != nil {
 			held = point.power
 			if result.ObservedStartAt.IsZero() {
 				result.ObservedStartAt = point.at
@@ -105,7 +105,7 @@ func integrateDrivePowerWithGapFill(start, end time.Time, samples []drivePowerSa
 		if seconds <= 0 {
 			continue
 		}
-		if i+1 < len(points) && point.power != nil && !points[i+1].conflict && points[i+1].power != nil && seconds <= maxGapSeconds {
+		if i+1 < len(points) && point.power != nil && points[i+1].power != nil && seconds <= maxGapSeconds {
 			energy := (*point.power/2 + *points[i+1].power/2) * seconds / 3600
 			result.CoveredEnergyKwh += energy
 			result.CoverageSeconds += seconds
@@ -375,7 +375,9 @@ func drivePowerEnergyContract(item map[string]any, session telemetrySession, int
 	if integral.GapFillSeconds > 0 {
 		net := metric["net_energy"].(map[string]any)
 		net["gap_fill_method"] = "last_valid_sample"
-		net["gap_fill_seconds"] = batteryHealthRound(integral.GapFillSeconds, 2)
+		net["gap_fill_seconds"] = integral.GapFillSeconds
+		net["coverage_seconds"] = integral.CoverageSeconds
+		net["coverage_ratio"] = integral.CoverageSeconds / integral.WindowSeconds
 		net["observed_start_at"] = integral.ObservedStartAt.UTC().Format(time.RFC3339Nano)
 	}
 	return metric

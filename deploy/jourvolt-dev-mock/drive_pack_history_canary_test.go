@@ -110,19 +110,23 @@ FROM (SELECT $7::timestamptz + n*interval '1 second' AS at,n FROM generate_serie
 	if err != nil || !found {
 		t.Fatalf("detail found=%v err=%v", found, err)
 	}
-	listCovered, listOK := list[0]["covered_net_energy"].(map[string]any)
-	detailCovered, detailOK := detail["covered_net_energy"].(map[string]any)
-	if !listOK || !detailOK || !reflect.DeepEqual(listCovered, detailCovered) {
-		t.Fatalf("aged historical calibration must produce matching covered results")
+	listContract, listOK := list[0]["energy_contract"].(map[string]any)
+	detailContract, detailOK := detail["energy_contract"].(map[string]any)
+	if !listOK || !detailOK || !reflect.DeepEqual(listContract, detailContract) {
+		t.Fatalf("aged historical calibration must produce matching estimated results")
 	}
-	if ratio, ok := listCovered["coverage_ratio"].(float64); !ok || ratio <= 0 || ratio >= drivePowerMinCoverageRatio {
-		t.Fatalf("wrong partial coverage %v", listCovered["coverage_ratio"])
+	listNet, ok := listContract["net_energy"].(map[string]any)
+	if !ok || listNet["gap_fill_method"] != "last_valid_sample" {
+		t.Fatalf("missing gap fill contract: %#v", listContract)
+	}
+	if ratio, ok := listNet["coverage_ratio"].(float64); !ok || ratio <= 0 || ratio >= drivePowerMinCoverageRatio {
+		t.Fatalf("wrong observed coverage %v", listNet["coverage_ratio"])
 	}
 	service.config.HistoricalPackScope = nil
 	checkDefault()
 	service.config.HistoricalPackScope = &telemetryHistoricalPackScope{UserID: user, VehicleID: car}
-	if historyHasNumericEnergy(list[0]) || historyHasNumericEnergy(detail) {
-		t.Fatal("partial covered energy was promoted to whole-trip energy")
+	if !historyHasNumericEnergy(list[0]) || !historyHasNumericEnergy(detail) {
+		t.Fatal("gap-filled energy was not available in the list and detail")
 	}
 	if foreign, _, _, _, err := service.historyPageContext(ctx, other, otherCar, "drive", time.Time{}, time.Time{}, 1, 20); err != nil || len(foreign) != 0 {
 		t.Fatal("other owner and vehicle must not receive the drive")
@@ -143,6 +147,27 @@ FROM (SELECT $7::timestamptz + n*interval '1 second' AS at,n FROM generate_serie
 	distantStart := charge.EndAt.Add(drivePackCalibrationAge + time.Second)
 	if _, ok := service.drivePackHistoricalCalibrationContext(ctx, user, car, distantStart, distantStart.Add(time.Minute), nil); ok {
 		t.Fatal("calibration farther than 48 hours was accepted")
+	}
+	start72 := charge.EndAt.Add(72 * time.Hour)
+	if _, ok := service.drivePackHistoricalCalibrationWithin(ctx, user, car, start72, start72.Add(time.Minute), nil, 72*time.Hour, true); !ok {
+		t.Fatal("previous calibration exactly 72 hours from the drive was rejected")
+	}
+	startAfter72 := start72.Add(time.Second)
+	if _, ok := service.drivePackHistoricalCalibrationWithin(ctx, user, car, startAfter72, startAfter72.Add(time.Minute), nil, 72*time.Hour, true); ok {
+		t.Fatal("previous calibration more than 72 hours from the drive was accepted")
+	}
+	if _, ok := service.drivePackHistoricalCalibrationWithin(ctx, other, car, start72, start72.Add(time.Minute), nil, 72*time.Hour, true); ok {
+		t.Fatal("different owner borrowed extended calibration")
+	}
+	_, err = db.pool.Exec(ctx, `INSERT INTO jourvolt_drive_sensor_samples(user_id,vehicle_id,event_id,field_name,observed_at,observed_at_text,value,unit,source,time_basis,quality,value_hash)
+SELECT $1,$2,'trend-'||n::text,'Soc',at,to_char(at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),CASE n WHEN 0 THEN 70 ELSE 66 END,'%','telemetry_mqtt','collector_received_at','observed','test'
+FROM (SELECT $3::timestamptz + n*interval '90 seconds' AS at,n FROM generate_series(0,1)n) q`, user, car, start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	window := telemetrySession{StartAt: start, EndAt: &end}
+	if !service.driveSOCSupportsEnergy(ctx, user, car, window, 1) || service.driveSOCSupportsEnergy(ctx, user, car, window, -1) || service.driveSOCSupportsEnergy(ctx, other, car, window, 1) {
+		t.Fatal("same-trip SOC direction corroboration failed")
 	}
 	cache := make(map[string]drivePackHistoricalCacheEntry)
 	if _, ok := service.drivePackHistoricalCalibrationContext(ctx, user, car, start, end, cache); !ok {

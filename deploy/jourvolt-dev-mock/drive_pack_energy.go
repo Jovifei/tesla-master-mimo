@@ -32,6 +32,7 @@ type drivePackCalibration struct {
 	SampleCount                                                int
 	AgreementRatio, CounterKwh, IntegralRatio, CoverageSeconds float64
 	interpolatedVoltage                                        bool
+	extended                                                   bool
 }
 
 func drivePackPowerSamples(samples []driveSensorSample) []drivePackPoint {
@@ -303,7 +304,17 @@ func drivePackCandidate(item map[string]any, session telemetrySession) bool {
 }
 
 func drivePackContract(item map[string]any, session telemetrySession, integral drivePowerIntegral, cal drivePackCalibration) map[string]any {
-	if session.EndAt == nil || cal.End.Before(session.StartAt.Add(-drivePackCalibrationAge)) || cal.Start.After(session.EndAt.Add(drivePackCalibrationAge)) {
+	if session.EndAt == nil {
+		return nil
+	}
+	age := drivePackCalibrationAge
+	if cal.extended {
+		age = 72 * time.Hour
+		if integral.GapFillSeconds <= 0 || cal.End.After(session.StartAt) {
+			return nil
+		}
+	}
+	if cal.End.Before(session.StartAt.Add(-age)) || cal.Start.After(session.EndAt.Add(age)) {
 		return nil
 	}
 	polarity := "positive_current_charging"
@@ -321,12 +332,15 @@ func drivePackContract(item map[string]any, session telemetrySession, integral d
 	}
 	if integral.GapFillSeconds > 0 {
 		metric["gap_fill_method"] = "last_valid_sample"
-		metric["gap_fill_seconds"] = batteryHealthRound(integral.GapFillSeconds, 2)
+		metric["gap_fill_seconds"] = integral.GapFillSeconds
 		metric["observed_start_at"] = integral.ObservedStartAt.UTC().Format(time.RFC3339Nano)
 	}
 	if cal.interpolatedVoltage {
 		metric["calibration_voltage_basis"] = "interpolated_bracketing_observations"
 		metric["calibration_max_voltage_offset_seconds"] = drivePackChargeVoltageOffset.Seconds()
+	}
+	if cal.extended {
+		metric["activity_evidence"] = "same_vehicle_historical_calibration"
 	}
 	return map[string]any{"version": 1, "net_energy": metric}
 }
