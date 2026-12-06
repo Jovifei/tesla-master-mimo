@@ -679,8 +679,13 @@
 
 @include history-list.history-list-ui;
 
-.drives-page .history-record-metrics .metric:first-child {
-  flex-grow: 1.85 !important;
+.drives-page .history-record-metrics {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  row-gap: 10rpx;
+
+  .metric:nth-child(even) { border-right: 0 !important; }
+  .metric-reading { flex-wrap: nowrap !important; }
 }
 
 
