@@ -21,3 +21,12 @@ test('requires the authenticated fixture content on the basic page', async () =>
   const driver = { go: async () => ({ path: 'pages/drives/index' }), es: async () => [] }
   await assert.rejects(checkSimulatorEntry(driver, entry), /history-interval/)
 })
+
+test('checks the authorization fixture text inside the rendered page', async () => {
+  const entry = entries.find(item => item.route === '/pages/auth/index')
+  const driver = {
+    go: async () => ({ path: 'pages/auth/index' }),
+    text: async selector => ({ '.subpage-title': 'Tesla 官方授权', '.page': '合成数据模式下授权不可用' }[selector] || ''),
+  }
+  assert.equal((await checkSimulatorEntry(driver, entry)).title, 'Tesla 官方授权')
+})

@@ -123,9 +123,12 @@ it('hands the exact recent trip identity to the drives tab without location or a
     source_vehicle_id: 'car-A', source_record_id: 'record-5', quality_state: 'observed',
     start_date: '2026-12-05T04:00:00Z', end_date: '2026-12-05T04:10:00Z',
     start_address: '合成起点', end_address: '合成终点', odometer_details: { odometer_distance: 14.2 } }
+  const quarantined = { ...raw, drive_id: 6, session_id: 'quarantined-trip', source_record_id: 'record-6',
+    start_date: '2026-12-05T04:20:00Z', end_date: '2026-12-05T04:30:00Z', quality_state: 'quarantined', start_address: '隔离记录' }
   platform.request.mockImplementation(async ({ url }: { url: string }) => url.includes('/drives?')
-    ? respond({ drives: [raw], meta: { page: 1, show: 20, total_pages: 1 } }) : online(url))
+    ? respond({ drives: [quarantined, raw], meta: { page: 1, show: 20, total_pages: 1 } }) : online(url))
   const page = await mount(false)
+  expect(visible()).not.toContain('隔离记录')
   await act(async () => { page.root.findByProps({ className: 'dashboard-recent-drive' }).props.onClick() })
   expect(platform.switchTab).toHaveBeenCalledWith({ url: '/pages/drives/index' })
   const { getApiSessionGeneration } = await import('../../services/api')
@@ -133,6 +136,15 @@ it('hands the exact recent trip identity to the drives tab without location or a
     stableVehicleId: 'uid7', sessionGeneration: getApiSessionGeneration(), at: expect.any(Number),
     drive: { id: '5', sessionId: 'trip-5', source: 'telemetry_mqtt', sourceInstanceId: 'collector-A', sourceVehicleId: 'car-A',
       sourceRecordId: 'record-5', startDate: raw.start_date, endDate: raw.end_date } })
+})
+it('keeps the dashboard visible when a recent trip cannot be safely identified', async () => {
+  platform.request.mockImplementation(async ({ url }: { url: string }) => url.includes('/drives?')
+    ? optionalResponse('recent drive', '无可验证时间的摘要') : online(url))
+  const page = await mount(false)
+  await act(async () => { page.root.findByProps({ className: 'dashboard-recent-drive' }).props.onClick() })
+  expect(platform.showModal).toHaveBeenCalledWith(expect.objectContaining({ title: '无法定位最近行程' }))
+  expect(platform.switchTab).not.toHaveBeenCalled()
+  expect(platform.values.has('matelink.ui.drive-detail.v1')).toBe(false)
 })
 it('opens the real readiness panel from More for the same signed-in owner', async () => {
   platform.values.set('matelink.ui.data-status.v1', { userId: 'a', origin: 'https://api.example.test', at: Date.now() })

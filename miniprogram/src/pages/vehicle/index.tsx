@@ -17,6 +17,7 @@ import DailySocTrend from '../../components/dashboard/DailySocTrend'
 import type { ChargingSite, Drive, NearbyChargingData, VehiclePlace } from '../../services/types'
 import { qualifyNearbyReference, type NearbyCacheScope } from '../../services/nearby_cache'
 import { locationDisplayText } from '../../domain/recent_drive'
+import { isHistoryQuarantined } from '../../domain/history'
 import { DEFAULT_VEHICLE_APPEARANCE, clearVehicleAppearance, readVehicleAppearance, writeVehicleAppearance, type VehicleAppearanceScope } from '../../services/vehicle_appearance'
 import './index.scss'
 import { observeTpmsCache, readTpmsCache } from '../../services/tpms_cache'
@@ -528,7 +529,7 @@ export default function VehiclePage() {
       void matelinkApi.getDrives(selected.id, 1, 100, selected).then(value => {
         if (!current(recentDriveTicket)) return
         setSocDrives(value.items)
-        setRecentDrive(value.items[0] ?? null)
+        setRecentDrive(value.items.find(drive => !isHistoryQuarantined(drive)) ?? null)
         // The new-trip notice belongs to the dashboard. Observing here marks
         // the rows as seen, so the drives page itself stays a quiet summary.
         const notices = observeForegroundEvents(Taro, { origin: origin!, userId: session.userId!, stableId: selected.stableId }, 'drives', value.items)
@@ -596,7 +597,7 @@ export default function VehiclePage() {
           const cachedDrives = readHistoryCache<Drive>(Taro, historyCacheKey('drives', session.userId, selected.stableId, origin))
           if (cachedDrives.length > 0) {
             setSocDrives(cachedDrives)
-            setRecentDrive(cachedDrives[0] ?? null)
+            setRecentDrive(cachedDrives.find(drive => !isHistoryQuarantined(drive)) ?? null)
           } else setRecentDrive(null)
         } else setRecentDrive(null)
         setCached(true)
@@ -812,7 +813,7 @@ export default function VehiclePage() {
         const cachedDrives = readHistoryCache<Drive>(Taro, historyCacheKey('drives', session.userId!, next.stableId, origin))
         if (cachedDrives.length > 0) {
           setSocDrives(cachedDrives)
-          setRecentDrive(cachedDrives[0] ?? null)
+          setRecentDrive(cachedDrives.find(drive => !isHistoryQuarantined(drive)) ?? null)
         }
       }
       catch { setStatus(null) }
@@ -942,7 +943,10 @@ export default function VehiclePage() {
         requested = requestDriveDetail(Taro, { userId: session.userId, origin, stableVehicleId: car.stableId, sessionGeneration: generation }, recentDrive)
       }
     } catch { /* Unavailable session/storage cannot authorize a record target. */ }
-    if (!requested) void Taro.showModal({ title: '无法定位最近行程', content: '记录身份暂不可验证，已保留行程列表供查看。', showCancel: false })
+    if (!requested) {
+      void Taro.showModal({ title: '无法定位最近行程', content: '记录身份暂不可验证，可从底栏进入行程列表。', showCancel: false })
+      return
+    }
     void Taro.switchTab({ url: '/pages/drives/index' })
   }
   const locationText = locationDisplayText({ geofence: status?.geofence, location: status?.location, recentDrive })

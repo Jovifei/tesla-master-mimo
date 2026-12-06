@@ -34,7 +34,7 @@ async function checkSimulatorEntry(driver, entry) {
   assert.equal('/' + path, entry.route.split('?')[0], entry.route)
   if (entry.title) assert.equal((await driver.text('.subpage-title')).trim(), entry.title, entry.route)
   if (entry.marker) assert.ok((await driver.es(entry.marker)).length, `${entry.route} 缺少 ${entry.marker}`)
-  if (entry.contains) assert.ok((await driver.text('page')).includes(entry.contains), entry.route)
+  if (entry.contains) assert.ok((await driver.text('.page')).includes(entry.contains), entry.route)
   return { route: entry.route, path, title: entry.title ?? null, marker: entry.marker ?? null }
 }
 
