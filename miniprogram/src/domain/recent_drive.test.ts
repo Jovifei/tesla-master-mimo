@@ -32,38 +32,58 @@ describe('recentDriveCardModel (App DashboardRecentDriveCard parity)', () => {
       drive({
         startAddress: '杭州市余杭区文一西路',
         endAddress: '杭州市西湖区西溪路',
-        distanceKm: 12.34,
+        distanceKm: 20,
         durationMinutes: 42,
         efficiencyWhKm: 152.4,
+        energy: { energyKwh: 3.6, efficiencyWhKm: 999, source: 'api', quality: 'reported', reason: null,
+          coverageRatio: 1, coverageSeconds: 600, observedEnergyKwh: null, evidence: null },
         speedMaxKmh: 87.6,
         startBatteryLevel: 78,
         endBatteryLevel: 71,
       })
     )
     expect(model.routeText).toContain('→')
-    expect(model.distanceText).toBe('12.3 km')
+    expect(model.distanceText).toBe('20.0 km')
     expect(model.socRangeText).toBe('78% → 71%')
     const localEnd = new Date('2026-11-07T08:42:00+08:00')
     expect(model.endTimeText).toBe(`11-07 ${String(localEnd.getHours()).padStart(2, '0')}:42`)
     expect(model.capsules.map(c => c.label)).toEqual(['能耗', '里程', '时长', '极速'])
-    expect(model.capsules.map(c => c.value)).toEqual(['152 Wh/km', '12.3 km', '42 min', '88 km/h'])
+    expect(model.capsules.map(c => c.value)).toEqual(['18.0 kWh/100km', '20.0 km', '42 min', '88 km/h'])
+    expect(model.energyNote).toContain('3.60 kWh')
   })
 
   it('marks an estimated energy value instead of presenting it as reported', () => {
     const model = recentDriveCardModel(drive({
       efficiencyWhKm: 152.4,
+      distanceKm: 12,
       energy: { energyKwh: 1.8, efficiencyWhKm: 152.4, source: 'power_samples', quality: 'estimated', reason: null,
         coverageRatio: 1, coverageSeconds: 600, observedEnergyKwh: null, evidence: null },
     }))
-    expect(model.capsules[0].value).toBe('≈152 Wh/km')
+    expect(model.capsules[0].value).toBe('≈15.0 kWh/100km')
   })
 
-  it('falls back to energy when efficiency is missing and to -- for absent metrics', () => {
+  it('does not substitute a total kWh value or unqualified scalar for average consumption', () => {
     const model = recentDriveCardModel(drive({ energyConsumedKwh: 2.34 }))
-    expect(model.capsules[0].value).toBe('2.3 kWh')
+    expect(model.capsules[0].value).toBe('--')
+    expect(model.energyNote).toContain('缺少合格整程净电耗')
     expect(model.capsules[1].value).toBe('--')
     expect(model.routeText).toBe('未知')
     expect(model.socRangeText).toBeNull()
+  })
+
+  it.each([0, -3.6])('retains qualified zero and regeneration energy %s with a genuine 0%% SOC boundary', energyKwh => {
+    const model = recentDriveCardModel(drive({ distanceKm: 20, startBatteryLevel: 1, endBatteryLevel: 0,
+      energy: { energyKwh, efficiencyWhKm: null, source: 'api', quality: 'reported', reason: null,
+        coverageRatio: 1, coverageSeconds: 600, observedEnergyKwh: null, evidence: null } }))
+    expect(model.capsules[0].value).toBe(`${(energyKwh * 5).toFixed(1)} kWh/100km`)
+    expect(model.socRangeText).toBe('1% → 0%')
+  })
+
+  it.each([{ startBatteryLevel: 0, endBatteryLevel: null, expected: '0% → —' },
+    { startBatteryLevel: null, endBatteryLevel: 0, expected: '— → 0%' },
+    { startBatteryLevel: -1, endBatteryLevel: 101, expected: null },
+    { startBatteryLevel: NaN, endBatteryLevel: Infinity, expected: null }])('keeps one-sided zero SOC and rejects out-of-range values %j', input => {
+    expect(recentDriveCardModel(drive(input)).socRangeText).toBe(input.expected)
   })
 
   it('collapses the route to the single known endpoint', () => {

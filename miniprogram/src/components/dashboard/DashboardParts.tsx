@@ -171,6 +171,7 @@ export function DashboardRecentDrive({ drive, onOpen }: { drive: Drive; onOpen: 
         <View className="recent-drive-capsule-heading"><VisualIcon name={RECENT_DRIVE_ICONS[index]!} /><Text className="recent-drive-capsule-label">{capsule.label}</Text></View>
         <Text className="recent-drive-capsule-value">{capsule.value}</Text>
       </View>)}</View>
+    <Text className="muted recent-drive-energy-note">{model.energyNote}</Text>
   </View>
 }
 
