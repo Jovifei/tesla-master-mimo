@@ -6,7 +6,7 @@
 
 最终49/2.1.30、GIT_SHA44bfb8b APK SHA256A456F36C8583994603E046335B1813DF4F1AE4CCB3FCEF22E81618DA6ED7E285已实际同签install-r保数据覆盖成功，firstInstallTime未变；原登录及启动样本保留、当前进程FATAL/ANR/DB错误0。手机行程导航自动输入没有切换成功，实际历史详情/返回/离线保持OPEN，待Jovi手动进入；不标成手机全验收。
 
-Owner573文件备份后main已普通快进/推送至同44b/同tree，c9及后续提交保留，未force/reset/clean。原E新建codex/miniprogram-stage-20261013，App功能暂停；小程序最新128测试/类型/weapp通过，固定交付和平台门见RPT-2026-10-14-miniprogram-data-validation.md。微信登录/Tesla/自然Fleet/生产与发布未代办。
+Owner573文件备份后main已普通快进/推送至同44b/同tree，c9及后续提交保留，未force/reset/clean。原E新建codex/miniprogram-stage-20261013，App功能暂停；小程序最新128测试/类型/weapp通过，固定交付和平台门见 [历史小程序数据验证](../wechat/RPT-2026-10-14-miniprogram-data-validation.md)。微信登录/Tesla/自然Fleet/生产与发布未代办。
 
 ## 当前结论
 

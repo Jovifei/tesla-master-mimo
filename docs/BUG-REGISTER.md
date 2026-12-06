@@ -67,6 +67,6 @@
 | `ML-CI-20261025-02` **FIXED** | API35 原生测试在 `DrivesScreen` 发生 4 项超时：日期筛选行与距离筛选行横向滚动容器歧义、`DriveHistoryFilterUiTest` 距离过滤期望颠倒且未滚动到首屏外卡片、`ParkedDetailFullUiQualificationTest` 的 `scrollUntilText` 在异步网络返回前过早耗尽重试、`QualificationFullAppSmokeTest` 子串匹配导致多节点歧义。 | 为 `DateFilterChips` 补充明确 testTag 与顺序对齐；`scrollUntilText` 在等待循环中持续推进列表并兼容异步网络到达；纠正 `DriveHistoryFilterUiTest` 距离区间断言并增加必要滚动。 |
 | `ML-CI-20261025-01` **FIXED@af6** | API35 原 shell 截图 PNG 头正常但实际全黑，若只看文件存在会误判 UI 通过。 | `5845b5a9` 改取 Compose root，`4d50af93` 上传图及像素证明；`af6fe089` [API35 run](https://github.com/Jovifei/tesla-master-mimo/actions/runs/40174354371) XML 80/0/0/2、三张合成图非黑且哈希不同。仅是模拟器视觉资格。关键词：`API35 全黑截图 PNG 像素 视觉`。 |
 
-旧案例入口：[10 月 4 日手机历史停在旧日期(reports/BUG-REPAIR-2026-10-04-phone-history-stale.md)、[10 月 1 日归档同步与费用(reports/BUG-REPAIR-2026-10-01-sync-charge-cost.md)、[8 月 31 日历史页闪退(reports/BUG-REPAIR-REPORT-2026-08-31-history-page-crash.md)。它们的当时状态不自动代表当前版本；复发时先比对版本、来源和同窗测试。
+旧案例见 [10 月 4 日手机历史停在旧日期](reports/BUG-REPAIR-2026-10-04-phone-history-stale.md)、[10 月 1 日归档同步与费用](reports/BUG-REPAIR-2026-10-01-sync-charge-cost.md)和 [8 月 31 日历史页闪退](reports/BUG-REPAIR-REPORT-2026-08-31-history-page-crash.md)。它们的当时状态不自动代表当前版本；复发时先比对版本、来源和同窗测试。
 
 维护规则：每个新 Bug 先搜索症状关键词与四类入口；新增稳定 ID、首见/复现版本、根因证据、修复 SHA、真实测试层级、仍待人类/自然事件门。未提交为 `WIP`，CI/手机/生产各自验收后再改状态；每次版本递增同步更新 [变更索引](CHANGE-INDEX.md) 与 [发布台账](ANDROID-RELEASE-LOG.md)。
