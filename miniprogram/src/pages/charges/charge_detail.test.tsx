@@ -807,11 +807,30 @@ it('recovers the authoritative detail map after the pending list map failed', as
   expect(tree!.root.findAllByType('map' as React.ElementType)).toHaveLength(1)
 })
 
-it.each(['missing', 'cleared', 'invalid', 'foreign', 'window', 'malformed', 'unavailable'] as const)('does not reuse list coordinates after a %s detail response', async state => {
-  const at = { ...charge, latitude: 31.2, longitude: 121.5 }
-  const detailRow = state === 'missing' ? charge : state === 'cleared' ? { ...charge, latitude: null, longitude: null }
-    : state === 'invalid' ? { ...charge, latitude: 999, longitude: 121.5 }
+it('retains the exact charge location in memory when a matching detail omits both coordinate fields', async () => {
+  const matching = { ...charge, source_instance_id: 'collector-one', source_vehicle_id: 'vehicle-seven' }
+  const at = { ...matching, latitude: 31.2, longitude: 121.5 }
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'uid7' }] })
+    if (url.endsWith('/current')) return response({ charge: null })
+    if (url.endsWith('/charges/1')) return response({ charge: matching })
+    return response({ charges: [at], meta: { page: 1, show: 20, total_pages: 1 } })
+  })
+  await mount(); await detail()
+  const { mapCoordinate } = await import('../../domain/map_coordinate')
+  expect(tree!.root.findByType('map' as React.ElementType).props).toMatchObject(mapCoordinate(at.latitude, at.longitude)!)
+  expect(shown()).toContain('上次已知位置')
+  expect(JSON.stringify(platform.values.get(historyCacheKey('charges', 'owner', 'uid7', origin)))).not.toContain('121.5')
+})
+
+it.each(['unknown-instance', 'partial', 'cleared', 'invalid', 'foreign', 'instance', 'window', 'malformed', 'unavailable'] as const)('does not reuse list coordinates after a %s detail response', async state => {
+  const matching = state === 'unknown-instance' ? charge : { ...charge, source_instance_id: 'collector-one', source_vehicle_id: 'vehicle-seven' }
+  const at = { ...matching, latitude: 31.2, longitude: 121.5 }
+  const detailRow = state === 'unknown-instance' ? charge : state === 'partial' ? { ...matching, latitude: 31.2 }
+    : state === 'cleared' ? { ...matching, latitude: null, longitude: null }
+    : state === 'invalid' ? { ...matching, latitude: 999, longitude: 121.5 }
     : state === 'foreign' ? { ...at, session_id: 'different-charge' }
+    : state === 'instance' ? { ...matching, source_instance_id: 'collector-other' }
     : state === 'window' ? { ...at, end_date: '2026-10-14T01:00:00Z' }
     : state === 'malformed' ? { ...at, charge_id: 999 } : null
   platform.request.mockImplementation(async ({ url }: { url: string }) => {

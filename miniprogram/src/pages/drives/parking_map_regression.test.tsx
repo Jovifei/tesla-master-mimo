@@ -524,10 +524,13 @@ it('distinguishes pending route evidence from empty data and lets a failed nativ
   const view = await mount()
   await act(async () => { view.root.findByProps({ className: 'history-record' }).props.onClick() }); await flush()
   expect(view.root.findByProps({ className: 'muted drive-map-status' }).children.join('')).toBe('正在读取路线…')
+  const ordered = () => JSON.stringify(view.toJSON()).indexOf('route-header-card') < JSON.stringify(view.toJSON()).indexOf('drive-map-card')
+  expect(ordered()).toBe(true)
   expect(pending).toHaveLength(1)
   await act(async () => { pending[0](response({ drive: { ...item, drive_details: [
     { date: at(0), latitude: 39.9, longitude: 116.4 }, { date: at(10), latitude: 39.91, longitude: 116.41 },
   ] } })) }); await flush(); await flush()
+  expect(ordered()).toBe(true)
   await act(async () => { view.root.findByType('map' as React.ElementType).props.onError() })
   expect(view.root.findByProps({ className: 'muted drive-map-status' }).children.join('')).toBe('地图暂时无法显示')
   const retry = view.root.findByProps({ ariaLabel: '重试路线地图' })

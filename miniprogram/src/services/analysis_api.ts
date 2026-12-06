@@ -379,11 +379,12 @@ export const analysisApi = {
     if (!charge || charge.id !== chargeId) failed()
     if (charge.qualityState === 'quarantined') return { charge, points: [], summary: chargeSummary({}, data), source: charge.source, qualityState: charge.qualityState, pointsComplete: false, hasUnplaceableSamples: false, reason: 'quarantined_history' }
     const summary = chargeSummary(raw, data), samples = raw.charge_details
+    const location = !owns(raw, 'latitude') && !owns(raw, 'longitude') ? { locationOmitted: true as const } : {}
     const ongoing = raw.end_date == null && raw.is_charging === true
     const end = ongoing ? new Date().toISOString() : charge.endDate
     const windowOrder = compareEnergyInstants(charge.startDate, end)
     if (windowOrder === null || windowOrder > 0) return { charge, points: [], summary, source: charge.source, qualityState: charge.qualityState, pointsComplete: false, hasUnplaceableSamples: false, reason: 'charge_window_unavailable' }
-    if (!Array.isArray(samples)) return { charge, points: [], summary, source: charge.source, qualityState: charge.qualityState, pointsComplete: false, hasUnplaceableSamples: false, reason: 'charge_samples_unavailable' }
+    if (!Array.isArray(samples)) return { charge, points: [], summary, source: charge.source, qualityState: charge.qualityState, pointsComplete: false, hasUnplaceableSamples: false, reason: 'charge_samples_unavailable', ...location }
     // Discarded invalid timestamps and truncated rows cannot be placed safely in the sorted timeline.
     let hasUnplaceableSamples = samples.length > 20_000
     const points = samples.slice(0, 20_000).flatMap(value => {
@@ -414,7 +415,7 @@ export const analysisApi = {
           temperatureC: temperatureConflict ? 'invalid' : fieldState(sample, 'outside_temp', temperatureC), acInputCurrentA: fieldState(sample, 'ac_input_current', acInputCurrentA),
           packVoltageV: fieldState(sample, 'pack_voltage', packVoltageV), packCurrentA: fieldState(sample, 'pack_current', packCurrentA) }, sourceConflict }]
     }).sort((a, b) => compareEnergyInstants(a.date, b.date) ?? 0)
-    return { charge, points, summary, source: charge.source, qualityState: charge.qualityState, pointsComplete: false, hasUnplaceableSamples,
+    return { charge, points, summary, source: charge.source, qualityState: charge.qualityState, pointsComplete: false, hasUnplaceableSamples, ...location,
       reason: samples.length > 20_000 ? 'charge_sample_limit' : ongoing ? 'ongoing_response_samples_only' : 'response_samples_only' }
   },
 

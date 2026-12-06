@@ -974,6 +974,20 @@ export default function VehiclePage() {
           <Button className="outcome-dismiss" onClick={() => setCommandOutcome(null)}>✕</Button>
         </View> : null}
         <View className="dashboard-location-row"><DashboardInfoCard label="里程" value={dashboardMetric(status.odometer ?? oldNumber(last?.odometer_km), 'km', 0)} icon="speed" onClick={() => navigate('/pages/analysis/index?kind=mileage')} /><DashboardInfoCard label="位置" value={status.location == null && last?.location && typeof last.location.value === 'object' ? `${last.location.value.latitude.toFixed(4)}, ${last.location.value.longitude.toFixed(4)}` : location} icon="location" onClick={() => { if (map) navigate('/pages/tools/index?kind=location'); else openDataSource() }} /></View>
+        <View className="dashboard-battery-trend" onClick={() => { if (!socExpanded && car.remoteVerified !== false && socKey) setSocLoading(true); setSocExpanded(value => !value) }}>
+          <View className="dashboard-battery-trend-main">
+            <DashboardIcon name="bolt" tone="primary" />
+            <View>
+              <Text className="dashboard-battery-trend-title">电量趋势</Text>
+              <Text className="dashboard-battery-trend-note">近7天或30天的已记录电量</Text>
+            </View>
+          </View>
+          <Text className="dashboard-battery-trend-arrow">{socExpanded ? '⌃' : '⌄'}</Text>
+        </View>
+        {socExpanded ? <View className="dashboard-soc-content">
+          {currentSocHistory?.error ? <View className="dashboard-soc-failure"><Text>电量历史读取失败</Text><Button className="dashboard-text-button" ariaLabel="重试电量历史" disabled={socLoading} onClick={() => { setSocLoading(true); setSocRetry(value => value + 1) }}>重试</Button></View> : null}
+          <DailySocTrend trend={socTrend} windowDays={socWindow} notice={socNotice} timeWindow={currentSocHistory?.history ? { start: currentSocHistory.history.meta.window_start, end: currentSocHistory.history.meta.window_end } : undefined} loading={socLoading} onWindowChange={days => { if (days !== socWindow && car.remoteVerified !== false && socKey) setSocLoading(true); setSocWindow(days) }} />
+        </View> : null}
         {recentDrive ? <DashboardRecentDrive drive={recentDrive} onOpen={() => { void Taro.switchTab({ url: '/pages/drives/index' }) }} /> : null}
         {newTrip ? <View className="dashboard-new-trip">
           <View className="dashboard-new-trip-main">
@@ -992,20 +1006,6 @@ export default function VehiclePage() {
         </View> : null}
         <View className="dashboard-temperature-row"><DashboardInfoCard label="车内" value={dashboardTemperature(status.insideTemp ?? oldNumber(last?.inside_temp_c))} icon="thermostat" onClick={() => navigate('/pages/tools/index?kind=temperature')} /><DashboardInfoCard label="车外" value={dashboardTemperature(status.outsideTemp ?? oldNumber(last?.outside_temp_c))} icon="thermostat" onClick={() => navigate('/pages/tools/index?kind=temperature')} /></View>
         <DashboardTpms last={last} snapshot={status.tpms} report={status.tpmsReport} warnings={tpmsAlerts} readiness={tpmsReadiness} onOpen={() => navigate('/pages/tools/index?kind=tpms')} />
-        <View className="dashboard-battery-trend" onClick={() => { if (!socExpanded && car.remoteVerified !== false && socKey) setSocLoading(true); setSocExpanded(value => !value) }}>
-          <View className="dashboard-battery-trend-main">
-            <DashboardIcon name="bolt" tone="primary" />
-            <View>
-              <Text className="dashboard-battery-trend-title">电量趋势</Text>
-              <Text className="dashboard-battery-trend-note">近7天或30天的已记录电量</Text>
-            </View>
-          </View>
-          <Text className="dashboard-battery-trend-arrow">{socExpanded ? '⌃' : '⌄'}</Text>
-        </View>
-        {socExpanded ? <View className="dashboard-soc-content">
-          {currentSocHistory?.error ? <View className="dashboard-soc-failure"><Text>电量历史读取失败</Text><Button className="dashboard-text-button" ariaLabel="重试电量历史" disabled={socLoading} onClick={() => { setSocLoading(true); setSocRetry(value => value + 1) }}>重试</Button></View> : null}
-          <DailySocTrend trend={socTrend} windowDays={socWindow} notice={socNotice} timeWindow={currentSocHistory?.history ? { start: currentSocHistory.history.meta.window_start, end: currentSocHistory.history.meta.window_end } : undefined} loading={socLoading} onWindowChange={days => { if (days !== socWindow && car.remoteVerified !== false && socKey) setSocLoading(true); setSocWindow(days) }} />
-        </View> : null}
         {activeCharging ? <DashboardCurrentCharge status={status} onOpen={() => navigate('/pages/insights/index?kind=currentCharge')} /> : null}
         <VehicleRemoteSections
           carId={car.id}

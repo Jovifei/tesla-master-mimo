@@ -768,36 +768,7 @@ export default function DrivesPage() {
           </View>
 
           {MOCK_FIXTURE_ENABLED ? <View className="card fixture-data-notice" style={{ backgroundColor: '#fff7ed', borderColor: '#c2410c' }}><Text className="section-title" style={{ color: '#9a3412', marginBottom: 0 }}>合成测试数据，未连接真实车辆</Text></View> : null}
-          {/* 1. 路线地图 */}
-          {(() => {
-            const { polylines, allValidPoints } = selectedRoute
-            const startMarker = allValidPoints.length > 0 ? { id: 1, latitude: allValidPoints[0].latitude, longitude: allValidPoints[0].longitude, title: '起点', iconPath: '/assets/tabs/route-selected.png', width: 14, height: 14 } : null
-            const endMarker = allValidPoints.length > 1 ? { id: 2, latitude: allValidPoints[allValidPoints.length - 1].latitude, longitude: allValidPoints[allValidPoints.length - 1].longitude, title: '终点', iconPath: '/assets/tabs/route-selected.png', width: 14, height: 14 } : null
-            const markers = [startMarker, endMarker].filter((m): m is NonNullable<typeof m> => Boolean(m))
-
-            return <View className="card drive-map-card">
-              <Text className="drive-map-title">路线图</Text>
-              {allValidPoints.length >= 2 && !mapFailed ? (
-                <TaroMap id="drive-detail-map" className="drive-detail-map" latitude={allValidPoints[0].latitude} longitude={allValidPoints[0].longitude} scale={13} showLocation={false} includePoints={allValidPoints} markers={markers} polyline={polylines}
-                  onUpdated={() => fitDriveMap(selected, selectedEvidence)}
-                  onError={() => { if (isCurrentDriveMap(selected, selectedEvidence)) { displayedMapEvidence.current = null; fittedMapEvidence.current = null; fittingMapAttempt.current = null; setMapFailed(true) } }} />
-              ) : (
-                <View className="drive-map-insufficient">
-                  <VisualIcon name="map" />
-                  <Text className="muted drive-map-status">{mapFailed ? '地图暂时无法显示' : routeStatus === 'loading' ? '正在读取路线…' : routeStatus === 'failed' ? '路线读取失败' : '暂无完整路线'}</Text>
-                  {mapFailed || routeStatus === 'failed' ? <Button className="drive-source-button" ariaLabel="重试路线地图" onClick={() => { if (mapFailed) setMapFailed(false); else void openDetail(selected) }}>重试</Button> : null}
-                </View>
-              )}
-              {selectedEvidence && !selectedEvidence.pointsComplete ? <InfoTip title="路线" content="路线仅包含已保存的采样。" /> : null}
-              {polylines.length > 0 && !mapFailed ? <View className="drive-speed-legend" ariaLabel="路段速度图例，单位公里每小时">
-                {ROUTE_SPEED_BANDS.map(band => <View key={band.color} className="drive-speed-key"><View className="drive-speed-swatch" style={{ backgroundColor: band.color }} /><Text>{band.label}</Text></View>)}
-                <View className="drive-speed-key"><View className="drive-speed-swatch" style={{ backgroundColor: UNKNOWN_ROUTE_SPEED_COLOR }} /><Text>速度未知</Text></View>
-                <Text className="drive-speed-unit">km/h</Text><InfoTip title="路段速度" content="颜色表示相邻采样之间的平均速度；缺少速度时显示未知。" />
-              </View> : null}
-            </View>
-          })()}
-
-          {/* 2. 行程起止卡片 */}
+          {/* 行程摘要位置不随路线异步加载变化。 */}
           <View className="card route-header-card">
             <View className="route-header-top">
               <VisualIcon name="route" />
@@ -843,6 +814,35 @@ export default function DrivesPage() {
                 : selected.distanceKm === 0 ? '行程里程为零，无法计算每百公里能耗。' : '缺少有效行程里程，无法计算每百公里能耗。' : '')} />
             {selected.energy?.quality === 'estimated' && energyValue(selected) != null ? <Text className="muted">估算能耗</Text> : null}
           </View>
+          {/* 路线地图 */}
+          {(() => {
+            const { polylines, allValidPoints } = selectedRoute
+            const startMarker = allValidPoints.length > 0 ? { id: 1, latitude: allValidPoints[0].latitude, longitude: allValidPoints[0].longitude, title: '起点', iconPath: '/assets/tabs/route-selected.png', width: 14, height: 14 } : null
+            const endMarker = allValidPoints.length > 1 ? { id: 2, latitude: allValidPoints[allValidPoints.length - 1].latitude, longitude: allValidPoints[allValidPoints.length - 1].longitude, title: '终点', iconPath: '/assets/tabs/route-selected.png', width: 14, height: 14 } : null
+            const markers = [startMarker, endMarker].filter((m): m is NonNullable<typeof m> => Boolean(m))
+
+            return <View className="card drive-map-card">
+              <Text className="drive-map-title">路线图</Text>
+              {allValidPoints.length >= 2 && !mapFailed ? (
+                <TaroMap id="drive-detail-map" className="drive-detail-map" latitude={allValidPoints[0].latitude} longitude={allValidPoints[0].longitude} scale={13} showLocation={false} includePoints={allValidPoints} markers={markers} polyline={polylines}
+                  onUpdated={() => fitDriveMap(selected, selectedEvidence)}
+                  onError={() => { if (isCurrentDriveMap(selected, selectedEvidence)) { displayedMapEvidence.current = null; fittedMapEvidence.current = null; fittingMapAttempt.current = null; setMapFailed(true) } }} />
+              ) : (
+                <View className="drive-map-insufficient">
+                  <VisualIcon name="map" />
+                  <Text className="muted drive-map-status">{mapFailed ? '地图暂时无法显示' : routeStatus === 'loading' ? '正在读取路线…' : routeStatus === 'failed' ? '路线读取失败' : '暂无完整路线'}</Text>
+                  {mapFailed || routeStatus === 'failed' ? <Button className="drive-source-button" ariaLabel="重试路线地图" onClick={() => { if (mapFailed) setMapFailed(false); else void openDetail(selected) }}>重试</Button> : null}
+                </View>
+              )}
+              {selectedEvidence && !selectedEvidence.pointsComplete ? <InfoTip title="路线" content="路线仅包含已保存的采样。" /> : null}
+              {polylines.length > 0 && !mapFailed ? <View className="drive-speed-legend" ariaLabel="路段速度图例，单位公里每小时">
+                {ROUTE_SPEED_BANDS.map(band => <View key={band.color} className="drive-speed-key"><View className="drive-speed-swatch" style={{ backgroundColor: band.color }} /><Text>{band.label}</Text></View>)}
+                <View className="drive-speed-key"><View className="drive-speed-swatch" style={{ backgroundColor: UNKNOWN_ROUTE_SPEED_COLOR }} /><Text>速度未知</Text></View>
+                <Text className="drive-speed-unit">km/h</Text><InfoTip title="路段速度" content="颜色表示相邻采样之间的平均速度；缺少速度时显示未知。" />
+              </View> : null}
+            </View>
+          })()}
+
 
 
           {/* 4. 单面板：速度 / 功率 / 电量 */}

@@ -501,6 +501,14 @@ function online(url: string) {
   if (url.includes('/nearby-charging-sites')) return nearbyResponse([])
   return respond({ status: 'available' })
 }
+it('keeps the charge history entry above the recent drive', async () => {
+  platform.request.mockImplementation(async ({ url }: { url: string }) =>
+    url.includes('/drives?') ? optionalResponse('recent drive', '合成行程') : online(url))
+  await mount(false)
+  const rendered = visible()
+  expect(rendered).toContain('dashboard-recent-drive')
+  expect(rendered.indexOf('dashboard-battery-trend')).toBeLessThan(rendered.indexOf('dashboard-recent-drive'))
+})
 it('retries nearby once with a late scoped last position while status is unavailable, without promoting it to vehicle state', async () => {
   const finishes: ((value: unknown) => void)[] = [], nearbyUrls: string[] = []
   const at = new Date(Date.now() - 3600000).toISOString()
