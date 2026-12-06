@@ -4,6 +4,7 @@
 
 - [交接入口](handbook/README.md) 汇总当前需求、阶段门槛和执行手册。
 - [当前状态](handbook/CURRENT-STATE.md) 记录源码、实装包和未验项。
+- [历史测试与验收报告索引](release-quality/REPORT-ARCHIVE-INDEX.md) 从分类查询旧证据。
 - [App 全盘审核](handbook/APP-REVIEW-20261206.md) 和 [下阶段计划](handbook/NEXT-STAGE-20261206.md) 记录本轮对照、阶段顺序和出关条件。
 - [微信项目开发纪律](PROJECT-REQUIREMENTS.md) 仍用于小程序工程。
 
