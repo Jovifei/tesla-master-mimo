@@ -474,6 +474,7 @@ export type EnergyMetric = {
   observed_start_at?: string | null; observed_end_at?: string | null; time_basis?: string | null
   coverage_kind?: string | null; coverage_seconds?: number | null; coverage_ratio?: number | null
   covered_energy_kwh?: number | null; activity_evidence?: string | null
+  gap_fill_method?: string | null; gap_fill_seconds?: number | null
   capacity_kwh?: number | null; capacity_basis?: string | null; capacity_source_field?: string | null
   capacity_model?: string | null; capacity_trim?: string | null; calculation_version?: number | null
   start_soc?: number | null; end_soc?: number | null

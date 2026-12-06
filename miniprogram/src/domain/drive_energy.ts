@@ -81,9 +81,9 @@ function metric(value: unknown): EnergyMetric | null {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
   const input = row(value), result: Row = {}
   for (const key of ['unit', 'method', 'measurement_point', 'source', 'source_field', 'quality', 'start_date', 'end_date',
-    'observed_start_at', 'observed_end_at', 'time_basis', 'coverage_kind', 'activity_evidence', 'capacity_basis',
+    'observed_start_at', 'observed_end_at', 'time_basis', 'coverage_kind', 'activity_evidence', 'capacity_basis', 'gap_fill_method',
     'capacity_source_field', 'capacity_model', 'capacity_trim', 'current_polarity', 'calibration_basis', 'calibration_start_date', 'calibration_end_date']) if (own(input, key)) result[key] = text(input[key])
-  for (const key of ['value_kwh', 'coverage_seconds', 'coverage_ratio', 'covered_energy_kwh', 'capacity_kwh',
+  for (const key of ['value_kwh', 'coverage_seconds', 'coverage_ratio', 'covered_energy_kwh', 'capacity_kwh', 'gap_fill_seconds',
     'calculation_version', 'start_soc', 'end_soc', 'max_pair_skew_seconds', 'integration_max_gap_seconds', 'calibration_sample_count', 'calibration_agreement_ratio', 'calibration_counter_kwh', 'calibration_integral_ratio', 'calibration_coverage_seconds']) if (own(input, key)) result[key] = number(input[key])
   if (own(input, 'reason')) result.reason = reason(input.reason)
   return result as EnergyMetric
@@ -108,28 +108,35 @@ function qualified(metric: EnergyMetric | null | undefined, start: unknown, end:
     !sameEnergyInstant(start, metric.start_date) || !sameEnergyInstant(end, metric.end_date)) return null
   const first = instant(start), last = instant(end)
   if (!first || !last || compare(last, first) <= 0) return null
+  const windowSeconds = elapsed(first, last)
   const ratio = number(metric.coverage_ratio)
+  const seconds = number(metric.coverage_seconds), covered = number(metric.covered_energy_kwh)
+  const gap = number(metric.gap_fill_seconds)
+  const carries = own(metric, 'gap_fill_method') || own(metric, 'gap_fill_seconds')
+  if (carries && (!(metric.method === 'pack_power_integral' || metric.method === 'drive_power_integral') ||
+      metric.gap_fill_method !== 'last_valid_sample' || gap === null || gap <= 0 || seconds === null || seconds < 0 ||
+      seconds + gap > windowSeconds + 1e-6 || covered === null || (seconds === 0 && covered !== 0) ||
+      ratio === null || ratio < 0 || ratio > 1 || Math.abs(ratio - seconds / windowSeconds) > 1e-6)) return null
   const full = ratio !== null && ratio >= 1 - 1e-9 && ratio <= 1
   let valid = false
   switch (metric.method) {
     case 'api_reported_net': valid = metric.quality === 'reported' && metric.measurement_point === 'reported_net'; break
     case 'drive_power_integral': valid = metric.quality === 'estimated' && metric.measurement_point === 'drive_power' &&
-      metric.coverage_kind === 'time' && ratio !== null && ratio >= 0.85 && ratio <= 1 + 1e-6; break
+      metric.coverage_kind === 'time' && (carries || ratio !== null && ratio >= 0.85 && ratio <= 1 + 1e-6); break
     case 'pack_power_integral': {
       const calibrationStart = instant(metric.calibration_start_date), calibrationEnd = instant(metric.calibration_end_date)
       const timestamp = (value: unknown) => typeof value === 'string' && /(?:Z|[+-]\d{2}:\d{2})$/i.test(value)
-      const seconds = number(metric.coverage_seconds), covered = number(metric.covered_energy_kwh)
       const count = number(metric.calibration_sample_count), agreement = number(metric.calibration_agreement_ratio)
       const counter = number(metric.calibration_counter_kwh), integralRatio = number(metric.calibration_integral_ratio)
       const calibrationCoverage = number(metric.calibration_coverage_seconds)
-      const windowSeconds = elapsed(first, last), nowMs = Date.now()
+      const nowMs = Date.now()
       const now = Number.isFinite(nowMs) ? { seconds: Math.floor(nowMs / 1000), nanos: (nowMs % 1000) * 1e6 } : null
       const proximity = calibrationStart && calibrationEnd ? Math.max(0, elapsed(calibrationEnd, first), elapsed(last, calibrationStart)) : Infinity
       valid = metric.unit === 'kWh' && metric.quality === 'estimated' && metric.measurement_point === 'battery_terminal' &&
         metric.source === 'telemetry_mqtt' && metric.source_field === 'PackVoltage*PackCurrent' && metric.time_basis === 'collector_received_at' &&
-        metric.coverage_kind === 'time' && ratio !== null && ratio >= 0.85 && ratio <= 1 && seconds !== null && seconds > 0 && seconds <= windowSeconds &&
-        Math.abs(ratio - seconds / windowSeconds) <= 1e-6 && covered !== null &&
-        Math.abs(covered - metric.value_kwh!) <= 1e-6 * Math.max(1, Math.abs(covered), Math.abs(metric.value_kwh!)) &&
+        metric.coverage_kind === 'time' && (carries || ratio !== null && ratio >= 0.85 && ratio <= 1 && seconds !== null && seconds > 0 && seconds <= windowSeconds &&
+          Math.abs(ratio - seconds / windowSeconds) <= 1e-6 && covered !== null &&
+          Math.abs(covered - metric.value_kwh!) <= 1e-6 * Math.max(1, Math.abs(covered), Math.abs(metric.value_kwh!))) &&
         metric.max_pair_skew_seconds === 2 && metric.integration_max_gap_seconds === 5 &&
         ['positive_current_charging', 'negative_current_charging'].includes(metric.current_polarity ?? '') && metric.calibration_basis === 'same_vehicle_charge_counter_soc' &&
         count !== null && Number.isSafeInteger(count) && count >= 20 && agreement !== null && agreement >= 0.98 && agreement <= 1 &&

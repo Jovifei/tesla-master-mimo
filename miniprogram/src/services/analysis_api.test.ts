@@ -583,6 +583,19 @@ it('projects qualified pack power only at exact route instants while retaining r
   expect(result.points.map(point => [point.date, point.latitude, point.longitude])).toEqual(data.drive_details.map(point => [point.date, point.latitude, point.longitude]))
   expect(data.drive_details.every(point => point.power === null)).toBe(true)
 })
+
+it('keeps validated chart samples when the server estimates energy across missing readings', async () => {
+  const { car, analysisApi } = await setup(), data = batteryPackDrive()
+  const net_energy = { ...data.energy_contract.net_energy, value_kwh: -0.31,
+    coverage_seconds: 180, coverage_ratio: 0.3, covered_energy_kwh: -0.25,
+    gap_fill_method: 'last_valid_sample', gap_fill_seconds: 420 }
+  platform.request.mockResolvedValueOnce(response({ drive: { ...data, energy_contract: { version: 1, net_energy } } }))
+  const result = await analysisApi.getDriveEvidence(car, '9')
+  expect(result.drive?.energy).toMatchObject({ energyKwh: -0.31, observedEnergyKwh: -0.25, quality: 'estimated' })
+  expect(result.powerMeasurementPoint).toBe('battery_terminal')
+  expect(result.points.map(point => point.powerKw)).toEqual([-4, 0, null])
+})
+
 it.each([
   (d: any) => { d.drive_details[1].power = 0 },
   (d: any) => { d.energy_contract.net_energy.calibration_agreement_ratio = 0.9 },
