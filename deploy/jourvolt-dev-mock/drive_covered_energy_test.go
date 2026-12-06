@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-func TestDriveCoveredArchivePartialRetainsUnknownNet(t *testing.T) {
+func TestDriveCoveredArchiveGapUsesPreviousSample(t *testing.T) {
 	start := time.Date(2026, 11, 1, 1, 0, 0, 0, time.UTC)
 	end := start.Add(100 * time.Second)
 	var route []historyImportRoutePoint
@@ -19,15 +19,13 @@ func TestDriveCoveredArchivePartialRetainsUnknownNet(t *testing.T) {
 	item := map[string]any{"start_date": start.Format(time.RFC3339Nano), "end_date": end.Format(time.RFC3339Nano)}
 	before := append([]historyImportRoutePoint(nil), route...)
 	attachDrivePowerEnergyContractFromSession(item, session)
-	if item["energy_contract"] != nil {
-		t.Fatalf("partial masqueraded as full contract: %#v", item)
-	}
-	covered, ok := item["covered_net_energy"].(map[string]any)
+	contract, ok := item["energy_contract"].(map[string]any)
 	if !ok {
-		t.Fatalf("missing covered estimate: %#v", item)
+		t.Fatalf("missing estimated contract: %#v", item)
 	}
-	if covered["source"] != "teslamate_archive" || covered["method"] != "drive_power_integral" || covered["measurement_point"] != "drive_power" || covered["unit"] != "kWh" || math.Abs(covered["coverage_ratio"].(float64)-.6) > 1e-9 || math.Abs(covered["value_kwh"].(float64)-.4) > 1e-9 {
-		t.Fatalf("bad partial %+v", covered)
+	covered, ok := contract["net_energy"].(map[string]any)
+	if !ok || covered["source"] != "teslamate_archive" || covered["method"] != "drive_power_integral" || covered["measurement_point"] != "drive_power" || covered["unit"] != "kWh" || math.Abs(covered["coverage_ratio"].(float64)-.6) > 1e-9 || math.Abs(covered["covered_energy_kwh"].(float64)-.4) > 1e-9 || covered["gap_fill_method"] != "last_valid_sample" || covered["gap_fill_seconds"] != float64(40) || math.Abs(covered["value_kwh"].(float64)-.6667) > 1e-9 {
+		t.Fatalf("bad estimated contract %+v", covered)
 	}
 	if !reflect.DeepEqual(before, route) {
 		t.Fatal("route mutated")
@@ -51,6 +49,12 @@ func TestDriveCoveredArchivePartialRetainsUnknownNet(t *testing.T) {
 			attachDrivePowerEnergyContractFromSession(x, s)
 			if x["covered_net_energy"] != nil {
 				t.Fatalf("%s partial wrongly admitted: %+v", kind, x)
+			}
+			if kind != "revoked" && x["energy_contract"] != nil {
+				t.Fatalf("%s estimated contract wrongly admitted: %+v", kind, x)
+			}
+			if kind == "revoked" && x["energy_contract"].(map[string]any)["net_energy"].(map[string]any)["reason"] != "explicitly_revoked" {
+				t.Fatal("revocation was replaced")
 			}
 		})
 	}
