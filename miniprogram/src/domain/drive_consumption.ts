@@ -6,6 +6,10 @@ const decimal = (value: number, digits: number): string => {
   return Number(rounded) === 0 && value !== 0 ? String(value) : rounded
 }
 
+export function energyMetricValue(value: number | null, estimated: boolean, digits: number): number | string | null {
+  return value !== null && estimated ? `≈${decimal(value, digits)}` : value
+}
+
 /** Drive.energy has already passed the net-energy contract; legacy display scalars cannot replace that proof. */
 export function driveEnergyReading(drive: Pick<Drive, 'energy' | 'distanceKm' | 'coveredEnergy'>) {
   const energy = drive.energy

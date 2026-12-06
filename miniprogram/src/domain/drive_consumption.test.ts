@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { driveConsumptionPoints, driveEnergyReading } from './drive_consumption'
+import { driveConsumptionPoints, driveEnergyReading, energyMetricValue } from './drive_consumption'
 import type { DriveEvidencePoint } from '../services/analysis_types'
 import type { DriveEnergy } from '../services/types'
 
@@ -36,4 +36,12 @@ it('marks estimates and never rounds a measured nonzero energy into a genuine ze
   const reading = driveEnergyReading({ distanceKm: 20, energy: energy(-0.0001, 'estimated') })
   expect(reading.averageText).toBe('≈-0.0005 kWh/100km')
   expect(reading.note).toContain('-0.0001 kWh')
+})
+
+it('marks estimated metrics consistently while preserving reported values, zero and negative values', () => {
+  expect(energyMetricValue(18, true, 1)).toBe('≈18.0')
+  expect(energyMetricValue(0, true, 1)).toBe('≈0.0')
+  expect(energyMetricValue(-0.0001, true, 1)).toBe('≈-0.0001')
+  expect(energyMetricValue(18, false, 1)).toBe(18)
+  expect(energyMetricValue(null, true, 1)).toBeNull()
 })

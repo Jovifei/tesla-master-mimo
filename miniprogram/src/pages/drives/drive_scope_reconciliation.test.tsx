@@ -47,7 +47,8 @@ it('surfaces bounded partial energy as kWh in the list and leaves unsupported ro
   const readings = view.root.findAllByProps({ className: 'history-record-metrics' })
   expect(readings).toHaveLength(2)
   expect(readings.every(row => row.findAllByProps({ ariaLabel: '平均能耗 暂无数据' }).length === 1)).toBe(true)
-  expect(view.root.findAllByProps({ className: 'muted history-record-energy-note' }).some(node => node.children.join('').includes('片段净电耗（估算） 0.42 kWh'))).toBe(true)
+  for (const info of view.root.findAllByProps({ ariaLabel: '查看行程能耗说明' })) info.props.onClick({ stopPropagation() {} })
+  expect(platform.showModal).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining('片段净电耗（估算） 0.42 kWh') }))
 })
 it.each([3.6, 0, -3.6])('uses the same whole-trip kWh/100km reading in the list and detail for %s kWh', total => {
   const target = { ...drive(5, 0), energy_consumed_net: total, odometer_details: { odometer_distance: 20 } }
@@ -57,7 +58,8 @@ it.each([3.6, 0, -3.6])('uses the same whole-trip kWh/100km reading in the list 
   return mount().then(async view => {
     const label = `平均能耗 ${total * 5} kWh/100km`
     expect(view.root.findByProps({ className: 'history-record-metrics' }).findAllByProps({ ariaLabel: label })).toHaveLength(1)
-    expect(view.root.findByProps({ className: 'muted history-record-energy-note' }).children.join('')).toContain(`${total.toFixed(2)} kWh`)
+    view.root.findByProps({ ariaLabel: '查看行程能耗说明' }).props.onClick({ stopPropagation() {} })
+    expect(platform.showModal).toHaveBeenLastCalledWith(expect.objectContaining({ content: expect.stringContaining(`${total.toFixed(2)} kWh`) }))
     await act(async () => { view.root.findByProps({ className: 'history-record' }).props.onClick() }); await flush()
     const detail = view.root.findByProps({ ariaLabel: '行程详情' })
     expect(detail.findAllByProps({ ariaLabel: label })).toHaveLength(1)
@@ -83,20 +85,22 @@ it('keeps the verified partial value in detail and list after sparse refresh and
   const checkDetail = () => {
     const detail = view.root.findByProps({ ariaLabel: '行程详情' })
     expect(detail.findAllByProps({ ariaLabel: '片段净电耗（估算） 0.22 kWh' })).toHaveLength(1)
-    expect(detail.findAllByProps({ ariaLabel: '行程时间覆盖 80.6%' })).toHaveLength(1)
+    expect(detail.findAllByProps({ ariaLabel: '行程时间覆盖 80.6%' })).toHaveLength(0)
     expect(detail.findAllByProps({ ariaLabel: '行程总电耗 暂无数据' })).toHaveLength(1)
     expect(detail.findAllByProps({ ariaLabel: '平均能耗 暂无数据' })).toHaveLength(1)
   }
   checkDetail()
   await act(async () => { view.root.findByProps({ className: 'history-record-back detail-back' }).props.onClick({ stopPropagation() {} }) }); await flush()
-  expect(view.root.findByProps({ className: 'muted history-record-energy-note' }).children.join('')).toContain('片段净电耗（估算） 0.22 kWh')
+  view.root.findByProps({ ariaLabel: '查看行程能耗说明' }).props.onClick({ stopPropagation() {} })
+  expect(platform.showModal).toHaveBeenLastCalledWith(expect.objectContaining({ content: expect.stringContaining('片段净电耗（估算） 0.22 kWh') }))
 
   detailHasPartial = false
   await act(async () => { platform.unload(); view.unmount() })
   page = null
   for (const [key, value] of platform.values) platform.values.set(key, JSON.parse(JSON.stringify(value)))
   view = await mount()
-  expect(view.root.findByProps({ className: 'muted history-record-energy-note' }).children.join('')).toContain('片段净电耗（估算） 0.22 kWh')
+  view.root.findByProps({ ariaLabel: '查看行程能耗说明' }).props.onClick({ stopPropagation() {} })
+  expect(platform.showModal).toHaveBeenLastCalledWith(expect.objectContaining({ content: expect.stringContaining('片段净电耗（估算） 0.22 kWh') }))
   await act(async () => { view.root.findByProps({ className: 'history-record' }).props.onClick() }); await flush()
   checkDetail()
 })

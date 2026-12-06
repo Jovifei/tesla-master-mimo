@@ -47,8 +47,8 @@ describe('recentDriveCardModel (App DashboardRecentDriveCard parity)', () => {
     expect(model.socRangeText).toBe('78% → 71%')
     const localEnd = new Date('2026-11-07T08:42:00+08:00')
     expect(model.endTimeText).toBe(`11-07 ${String(localEnd.getHours()).padStart(2, '0')}:42`)
-    expect(model.capsules.map(c => c.label)).toEqual(['能耗', '里程', '时长', '极速'])
-    expect(model.capsules.map(c => c.value)).toEqual(['18.0 kWh/100km', '20.0 km', '42 min', '88 km/h'])
+    expect(model.capsules.map(c => c.label)).toEqual(['能耗', '极速', '里程', '时长'])
+    expect(model.capsules.map(c => c.value)).toEqual(['18.0 kWh/100km', '88 km/h', '20.0 km', '42 min'])
     expect(model.energyNote).toContain('3.60 kWh')
   })
 

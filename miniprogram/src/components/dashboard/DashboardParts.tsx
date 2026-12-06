@@ -8,6 +8,7 @@ import { restoreTpmsSnapshot, TPMS_WHEELS, type TpmsReport, type TpmsSnapshot } 
 import type { TpmsAlert } from '../../domain/tpms_alerts'
 import DashboardIcon, { type DashboardIconName } from './DashboardIcon'
 import VisualIcon from '../VisualIcon'
+import InfoTip from '../InfoTip'
 import { climateTargets, mediaPlayback, softwareUpdateUi, vehicleModes } from '../../domain/extended_status'
 import { dashboardMetric, dashboardNumber, dashboardPower, dashboardRange, dashboardShift, dashboardState, dashboardTpmsPlaceholder, hudRemaining, rawChargeHours } from './presentation'
 
@@ -150,7 +151,7 @@ export function DashboardTpms({ snapshot, report, warnings, readiness, onOpen, l
   })}</View></View>
 }
 
-const RECENT_DRIVE_ICONS = ['metricEnergy', 'metricDistance', 'metricTime', 'metricSpeed'] as const
+const RECENT_DRIVE_ICONS = ['metricEnergy', 'metricSpeed', 'metricDistance', 'metricTime'] as const
 
 export function DashboardRecentDrive({ drive, onOpen }: { drive: Drive; onOpen: () => void }) {
   const model = recentDriveCardModel(drive)
@@ -171,7 +172,7 @@ export function DashboardRecentDrive({ drive, onOpen }: { drive: Drive; onOpen: 
         <View className="recent-drive-capsule-heading"><VisualIcon name={RECENT_DRIVE_ICONS[index]!} /><Text className="recent-drive-capsule-label">{capsule.label}</Text></View>
         <Text className="recent-drive-capsule-value">{capsule.value}</Text>
       </View>)}</View>
-    <Text className="muted recent-drive-energy-note">{model.energyNote}</Text>
+    <InfoTip title="行程能耗" content={model.energyNote} />
   </View>
 }
 

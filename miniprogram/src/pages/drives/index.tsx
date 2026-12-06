@@ -1,4 +1,4 @@
-import { driveConsumptionPoints, driveEnergyReading } from '../../domain/drive_consumption'
+import { driveConsumptionPoints, driveEnergyReading, energyMetricValue } from '../../domain/drive_consumption'
 import InfoTip from '../../components/InfoTip'
 import { VerticalDayStack } from '../../components/PresentationControls'
 import { calendarHistoryGroups, civilDay, historyDayGroups } from '../../domain/ui_presentation'
@@ -61,7 +61,7 @@ function efficiency(item: Drive): number | null {
   return driveEnergyReading(item).averageKwh100Km
 }
 function listEnergyReading(item: Drive) {
-  return { label: copy('drives.energyUse'), value: efficiency(item), unit: 'kWh/100km', digits: 1 }
+  return { label: copy('drives.energyUse'), value: energyMetricValue(efficiency(item), item.energy?.quality === 'estimated', 1), unit: 'kWh/100km', digits: 1 }
 }
 function duration(minutes: number | null) {
   return { value: minutes != null && Number.isFinite(minutes) && minutes >= 0 ? minutes : null, unit: '分钟' }
@@ -795,13 +795,13 @@ export default function DrivesPage() {
               <View className="history-record-metrics">
                 {(() => {
                   const reading = listEnergyReading(item.drive)
-                  return <MetricValue presentation="telemetry" {...reading} icon="metricEnergy" negative={(reading.value ?? 0) < 0} />
+                  return <MetricValue presentation="telemetry" {...reading} icon="metricEnergy" negative={(efficiency(item.drive) ?? 0) < 0} />
                 })()}
+                <MetricValue presentation="telemetry" label="最高速度" value={peakSpeedKmh(item.drive)} unit="km/h" icon="metricSpeed" digits={Number.isInteger(peakSpeedKmh(item.drive)) ? 0 : 1} />
                 <MetricValue presentation="telemetry" label="里程" value={item.drive.distanceKm} unit="km" icon="metricDistance" digits={1} />
                 <MetricValue presentation="telemetry" label={copy('history.duration')} value={duration(item.drive.durationMinutes).value} unit={duration(item.drive.durationMinutes).unit} icon="metricTime" digits={Number.isInteger(item.drive.durationMinutes) ? 0 : 1} />
-                <MetricValue presentation="telemetry" label="最高速度" value={peakSpeedKmh(item.drive)} unit="km/h" icon="metricSpeed" digits={Number.isInteger(peakSpeedKmh(item.drive)) ? 0 : 1} />
               </View>
-              <Text className="muted history-record-energy-note">{driveEnergyReading(item.drive).note}</Text>
+              <InfoTip title="行程能耗" content={driveEnergyReading(item.drive).note} />
               <HistoryRecordAction label={`行程 ${historyDetailDateTime(item.drive.startDate)}`} onOpen={() => { void openDetail(item.drive) }}
                 onBack={hasDetailRecord && detailRecordKey === item.key ? closeDetail : undefined}
                 headerTop={navGeo.navBarTop} headerHeight={navGeo.headerTotalHeight} />
@@ -853,19 +853,17 @@ export default function DrivesPage() {
               </View>
             })()}
             <View className="telemetry-metric-strip route-summary-strip">
-              <MetricValue label="行程总电耗" value={energyValue(selected)} unit="kWh" digits={2} negative={(energyValue(selected) ?? 0) < 0} unavailableLabel="—" />
-              <MetricValue label="平均能耗" value={efficiency(selected)} unit="kWh/100km" digits={1} negative={(efficiency(selected) ?? 0) < 0} unavailableLabel="—" />
+              <MetricValue label="行程总电耗" value={energyMetricValue(energyValue(selected), selected.energy?.quality === 'estimated', 2)} unit="kWh" digits={2} negative={(energyValue(selected) ?? 0) < 0} unavailableLabel="—" />
+              <MetricValue label="平均能耗" value={energyMetricValue(efficiency(selected), selected.energy?.quality === 'estimated', 1)} unit="kWh/100km" digits={1} negative={(efficiency(selected) ?? 0) < 0} unavailableLabel="—" />
             </View>
             {energyValue(selected) === null && selected.coveredEnergy ? <View className="telemetry-metric-strip route-summary-strip">
               <MetricValue label="片段净电耗（估算）" value={selected.coveredEnergy.energyKwh} unit="kWh" digits={2} negative={selected.coveredEnergy.energyKwh < 0} />
-              <MetricValue label="行程时间覆盖" value={selected.coveredEnergy.coverageRatio * 100} unit="%" digits={1} />
             </View> : null}
             <InfoTip title="行程能耗" content={'总电耗是本次行程消耗的电能；平均能耗表示每行驶100公里消耗多少电能。' +
               (selected.energy?.evidence?.method === 'pack_power_integral' ? '本次由同车标定后的电池电压、电流估算，按接收时间对齐；正值耗电，负值为净回收。' : '') +
-              (selected.coveredEnergy ? '片段值来自有功率证据的时间区间，未覆盖区间不加入计算。' : '') +
+              (selected.coveredEnergy ? driveEnergyReading(selected).note : '') +
               (efficiency(selected) == null ? energyValue(selected) == null ? '当前记录尚无合格的整程电耗结果，暂不计算平均值。'
                 : selected.distanceKm === 0 ? '行程里程为零，无法计算每百公里能耗。' : '缺少有效行程里程，无法计算每百公里能耗。' : '')} />
-            {selected.energy?.quality === 'estimated' && energyValue(selected) != null ? <Text className="muted">估算能耗</Text> : null}
           </View>
           {/* 路线地图 */}
           {(() => {
@@ -956,7 +954,7 @@ export default function DrivesPage() {
                   <MetricValue label="起始电量" value={selected.startBatteryLevel} unit="%" digits={0} unavailableLabel="—" />
                   <MetricValue label="结束电量" value={selected.endBatteryLevel} unit="%" digits={0} unavailableLabel="—" />
                   <MetricValue label="已用电量" value={usedSoc} unit="%" digits={0} unavailableLabel="—" />
-                  <MetricValue label="总电耗" value={totalEnergy} unit="kWh" negative={(totalEnergy ?? 0) < 0} unavailableLabel="—" />
+                  <MetricValue label="总电耗" value={energyMetricValue(totalEnergy, selected.energy?.quality === 'estimated', 2)} unit="kWh" negative={(totalEnergy ?? 0) < 0} unavailableLabel="—" />
                 </View>
               })()}
               {(() => {

@@ -71,9 +71,9 @@ export function recentDriveCardModel(drive: Drive): RecentDriveCardModel {
     energyNote: energy.note,
     capsules: [
       { label: '能耗', value: energy.averageText },
+      { label: '极速', value: speedText },
       { label: '里程', value: distanceText },
       { label: '时长', value: durationText },
-      { label: '极速', value: speedText },
     ],
   }
 }
