@@ -42,7 +42,9 @@ The self-hosted link is optional history infrastructure. It is not the current c
 | `http://192.168.0.104:18080` | Historical local/LAN self-host setting; not the current cloud link |
 | `198.18.x.x` DNS answers | Workstation TUN/fake-IP behavior; not real public DNS evidence |
 
-## Current Android production artifact
+## Android artifact recorded on 2026-11-06
+
+For the latest archived App candidate receipt and outstanding checks, see [current stage evidence](handbook/CURRENT-STATE.md). Confirm the actual installed package and service at the start of each authorized verification.
 
 | Item | Value |
 |---|---|
@@ -50,7 +52,7 @@ The self-hosted link is optional history infrastructure. It is not the current c
 | Version name | `2.1.85` |
 | Version code | `104` |
 | Certificate SHA-256 | `9ab144e824abf26a5941819abb06831288c36a8bfe622657e3dc9d88281fc774` |
-| Current APK SHA-256 | `A7B58BAC069B501A22384CD87B4595E5C5A4752E1A1C6215EF1056DA453D7E1A` |
+| Recorded APK SHA-256 | `A7B58BAC069B501A22384CD87B4595E5C5A4752E1A1C6215EF1056DA453D7E1A` |
 | Build API URL | `https://api.teslalink.joviluma.com/` |
 | Phone install method | Same-signature `adb install -r` only |
 | Phone first install time preserved | `2026-08-31 22:36:47` |

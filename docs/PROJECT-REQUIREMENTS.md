@@ -1,5 +1,7 @@
 # MateLink 车迹小程序项目最高要求与开发纪律
 
+活跃需求、逐项验收和最新计划见 [项目需求索引](handbook/USER-REQUIREMENTS.md)、[验收矩阵](handbook/ACCEPTANCE-MATRIX.md) 和 [下阶段计划](handbook/NEXT-STAGE-20261206.md)。下列小程序开发纪律继续适用。生产地址和实际服务状态以 [生产配置](CURRENT-PRODUCTION-CONFIG.md) 及本次获准的读取回执为准。
+
 > **文件性质**：本文件为项目所有者 **Jovi** 对 MateLink 微信小程序工程的最高指令与工作准则。
 > **生效范围**：后续任何接手本工程的 Agent 或开发者，在每次编写代码、修改配置、构建打包、提交 Git、上传微信后台前，必须严格通读并遵照执行。违背本准则者，其交付产物视为不合格。
 
@@ -38,7 +40,7 @@ https://api.teslalink.joviluma.com/
 3. `198.18.x.x`（本地网络代理 TUN / Fake-IP 虚拟地址，不作为真实网络可达证据）。
 
 ### 3. 自托管入口（502）的明确认知
-* `https://teslalink.joviluma.com` 对应服务器本地 `127.0.0.1:18080`，当前状态为 **502 Bad Gateway**。
+* `https://teslalink.joviluma.com` 对应服务器本地 `127.0.0.1:18080`，该文档初次记录时返回 **502 Bad Gateway**。
 * **原因**：根据《架构决策路线三（Tesla Fleet 多租户 + 本地数据）》，自托管 Adapter 容器已正常停止，该项目未运行任何容器，不提供外部服务。
 * **要求**：小程序端**绝不**尝试连接该自托管入口，更严禁擅自修改服务器配置或替换证书试图“修好”该 502。
 
@@ -48,7 +50,7 @@ https://api.teslalink.joviluma.com/
 
 ### 1. 根目录与配置规范
 * 微信开发者工具打开的工程根目录为 `miniprogram/`。
-* [project.config.json](file:///E:/project/tesla_master/miniprogram_Weixin/miniprogram/project.config.json) 中必须包含明确的 `"miniprogramRoot": "dist/"`。
+* [project.config.json](../miniprogram/project.config.json) 中必须包含明确的 `"miniprogramRoot": "dist/"`。
 * 严禁让开发者工具在 `miniprogram/` 根目录下找 `app.json`。
 
 ### 2. 编译期常量注入保障
