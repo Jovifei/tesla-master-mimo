@@ -54,6 +54,20 @@ const socResponse = (carId: number, days: 7 | 30, soc: number | null) => {
     meta: { days, unit: 'percent', aggregation: 'last_observation_per_utc_hour', window_start: new Date(end - days * 86400000).toISOString(), window_end: new Date(end).toISOString(), conflict_hours: 0, partial: false, rejected_charge_points: 0, rejected_charge_sessions: 0 } })
 }
 
+it('uses qualified drive boundaries when independent SOC history has no qualified points', async () => {
+  const end = Date.now(), start = new Date(end - 3600000).toISOString(), finish = new Date(end - 1800000).toISOString()
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.includes('/soc-history?days=')) return socResponse(7, 7, null)
+    if (url.includes('/drives?')) return respond({ drives: [{ drive_id: 51, start_date: start, end_date: finish, battery_details: { start_battery_level: 12, end_battery_level: 0 }, odometer_details: { odometer_distance: 20 } }] })
+    return online(url)
+  })
+  await mount(false)
+  await act(async () => { renderer!.root.findByProps({ className: 'dashboard-battery-trend' }).props.onClick() }); await flush()
+  expect(renderer!.root.findByProps({ className: 'dashboard-soc-latest' }).children.join('')).toBe('0%')
+  await act(async () => { renderer!.root.findByProps({ ariaLabel: '查看电量数据说明' }).props.onClick({ stopPropagation() {} }) })
+  expect(platform.showModal.mock.lastCall?.[0].content).toContain('行程边界')
+})
+
 it('lazily reads independent SOC history for each selected window without requiring a drive', async () => {
   const end = Date.now(), hour = Math.floor(end / 3600000) * 3600000
   platform.request.mockImplementation(async ({ url }: { url: string }) => {
@@ -104,6 +118,34 @@ async function mount(openDiagnostics = true) {
   return renderer!
 }
 const visible = () => JSON.stringify(renderer!.toJSON())
+it('hands the exact recent trip identity to the drives tab without location or account tokens', async () => {
+  const raw = { drive_id: 5, session_id: 'trip-5', source: 'telemetry_mqtt', source_instance_id: 'collector-A',
+    source_vehicle_id: 'car-A', source_record_id: 'record-5', quality_state: 'observed',
+    start_date: '2026-12-05T04:00:00Z', end_date: '2026-12-05T04:10:00Z',
+    start_address: '合成起点', end_address: '合成终点', odometer_details: { odometer_distance: 14.2 } }
+  const quarantined = { ...raw, drive_id: 6, session_id: 'quarantined-trip', source_record_id: 'record-6',
+    start_date: '2026-12-05T04:20:00Z', end_date: '2026-12-05T04:30:00Z', quality_state: 'quarantined', start_address: '隔离记录' }
+  platform.request.mockImplementation(async ({ url }: { url: string }) => url.includes('/drives?')
+    ? respond({ drives: [quarantined, raw], meta: { page: 1, show: 20, total_pages: 1 } }) : online(url))
+  const page = await mount(false)
+  expect(visible()).not.toContain('隔离记录')
+  await act(async () => { page.root.findByProps({ className: 'dashboard-recent-drive' }).props.onClick() })
+  expect(platform.switchTab).toHaveBeenCalledWith({ url: '/pages/drives/index' })
+  const { getApiSessionGeneration } = await import('../../services/api')
+  expect(platform.values.get('matelink.ui.drive-detail.v1')).toEqual({ userId: 'a', origin: 'https://api.example.test',
+    stableVehicleId: 'uid7', sessionGeneration: getApiSessionGeneration(), at: expect.any(Number),
+    drive: { id: '5', sessionId: 'trip-5', source: 'telemetry_mqtt', sourceInstanceId: 'collector-A', sourceVehicleId: 'car-A',
+      sourceRecordId: 'record-5', startDate: raw.start_date, endDate: raw.end_date } })
+})
+it('keeps the dashboard visible when a recent trip cannot be safely identified', async () => {
+  platform.request.mockImplementation(async ({ url }: { url: string }) => url.includes('/drives?')
+    ? optionalResponse('recent drive', '无可验证时间的摘要') : online(url))
+  const page = await mount(false)
+  await act(async () => { page.root.findByProps({ className: 'dashboard-recent-drive' }).props.onClick() })
+  expect(platform.showModal).toHaveBeenCalledWith(expect.objectContaining({ title: '无法定位最近行程' }))
+  expect(platform.switchTab).not.toHaveBeenCalled()
+  expect(platform.values.has('matelink.ui.drive-detail.v1')).toBe(false)
+})
 it('opens the real readiness panel from More for the same signed-in owner', async () => {
   platform.values.set('matelink.ui.data-status.v1', { userId: 'a', origin: 'https://api.example.test', at: Date.now() })
   platform.request.mockImplementation(async ({ url }: { url: string }) => online(url))
@@ -285,6 +327,36 @@ it('does not restore a recovered status failure when a slower readiness request 
   expect(failures).toHaveProperty('readiness')
   expect(failures).not.toHaveProperty('status')
 })
+it('keeps an omitted charging readout historical, replaces it with zero, and honors explicit clearing', async () => {
+  const powers = [7, undefined, 0, null, undefined]
+  let index = 0
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (!url.endsWith('/snapshot')) return online(url)
+    const value = powers[index++]
+    return respond({ source: 'fleet_api', observed_at: new Date(Date.now()).toISOString(), status: {
+      state: 'charging', charging_details: { charging_state: 'Charging', ...(value === undefined ? {} : { charger_power: value }) },
+    } })
+  })
+  vi.useFakeTimers(); await mount(false)
+  const RemoteSections = (await import('../../components/dashboard/VehicleRemoteSections')).default
+  const charge = () => renderer!.root.findByProps({ className: 'dashboard-current-charge' })
+  expect(charge().findByProps({ ariaLabel: '充电功率 7 kW' })).toBeDefined()
+  await advance(15000)
+  expect(charge().findByProps({ ariaLabel: '充电功率 7 kW' })).toBeDefined()
+  expect(visible()).toContain('含上次观测')
+  expect(visible()).not.toContain('上次读数（非当前状态）')
+  await act(async () => { renderer!.root.findByProps({ className: 'dashboard-source-entry' }).props.onClick() })
+  expect(visible()).toContain('上次读数（非当前状态）')
+  expect(renderer!.root.findByType(RemoteSections).props.status.chargerPower).toBeNull()
+  await advance(15000)
+  expect(charge().findByProps({ ariaLabel: '充电功率 0 kW' })).toBeDefined()
+  expect(visible()).not.toContain('上次读数（非当前状态）')
+  await advance(15000)
+  expect(charge().findByProps({ ariaLabel: '充电功率 暂无数据' })).toBeDefined()
+  await advance(15000)
+  expect(charge().findByProps({ ariaLabel: '充电功率 暂无数据' })).toBeDefined()
+})
+
 it.each([{ state: 'driving', speed: 0, delay: 8000 }, { state: 'online', speed: 1, delay: 8000 },
   { state: 'charging', speed: 0, delay: 15000 }, { state: 'asleep', speed: 0, delay: 60000 },
   { state: 'online', speed: 0, delay: 10000 }])('polls only snapshots at the App $state/$speed cadence without resetting the image', async ({ state, speed, delay }) => {
@@ -501,6 +573,14 @@ function online(url: string) {
   if (url.includes('/nearby-charging-sites')) return nearbyResponse([])
   return respond({ status: 'available' })
 }
+it('keeps the charge history entry above the recent drive', async () => {
+  platform.request.mockImplementation(async ({ url }: { url: string }) =>
+    url.includes('/drives?') ? optionalResponse('recent drive', '合成行程') : online(url))
+  await mount(false)
+  const rendered = visible()
+  expect(rendered).toContain('dashboard-recent-drive')
+  expect(rendered.indexOf('dashboard-battery-trend')).toBeLessThan(rendered.indexOf('dashboard-recent-drive'))
+})
 it('retries nearby once with a late scoped last position while status is unavailable, without promoting it to vehicle state', async () => {
   const finishes: ((value: unknown) => void)[] = [], nearbyUrls: string[] = []
   const at = new Date(Date.now() - 3600000).toISOString()
@@ -1502,7 +1582,7 @@ it('renders SOC loading on the first expanded frame before the request settles',
   expect(visible()).not.toContain('正在读取电量记录')
   expect(visible()).toContain('该时间窗未返回通过校验的电量观测')
   await act(async () => { renderer!.root.findByProps({ ariaLabel: '查看电量数据说明' }).props.onClick({ stopPropagation() {} }) })
-  expect(platform.showModal.mock.lastCall?.[0].content).toContain('每小时展示最后通过校验的SOC观测')
+  expect(platform.showModal.mock.lastCall?.[0].content).toContain('独立SOC历史尚无合格观测')
   expect(platform.showModal.mock.lastCall?.[0].content).not.toContain('HTTP 503')
   expect(visible()).not.toContain('电量历史读取失败')
   expect(renderer!.root.findAllByProps({ ariaLabel: '重试电量历史' })).toHaveLength(0)

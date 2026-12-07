@@ -2,7 +2,7 @@ import Taro from '@tarojs/taro'
 
 export interface AppNavGeometry {
   statusBarHeight: number
-  navBarTop: number // where content aligns (capsule top or safe status bar offset, min 44px)
+  navBarTop: number // observed capsule top or a safe fallback
   navBarHeight: number // height of the navbar row (capsule height or 36px)
   headerTotalHeight: number // total height from screen top to bottom of navbar header
   capsuleRightPadding: number // padding to avoid WeChat capsule collision
@@ -11,26 +11,21 @@ export interface AppNavGeometry {
 export function getAppNavGeometry(): AppNavGeometry {
   try {
     const sys = Taro.getSystemInfoSync?.()
-    const statusBarHeight = typeof sys?.statusBarHeight === 'number' && sys.statusBarHeight > 0
+    const statusBarHeight = typeof sys?.statusBarHeight === 'number' && Number.isFinite(sys.statusBarHeight) && sys.statusBarHeight > 0
       ? sys.statusBarHeight
       : 24
-    const windowWidth = typeof sys?.windowWidth === 'number' && sys.windowWidth > 0
+    const windowWidth = typeof sys?.windowWidth === 'number' && Number.isFinite(sys.windowWidth) && sys.windowWidth > 0
       ? sys.windowWidth
       : 375
 
     const menu = Taro.getMenuButtonBoundingClientRect?.()
-    if (menu && typeof menu.top === 'number' && menu.top > 0 && menu.bottom > menu.top) {
-      // Ensure navBarTop is aligned with capsule top, but NEVER above status bar or below 44px safe floor
-      const navBarTop = Math.max(menu.top, statusBarHeight + 4, 44)
-      const navBarHeight = Math.max(menu.height, 32)
+    if (menu && Number.isFinite(menu.top) && Number.isFinite(menu.bottom) && menu.top >= statusBarHeight && menu.bottom > menu.top) {
+      const navBarTop = menu.top
+      const navBarHeight = menu.bottom - menu.top
       const capsuleGap = Math.max(4, menu.top - statusBarHeight)
-      const headerTotalHeight = Math.max(
-        menu.bottom + capsuleGap,
-        navBarTop + navBarHeight + 8,
-        88
-      )
-      const capsuleRightPadding = typeof menu.left === 'number' && menu.left > 0
-        ? Math.max(16, windowWidth - menu.left + 12)
+      const headerTotalHeight = menu.bottom + Math.max(8, capsuleGap)
+      const capsuleRightPadding = Number.isFinite(menu.left) && menu.left > 0 && menu.left < windowWidth
+        ? Math.min(windowWidth, windowWidth - menu.left + 12)
         : 100
 
       return {

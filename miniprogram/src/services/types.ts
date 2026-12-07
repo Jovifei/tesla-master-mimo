@@ -73,7 +73,18 @@ export type RawCar = {
   car_settings?: { free_supercharging?: boolean | null } | null
 }
 
+export type StatusReadingField = 'batteryLevel' | 'ratedRange' | 'idealRange' | 'estimatedRange' | 'odometer' |
+  'insideTemp' | 'outsideTemp' | 'power' | 'chargeEnergyAdded' | 'chargerPower' | 'chargerVoltage' |
+  'chargerActualCurrent' | 'timeToFullChargeHours'
+export type StatusReading = { value: number; reportedAt: string | null; source: string | null }
+
 export type CarStatus = {
+  /** Omitted response fields only; explicit null and rejected values must revoke old readouts. */
+  missingFields?: (StatusReadingField | 'location')[]
+  /** Read-only prior reports. Never promote these into current control state. */
+  previousReadings?: Partial<Record<StatusReadingField, StatusReading>>
+  /** Explicitly absent or rejected coordinates must not resurrect an old location. */
+  locationCleared?: boolean
   idealRange?: number | null
   estimatedRange?: number | null
   chargerVoltage?: number | null
@@ -124,6 +135,8 @@ export type CarStatus = {
   valetMode?: boolean | null
   speedLimitMode?: { active?: boolean | null; currentLimitKmh?: number | null; pinCodeRequired?: boolean | null } | null
   mediaInfo?: { mediaState?: string | null; title?: string | null; artist?: string | null; album?: string | null } | null
+  softwareVersion?: string | null
+  updateAvailable?: boolean | null
   softwareUpdate?: { status?: string | null; downloadPercent?: number | null; installPercent?: number | null; expectedDurationSec?: number | null } | null
   driverTempSetting?: number | null
   passengerTempSetting?: number | null
@@ -170,7 +183,7 @@ export type RawCarStatus = {
       install_percent?: number | null
       expected_duration_sec?: number | null
     } | null
-  }
+  } | null
   battery_details?: {
     battery_level?: number | null
     rated_battery_range?: number | null
@@ -461,6 +474,7 @@ export type EnergyMetric = {
   observed_start_at?: string | null; observed_end_at?: string | null; time_basis?: string | null
   coverage_kind?: string | null; coverage_seconds?: number | null; coverage_ratio?: number | null
   covered_energy_kwh?: number | null; activity_evidence?: string | null
+  gap_fill_method?: string | null; gap_fill_seconds?: number | null
   capacity_kwh?: number | null; capacity_basis?: string | null; capacity_source_field?: string | null
   capacity_model?: string | null; capacity_trim?: string | null; calculation_version?: number | null
   start_soc?: number | null; end_soc?: number | null
@@ -468,6 +482,7 @@ export type EnergyMetric = {
   current_polarity?: string | null; calibration_basis?: string | null; calibration_sample_count?: number | null
   calibration_agreement_ratio?: number | null; calibration_counter_kwh?: number | null; calibration_integral_ratio?: number | null
   calibration_coverage_seconds?: number | null; calibration_start_date?: string | null; calibration_end_date?: string | null
+  calibration_max_age_hours?: number | null
 }
 
 export type EnergyContract = {

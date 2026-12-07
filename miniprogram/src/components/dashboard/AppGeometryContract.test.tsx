@@ -2,6 +2,7 @@ import React from 'react'
 import TestRenderer, { act } from 'react-test-renderer'
 import { expect, it, vi } from 'vitest'
 vi.mock('@tarojs/components', () => ({ View: 'view', Text: 'text', Button: 'button', Image: 'image' }))
+vi.mock('@tarojs/taro', () => ({ default: { showModal: vi.fn() } }))
 import { DashboardHero, DashboardVehicleArt } from './DashboardParts'
 import type { Car, CarStatus } from '../../services/types'
 import { APP_DISPLAY_CONTRACT } from '../../domain/app_display_contract'

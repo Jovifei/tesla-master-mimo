@@ -35,6 +35,18 @@ const evidence = (item: Omit<ReturnType<typeof drive>, 'battery_details'> & { ba
   { date: item.start_date, latitude: 39.9, longitude: 116.4, speed: 10, power: 2 },
   { date: item.end_date, latitude: 39.91, longitude: 116.41, speed: 20, power: -2 },
 ] })
+it('hides the list SOC caption only when neither endpoint is valid', async () => {
+  const missing = { ...drive(1, 0), battery_details: {}, energy_consumed_net: 0.4 }
+  const oneEndpoint = { ...drive(2, 0, 20), battery_details: { end_battery_level: 0 } }
+  const both = drive(3, 0, 40)
+  platform.request.mockImplementation(async ({ url }: { url: string }) => url.endsWith('/cars') ? response({ cars: [car] })
+    : response({ drives: [missing, oneEndpoint, both], meta: { page: 1, show: 20, total_pages: 1 } }))
+  const view = await mount()
+  const headings = view.root.findAllByProps({ className: 'history-drive-end' })
+  expect(headings).toHaveLength(3)
+  expect(headings.flatMap(heading => heading.findAllByProps({ className: 'history-drive-soc' }).map(node => node.props.children))).toEqual(['80% → 79%', '— → 0%'])
+  expect(view.root.findAllByProps({ ariaLabel: '平均能耗 20 kWh/100km' })).toHaveLength(1)
+})
 it('surfaces bounded partial energy as kWh in the list and leaves unsupported rows unknown', async () => {
   const first = drive(1, 0)
   const supported = { ...first, covered_net_energy: { value_kwh: 0.42, unit: 'kWh', method: 'drive_power_integral',
@@ -46,8 +58,25 @@ it('surfaces bounded partial energy as kWh in the list and leaves unsupported ro
   const view = await mount()
   const readings = view.root.findAllByProps({ className: 'history-record-metrics' })
   expect(readings).toHaveLength(2)
-  expect(readings.some(row => row.findAllByProps({ ariaLabel: '片段电耗 0.42 kWh' }).length === 1)).toBe(true)
-  expect(readings.some(row => row.findAllByProps({ ariaLabel: '平均能耗 暂无数据' }).length === 1)).toBe(true)
+  expect(readings.every(row => row.findAllByProps({ ariaLabel: '平均能耗 暂无数据' }).length === 1)).toBe(true)
+  for (const info of view.root.findAllByProps({ ariaLabel: '查看行程能耗说明' })) info.props.onClick({ stopPropagation() {} })
+  expect(platform.showModal).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining('片段净电耗（估算） 0.42 kWh') }))
+})
+it.each([3.6, 0, -3.6])('uses the same whole-trip kWh/100km reading in the list and detail for %s kWh', total => {
+  const target = { ...drive(5, 0), energy_consumed_net: total, odometer_details: { odometer_distance: 20 } }
+  platform.request.mockImplementation(async ({ url }: { url: string }) => url.endsWith('/cars') ? response({ cars: [car] })
+    : url.endsWith('/drives/5') ? response({ drive: evidence(target) })
+      : response({ drives: [target], meta: { page: 1, show: 20, total_pages: 1 } }))
+  return mount().then(async view => {
+    const label = `平均能耗 ${total * 5} kWh/100km`
+    expect(view.root.findByProps({ className: 'history-record-metrics' }).findAllByProps({ ariaLabel: label })).toHaveLength(1)
+    view.root.findByProps({ ariaLabel: '查看行程能耗说明' }).props.onClick({ stopPropagation() {} })
+    expect(platform.showModal).toHaveBeenLastCalledWith(expect.objectContaining({ content: expect.stringContaining(`${total.toFixed(2)} kWh`) }))
+    await act(async () => { view.root.findByProps({ className: 'history-record' }).props.onClick() }); await flush()
+    const detail = view.root.findByProps({ ariaLabel: '行程详情' })
+    expect(detail.findAllByProps({ ariaLabel: label })).toHaveLength(1)
+    expect(detail.findAllByProps({ ariaLabel: `行程总电耗 ${total} kWh` })).toHaveLength(1)
+  })
 })
 it('keeps the verified partial value in detail and list after sparse refresh and cache reopen', async () => {
   const initial = { ...drive(1, 0), source: 'telemetry_mqtt', battery_details: {}, energy_contract: {
@@ -68,20 +97,22 @@ it('keeps the verified partial value in detail and list after sparse refresh and
   const checkDetail = () => {
     const detail = view.root.findByProps({ ariaLabel: '行程详情' })
     expect(detail.findAllByProps({ ariaLabel: '片段净电耗（估算） 0.22 kWh' })).toHaveLength(1)
-    expect(detail.findAllByProps({ ariaLabel: '行程时间覆盖 80.6%' })).toHaveLength(1)
+    expect(detail.findAllByProps({ ariaLabel: '行程时间覆盖 80.6%' })).toHaveLength(0)
     expect(detail.findAllByProps({ ariaLabel: '行程总电耗 暂无数据' })).toHaveLength(1)
     expect(detail.findAllByProps({ ariaLabel: '平均能耗 暂无数据' })).toHaveLength(1)
   }
   checkDetail()
   await act(async () => { view.root.findByProps({ className: 'history-record-back detail-back' }).props.onClick({ stopPropagation() {} }) }); await flush()
-  expect(view.root.findByProps({ className: 'history-record-metrics' }).findAllByProps({ ariaLabel: '片段电耗 0.22 kWh' })).toHaveLength(1)
+  view.root.findByProps({ ariaLabel: '查看行程能耗说明' }).props.onClick({ stopPropagation() {} })
+  expect(platform.showModal).toHaveBeenLastCalledWith(expect.objectContaining({ content: expect.stringContaining('片段净电耗（估算） 0.22 kWh') }))
 
   detailHasPartial = false
   await act(async () => { platform.unload(); view.unmount() })
   page = null
   for (const [key, value] of platform.values) platform.values.set(key, JSON.parse(JSON.stringify(value)))
   view = await mount()
-  expect(view.root.findByProps({ className: 'history-record-metrics' }).findAllByProps({ ariaLabel: '片段电耗 0.22 kWh' })).toHaveLength(1)
+  view.root.findByProps({ ariaLabel: '查看行程能耗说明' }).props.onClick({ stopPropagation() {} })
+  expect(platform.showModal).toHaveBeenLastCalledWith(expect.objectContaining({ content: expect.stringContaining('片段净电耗（估算） 0.22 kWh') }))
   await act(async () => { view.root.findByProps({ className: 'history-record' }).props.onClick() }); await flush()
   checkDetail()
 })
@@ -206,6 +237,116 @@ const chooseDistance = (view: ReactTestRenderer, value: number) => chooseSelecto
 const front = (view: ReactTestRenderer) => view.root.findByProps({ className: 'day-stack-heading-row' }).findByProps({ className: 'section-title' }).children.join('')
 beforeEach(() => { vi.resetModules(); vi.stubEnv('TARO_APP_API_BASE_URL', origin); vi.stubEnv('TARO_APP_MOCK_FIXTURE', 'false'); platform.values.clear(); platform.request.mockReset() })
 afterEach(async () => { if (page) await act(async () => { platform.unload(); page!.unmount() }); page = null; vi.unstubAllEnvs() })
+
+it('opens the exact December 5 dashboard trip over a remembered December 1 day, once only', async () => {
+  const older = { ...drive(1, 0), start_date: '2026-12-01T04:00:00Z', end_date: '2026-12-01T04:10:00Z' }
+  const target = { ...drive(5, 0), start_date: '2026-12-05T04:00:00Z', end_date: '2026-12-05T04:10:00Z' }
+  platform.request.mockImplementation(async ({ url }: { url: string }) => url.endsWith('/cars') ? response({ cars: [car] })
+    : url.endsWith('/drives/5') ? response({ drive: evidence(target) })
+      : response({ drives: [target, older], meta: { page: 1, show: 20, total_pages: 1 } }))
+  const { historyCacheKey } = await import('../../services/history_cache')
+  platform.values.set(`${historyCacheKey('drives', 'test-owner', car.vehicle_uid, origin)}.query`,
+    { startDate: '2026-12-01', endDate: '2026-12-06', minDistanceKm: 0 })
+  const view = await mount()
+  const selectOlder = async () => {
+    const button = view.root.findAllByType('button').find(node => String(node.props.ariaLabel).startsWith('查看 ') && String(node.props.ariaLabel).includes('2026-12-01'))!
+    expect(button).toBeDefined()
+    await act(async () => { button.props.onClick() }); await flush()
+  }
+  await selectOlder()
+  await act(async () => { platform.hide(); platform.show() }); await flush(); await flush()
+  expect(front(view)).toContain('2026-12-01')
+  const { getApiSessionGeneration, normalizeDrive } = await import('../../services/api')
+  await act(async () => { platform.hide() })
+  platform.values.set('matelink.ui.drive-detail.v1', { userId: 'test-owner', origin, stableVehicleId: car.vehicle_uid,
+    sessionGeneration: getApiSessionGeneration(), at: Date.now(), drive: normalizeDrive(target) })
+  await act(async () => { platform.show() }); await flush(); await flush()
+  expect(view.root.findAllByProps({ ariaLabel: '行程详情' })).toHaveLength(1)
+  expect(front(view)).toContain('2026-12-05')
+  expect(platform.request.mock.calls.filter(([request]) => request.url.endsWith('/drives/5'))).toHaveLength(1)
+  expect(platform.values.has('matelink.ui.drive-detail.v1')).toBe(false)
+  await act(async () => { view.root.findByProps({ className: 'history-record-back detail-back' }).props.onClick({ stopPropagation() {} }) }); await flush()
+  await selectOlder()
+  await act(async () => { platform.hide(); platform.show() }); await flush(); await flush()
+  expect(front(view)).toContain('2026-12-01')
+  expect(view.root.findAllByProps({ ariaLabel: '行程详情' })).toHaveLength(0)
+})
+
+async function seedDashboardIntent(target: ReturnType<typeof drive>) {
+  const { getApiSessionGeneration, normalizeDrive } = await import('../../services/api')
+  platform.values.set('matelink.ui.drive-detail.v1', { userId: 'test-owner', origin, stableVehicleId: car.vehicle_uid,
+    sessionGeneration: getApiSessionGeneration(), at: Date.now(), drive: normalizeDrive(target) })
+}
+
+it('bypasses saved date and distance filters once without overwriting an ordinary tab visit', async () => {
+  const target = drive(5, -1), older = { ...drive(1, -3), odometer_details: { odometer_distance: 20 } }
+  platform.request.mockImplementation(async ({ url }: { url: string }) => url.endsWith('/cars') ? response({ cars: [car] })
+    : url.endsWith('/drives/5') ? response({ drive: evidence(target) })
+      : response({ drives: [target, older], meta: { page: 1, show: 20, total_pages: 1 } }))
+  const { historyCacheKey } = await import('../../services/history_cache')
+  const queryKey = `${historyCacheKey('drives', 'test-owner', car.vehicle_uid, origin)}.query`
+  const saved = { startDate: dayKey(localDay(-3)), endDate: dayKey(localDay(-3)), minDistanceKm: 5 }
+  platform.values.set(queryKey, saved)
+  await seedDashboardIntent(target)
+  const view = await mount()
+  expect(view.root.findAllByProps({ ariaLabel: '行程详情' })).toHaveLength(1)
+  expect(front(view)).toContain(dayKey(localDay(-1)))
+  expect(platform.values.get(queryKey)).toEqual(saved)
+  await act(async () => { view.root.findByProps({ className: 'history-record-back detail-back' }).props.onClick({ stopPropagation() {} }) }); await flush()
+  await act(async () => { platform.hide(); platform.show() }); await flush(); await flush()
+  expect(front(view)).toContain(dayKey(localDay(-3)))
+  expect(view.root.findAllByProps({ ariaLabel: '行程详情' })).toHaveLength(0)
+})
+
+it('keeps the normal tab safe when its API origin cannot be read and no intent exists', async () => {
+  platform.request.mockImplementation(async ({ url }: { url: string }) => url.endsWith('/cars') ? response({ cars: [car] })
+    : response({ drives: [drive(1, 0)], meta: { page: 1, show: 20, total_pages: 1 } }))
+  const api = await import('../../services/api')
+  const getter = vi.spyOn(api, 'getApiOrigin').mockImplementation(() => { throw Error('invalid origin') })
+  try {
+    const view = await mount()
+    expect(view.root.findAllByProps({ ariaLabel: '行程详情' })).toHaveLength(0)
+    expect(view.root.findAllByProps({ className: 'error' }).every(node => !/最近行程定位已失效/.test(node.children.join('')))).toBe(true)
+  } finally { getter.mockRestore() }
+})
+
+it.each(['missing', 'instance', 'window', 'vehicle', 'detail-instance'] as const)('keeps the list with an explicit message when the dashboard target fails %s verification', async failure => {
+  const target = drive(5, 0)
+  const candidate = failure === 'missing' ? drive(6, 0) : failure === 'instance' ? { ...target, source_instance_id: 'archive-B' }
+    : failure === 'window' ? { ...target, end_date: new Date(Date.parse(target.end_date) + 60_000).toISOString() } : target
+  platform.request.mockImplementation(async ({ url }: { url: string }) => url.endsWith('/cars')
+    ? response({ cars: [failure === 'vehicle' ? { car_id: 8, vehicle_uid: 'car-B' } : car] })
+    : url.endsWith('/drives/5') ? response({ drive: evidence({ ...target, source_instance_id: 'archive-B' }) })
+      : response({ drives: [candidate], meta: { page: 1, show: 20, total_pages: 1 } }))
+  await seedDashboardIntent(target)
+  const view = await mount()
+  expect(view.root.findAllByProps({ ariaLabel: '行程详情' })).toHaveLength(0)
+  expect(view.root.findAllByProps({ className: 'history-record' }).length).toBeGreaterThan(0)
+  expect(view.root.findAllByProps({ className: 'error' }).some(node => /最近行程/.test(node.children.join('')))).toBe(true)
+  expect(platform.values.has('matelink.ui.drive-detail.v1')).toBe(false)
+  expect(platform.request.mock.calls.filter(([request]) => request.url.endsWith('/drives/5'))).toHaveLength(failure === 'detail-instance' ? 1 : 0)
+})
+
+it.each(['hide', 'owner', 'vehicle'] as const)('ignores a late dashboard detail after %s changes', async change => {
+  const target = drive(5, 0)
+  let finish!: (value: unknown) => void
+  platform.request.mockImplementation(({ url }: { url: string }) => url.endsWith('/cars') ? Promise.resolve(response({ cars: [car] }))
+    : url.endsWith('/drives/5') ? new Promise(resolve => { finish = resolve })
+      : Promise.resolve(response({ drives: [target], meta: { page: 1, show: 20, total_pages: 1 } })))
+  await seedDashboardIntent(target)
+  const view = await mount()
+  expect(finish).toBeTypeOf('function')
+  if (change === 'hide') await act(async () => { platform.hide() })
+  else if (change === 'owner') {
+    const stored = platform.values.get('matelink.wechat.session.v1') as object
+    platform.values.set('matelink.wechat.session.v1', { ...stored, userId: 'other-owner' })
+  } else {
+    const { carSelectionStorageKey } = await import('../../services/types')
+    platform.values.set(carSelectionStorageKey('test-owner'), 'car-B')
+  }
+  await act(async () => { finish(response({ drive: evidence(target) })) }); await flush()
+  expect(view.root.findAllByProps({ ariaLabel: '行程详情' })).toHaveLength(0)
+})
 
 async function seedOlderMonthCache() {
   const { historyCacheKey, writeHistoryCache } = await import('../../services/history_cache')

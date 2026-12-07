@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { Car, Charge, Drive, EnergyContract, EnergyMetric, RawDrive } from '../services/types'
-import { driveEnergyReceipt, mergeChargeEnergyRecord, mergeDriveEnergyRecord, readCoveredDriveEnergy, resolveChargeEnergy, resolveDriveEnergy, sameEnergyInstant } from './drive_energy'
+import { driveEnergyReceipt, mergeChargeEnergyRecord, mergeDriveEnergyRecord, readCoveredDriveEnergy, resolveChargeEnergy, resolveDriveEnergy, restoreDriveEnergy, sameEnergyInstant } from './drive_energy'
 
 const start = '2026-10-14T00:00:00.000000001Z', end = '2026-10-14T00:01:00.000000001Z'
 const raw = (extra: Partial<RawDrive> = {}): RawDrive => ({ drive_id: 4, start_date: start, end_date: end,
@@ -499,4 +499,68 @@ it('keeps a historical pack calibration at the 48 hour trip boundary across late
       calibration_start_date: '2026-10-11T23:58:59.999Z' }
     expect(resolveDriveEnergy(raw({ energy_contract: { version: 1, net_energy: outside } })).energyKwh).toBeNull()
   } finally { vi.useRealTimers() }
+})
+
+
+describe('observed and carried drive energy', () => {
+  const packWithGap = (value: number) => ({ ...calibratedPack(value),
+    coverage_seconds: 30, coverage_ratio: 0.5, covered_energy_kwh: 0.05,
+    gap_fill_method: 'last_valid_sample', gap_fill_seconds: 30 })
+
+  it.each([0.1, 0, -0.05])('reads the estimated total %s, keeping measured coverage separate', value => {
+    const net_energy = packWithGap(value)
+    const input = raw({ energy_contract: { version: 1, net_energy } })
+    const receipt = driveEnergyReceipt(input)
+    expect(resolveDriveEnergy(receipt)).toMatchObject({ energyKwh: value, efficiencyWhKm: value * 500,
+      quality: 'estimated', coverageSeconds: 30, coverageRatio: 0.5, observedEnergyKwh: 0.05,
+      evidence: { gap_fill_method: 'last_valid_sample', gap_fill_seconds: 30 } })
+    const sameRecord = { ...drive(input), id: '4' }
+    expect(restoreDriveEnergy(JSON.parse(JSON.stringify(sameRecord)) as Drive).energy?.energyKwh).toBe(value)
+    const update = { ...drive(raw({ energy_contract: { version: 1, net_energy: packWithGap(0.12) } })), id: '4' }
+    expect(mergeDriveEnergyRecord(sameRecord, update, update).energy?.energyKwh).toBe(0.12)
+  })
+
+  it('accepts archived drive-power estimates with short measured coverage and sufficient carried time', () => {
+    const source = 'teslamate_archive'
+    const net_energy = { value_kwh: 0.1, unit: 'kWh', method: 'drive_power_integral', measurement_point: 'drive_power',
+      source, start_date: start, end_date: end, quality: 'estimated', coverage_kind: 'time', coverage_seconds: 0,
+      coverage_ratio: 0, covered_energy_kwh: 0, gap_fill_method: 'last_valid_sample', gap_fill_seconds: 60 }
+    expect(resolveDriveEnergy(raw({ source, energy_contract: { version: 1, net_energy } })))
+      .toMatchObject({ energyKwh: 0.1, coverageSeconds: 0, observedEnergyKwh: 0, quality: 'estimated' })
+  })
+
+  it('only accepts a preceding historical polarity proof up to 72 hours with carry-forward evidence', () => {
+    const net = { ...packWithGap(0.1), calibration_start_date: '2026-10-11T20:58:00Z',
+      calibration_end_date: '2026-10-11T21:00:00Z', activity_evidence: 'same_vehicle_historical_calibration' }
+    const estimate = (net_energy: EnergyMetric) => resolveDriveEnergy(raw({ energy_contract: { version: 1, net_energy } })).energyKwh
+    expect(estimate(net)).toBe(0.1)
+    expect(estimate({ ...net, activity_evidence: undefined })).toBeNull()
+    expect(estimate({ ...net, calibration_start_date: '2026-10-10T23:58:00Z', calibration_end_date: '2026-10-11T00:00:00Z' })).toBeNull()
+    expect(estimate({ ...net, calibration_start_date: '2026-10-16T03:00:00Z', calibration_end_date: '2026-10-16T03:02:00Z' })).toBeNull()
+    expect(estimate({ ...calibratedPack(0.1), calibration_start_date: net.calibration_start_date,
+      calibration_end_date: net.calibration_end_date, activity_evidence: net.activity_evidence })).toBeNull()
+  })
+
+  it('reads the server historical calibration marker when measured coverage needs no carried power', () => {
+    const net: EnergyMetric = { ...calibratedPack(0.1), calibration_max_age_hours: 72,
+      calibration_start_date: '2026-10-10T23:58:00Z', calibration_end_date: '2026-10-11T00:00:00.000000001Z' }
+    const input = (net_energy: EnergyMetric) => raw({ energy_contract: { version: 1, net_energy } })
+    expect(resolveDriveEnergy(input(net)).energyKwh).toBe(0.1)
+    const recorded = { ...drive(input(net)), id: '4' }
+    expect(restoreDriveEnergy(JSON.parse(JSON.stringify(recorded)) as Drive).energy?.energyKwh).toBe(0.1)
+    const { calibration_max_age_hours: _, ...legacy } = net
+    expect(resolveDriveEnergy(input(legacy)).energyKwh).toBeNull()
+    expect(resolveDriveEnergy(input({ ...net, calibration_max_age_hours: 73 })).energyKwh).toBeNull()
+    expect(resolveDriveEnergy(input({ ...net, calibration_end_date: '2026-10-11T00:00:00Z' })).energyKwh).toBeNull()
+    expect(resolveDriveEnergy(input({ ...net, calibration_start_date: '2026-10-16T03:00:00Z', calibration_end_date: '2026-10-16T03:02:00Z' })).energyKwh).toBeNull()
+  })
+
+  it.each([
+    { gap_fill_seconds: 31 }, { gap_fill_seconds: null }, { gap_fill_seconds: 0 },
+    { gap_fill_method: 'unsupported' }, { coverage_seconds: 31 }, { current_polarity: null },
+    { coverage_seconds: 0, coverage_ratio: 0, gap_fill_seconds: 60 },
+  ])('rejects unsupported carry-forward evidence %j', change => {
+    const net_energy = { ...packWithGap(0.1), ...change }
+    expect(resolveDriveEnergy(raw({ energy_contract: { version: 1, net_energy } })).energyKwh).toBeNull()
+  })
 })

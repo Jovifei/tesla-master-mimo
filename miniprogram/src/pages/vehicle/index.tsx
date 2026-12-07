@@ -17,6 +17,7 @@ import DailySocTrend from '../../components/dashboard/DailySocTrend'
 import type { ChargingSite, Drive, NearbyChargingData, VehiclePlace } from '../../services/types'
 import { qualifyNearbyReference, type NearbyCacheScope } from '../../services/nearby_cache'
 import { locationDisplayText } from '../../domain/recent_drive'
+import { isHistoryQuarantined } from '../../domain/history'
 import { DEFAULT_VEHICLE_APPEARANCE, clearVehicleAppearance, readVehicleAppearance, writeVehicleAppearance, type VehicleAppearanceScope } from '../../services/vehicle_appearance'
 import './index.scss'
 import { observeTpmsCache, readTpmsCache } from '../../services/tpms_cache'
@@ -27,9 +28,10 @@ import { carSelectionStorageKey, type Car, type CarStatus, type ReadinessItem, t
 import { readAppSession } from '../../services/session'
 import { useSessionRecoveryReload } from '../../services/use_session_recovery'
 import { consumeDataStatus } from '../../services/data_status_intent'
+import { clearDriveDetail, requestDriveDetail } from '../../services/drive_detail_intent'
 import { createRequestScopeGate } from '../../domain/request_scope'
 import { readCarsCache } from '../../services/cars_cache'
-import { readVehicleCache, writeVehicleCache } from '../../services/vehicle_cache'
+import { displayVehicleStatus, mergeVehicleStatus, previousStatusNotice, readVehicleCache, writeVehicleCache } from '../../services/vehicle_cache'
 import { mergeLastObservations, readLastObservations, requestLastObservations, writeLastObservations } from '../../services/last_observations'
 import { lastObservationNumber as oldNumber, type LastObservations, type ObservationField } from '../../domain/last_observations'
 import { historyCacheKey, inspectHistoryCache, readHistoryCache, type HistoryCacheEvidence } from '../../services/history_cache'
@@ -527,7 +529,7 @@ export default function VehiclePage() {
       void matelinkApi.getDrives(selected.id, 1, 100, selected).then(value => {
         if (!current(recentDriveTicket)) return
         setSocDrives(value.items)
-        setRecentDrive(value.items[0] ?? null)
+        setRecentDrive(value.items.find(drive => !isHistoryQuarantined(drive)) ?? null)
         // The new-trip notice belongs to the dashboard. Observing here marks
         // the rows as seen, so the drives page itself stays a quiet summary.
         const notices = observeForegroundEvents(Taro, { origin: origin!, userId: session.userId!, stableId: selected.stableId }, 'drives', value.items)
@@ -536,7 +538,7 @@ export default function VehiclePage() {
       const statusResult = await statusPromise
       if (!current(statusTicket)) return
       if (statusResult.status === 'fulfilled') {
-        const nextStatus = statusResult.value
+        const nextStatus = mergeVehicleStatus(statusCarRef.current === selected.stableId ? statusRef.current : readVehicleCache(Taro, session.userId, origin, selected.stableId), statusResult.value)
         if (nextStatus.tpms) {
           const observed = observeTpmsCache(Taro, session.userId, origin!, selected.stableId, nextStatus.tpms)
           setTpmsCacheReason(observed.reason)
@@ -595,7 +597,7 @@ export default function VehiclePage() {
           const cachedDrives = readHistoryCache<Drive>(Taro, historyCacheKey('drives', session.userId, selected.stableId, origin))
           if (cachedDrives.length > 0) {
             setSocDrives(cachedDrives)
-            setRecentDrive(cachedDrives[0] ?? null)
+            setRecentDrive(cachedDrives.find(drive => !isHistoryQuarantined(drive)) ?? null)
           } else setRecentDrive(null)
         } else setRecentDrive(null)
         setCached(true)
@@ -733,8 +735,9 @@ export default function VehiclePage() {
       if (pollBusy.current) { schedule(); return }
       pollBusy.current = true
       try {
-        const ticket = scopeGate.current.begin('status'), nextStatus = await matelinkApi.getCarSnapshot(selected.id, selected)
+        const ticket = scopeGate.current.begin('status'), response = await matelinkApi.getCarSnapshot(selected.id, selected)
         if (!current() || !ticket.isCurrent()) return
+        const nextStatus = mergeVehicleStatus(statusRef.current, response)
         statusRef.current = nextStatus
         setStatus(nextStatus); setCached(false); setError(null)
         setDiagnosticFaults(previous => {
@@ -810,7 +813,7 @@ export default function VehiclePage() {
         const cachedDrives = readHistoryCache<Drive>(Taro, historyCacheKey('drives', session.userId!, next.stableId, origin))
         if (cachedDrives.length > 0) {
           setSocDrives(cachedDrives)
-          setRecentDrive(cachedDrives[0] ?? null)
+          setRecentDrive(cachedDrives.find(drive => !isHistoryQuarantined(drive)) ?? null)
         }
       }
       catch { setStatus(null) }
@@ -848,7 +851,15 @@ export default function VehiclePage() {
 
   const currentSession = readAppSession(Taro)
   const lastKey = car && currentSession?.userId && pageOrigin.current ? JSON.stringify([pageOrigin.current, currentSession.userId, getApiSessionGeneration(), car.stableId]) : null
-  const last = lastKey && lastState?.key === lastKey ? lastState.observations?.fields : undefined
+  const lastFields = lastKey && lastState?.key === lastKey ? lastState.observations?.fields : undefined
+  const last = lastFields ? { ...lastFields } : undefined
+  if (last && status?.missingFields) {
+    const fields = { battery_level: 'batteryLevel', estimated_range_km: 'estimatedRange', rated_range_km: 'ratedRange', odometer_km: 'odometer', inside_temp_c: 'insideTemp', outside_temp_c: 'outsideTemp' } as const
+    for (const field of Object.keys(fields) as (keyof typeof fields)[]) {
+      if (status[fields[field]] == null && !status.missingFields.includes(fields[field])) delete last[field]
+    }
+    if (status.locationCleared) delete last.location
+  }
 
   let appearanceOrigin: string | null = null
   try { appearanceOrigin = getApiOrigin() } catch { /* Invalid configuration already has a page error. */ }
@@ -922,6 +933,22 @@ export default function VehiclePage() {
   const navigate = (url: string) => { void Taro.navigateTo({ url }) }
   const settings = () => navigate('/pages/tools/index?kind=settings')
   const openBattery = () => navigate('/pages/insights/index?kind=battery')
+  const openRecentDrive = () => {
+    let requested = false
+    try {
+      clearDriveDetail(Taro)
+      const session = readAppSession(Taro), origin = getApiOrigin(), generation = getApiSessionGeneration()
+      if (foreground.current && session?.userId && car && recentDrive && pageOwner.current === `${session.userId}:${generation}` &&
+          pageOrigin.current === origin && selectedStableId.current === car.stableId) {
+        requested = requestDriveDetail(Taro, { userId: session.userId, origin, stableVehicleId: car.stableId, sessionGeneration: generation }, recentDrive)
+      }
+    } catch { /* Unavailable session/storage cannot authorize a record target. */ }
+    if (!requested) {
+      void Taro.showModal({ title: '无法定位最近行程', content: '记录身份暂不可验证，可从底栏进入行程列表。', showCancel: false })
+      return
+    }
+    void Taro.switchTab({ url: '/pages/drives/index' })
+  }
   const locationText = locationDisplayText({ geofence: status?.geofence, location: status?.location, recentDrive })
   const coordinates = status?.location ? `${status.location.latitude.toFixed(4)}, ${status.location.longitude.toFixed(4)}` : null
   const location = locationText && locationText === coordinates ? '已获取位置 · 点击查看地图' : locationText ?? '暂无数据'
@@ -930,18 +957,21 @@ export default function VehiclePage() {
   const currentSocHistory = socHistoryState?.key === socKey ? socHistoryState : null
   const diagnosticKey = car && socOwnerCurrent ? JSON.stringify([pageOrigin.current, pageOwner.current, car.stableId]) : null
   const currentDiagnosticFaults = diagnosticFaults?.key === diagnosticKey ? diagnosticFaults.lanes : undefined
+  const displayStatus = status ? displayVehicleStatus(status) : null
+  const previousReadingsNotice = previousStatusNotice(status)
   const fieldLabels: Record<ObservationField, string> = { battery_level: '电量', estimated_range_km: '预计续航', rated_range_km: '额定续航', odometer_km: '里程', location: '位置', inside_temp_c: '车内', outside_temp_c: '车外', tpms_pressure_fl: '左前轮', tpms_pressure_fr: '右前轮', tpms_pressure_rl: '左后轮', tpms_pressure_rr: '右后轮' }
   const reportFields = { battery_level: status?.batteryLevel, estimated_range_km: status?.estimatedRange, rated_range_km: status?.ratedRange, odometer_km: status?.odometer, location: status?.location, inside_temp_c: status?.insideTemp, outside_temp_c: status?.outsideTemp, tpms_pressure_fl: status?.tpms?.wheels.fl.pressureBar ?? status?.tpmsReport?.fl, tpms_pressure_fr: status?.tpms?.wheels.fr.pressureBar ?? status?.tpmsReport?.fr, tpms_pressure_rl: status?.tpms?.wheels.rl.pressureBar ?? status?.tpmsReport?.rl, tpms_pressure_rr: status?.tpms?.wheels.rr.pressureBar ?? status?.tpmsReport?.rr }
   const hasFallback = (Object.keys(fieldLabels) as ObservationField[]).some(field => reportFields[field] == null && last?.[field] != null)
-  const sourceSummary = currentDiagnosticFaults?.status ? '状态读取失败' : nearbyError || nearbyMeta?.refresh_error || currentSocHistory?.error ? '部分数据读取失败' : cached ? '本机缓存' : !status ? '等待状态' : hasFallback || nearbyMeta?.source === 'cache' ? '含上次观测' : status.state?.toLowerCase() === 'offline' ? '车辆离线' : '状态报告'
+  const sourceSummary = currentDiagnosticFaults?.status ? '状态读取失败' : nearbyError || nearbyMeta?.refresh_error || currentSocHistory?.error ? '部分数据读取失败' : cached ? '本机缓存' : !status ? '等待状态' : hasFallback || previousReadingsNotice || nearbyMeta?.source === 'cache' ? '含上次观测' : status.state?.toLowerCase() === 'offline' ? '车辆离线' : '状态报告'
   const openDataSource = () => { setShowDiagnostics(true); setDiagnosticFocus(value => value + 1) }
+  const observedSocTrend = useMemo(() => currentSocHistory?.history ? observationSocTrend(currentSocHistory.history) : null, [currentSocHistory])
   const socTrend = useMemo(() => {
-    if (currentSocHistory?.history) return observationSocTrend(currentSocHistory.history)
+    if (observedSocTrend?.points.length) return observedSocTrend
     const fallback = socDailyTrend(socOwnerCurrent ? socDrives : [], socWindow, Date.now())
     return fallback.points.length || !currentSocHistory ? fallback : { ...fallback, resolution: 'hour' as const }
-  }, [currentSocHistory, socDrives, socWindow, socOwnerCurrent])
+  }, [observedSocTrend, currentSocHistory, socDrives, socWindow, socOwnerCurrent])
   const socNotice = [
-    currentSocHistory?.history ? '每小时展示最后通过校验的SOC观测；缺小时和冲突不补点、不连线。时间为采集器接收时间，历史充电点保留原有整数精度，不冒称车辆原始采样时间。' : '尚未取得独立SOC历史。已有行程边界仅为备用来源，不能证明整段时间完整。',
+    observedSocTrend?.points.length ? '每小时展示最后通过校验的SOC观测；缺小时和冲突不补点、不连线。时间为采集器接收时间，历史充电点保留原有整数精度，不冒称车辆原始采样时间。' : '独立SOC历史尚无合格观测。已有行程边界仅为备用来源，不能证明整段时间完整。',
     currentSocHistory?.cached ? `当前展示本机缓存，记录截至 ${currentSocHistory.history?.meta.window_end ?? '未确认'}。` : '',
     currentSocHistory?.unsaved ? '数据读取成功，本次本机缓存写入失败，原有缓存保留。' : '',
     currentSocHistory?.history?.meta.partial ? '部分历史采样未通过校验，已拒绝异常采样。' : '',
@@ -959,9 +989,9 @@ export default function VehiclePage() {
       {car ? <Button className="dashboard-source-entry" ariaLabel={`查看数据来源：${sourceSummary}`} onClick={openDataSource}><Text>数据来源 · {sourceSummary}</Text><Text>›</Text></Button> : null}
       {cars.length > 1 ? <Picker mode="selector" range={cars.map(item => item.displayName || item.name || '车辆')} value={Math.max(0, cars.findIndex(item => item.stableId === car?.stableId))} onChange={selectCar}><View className="vehicle-selector"><Text>当前车辆 · {car?.displayName || car?.name || '请选择车辆'}</Text><Text>切换⌄</Text></View></Picker> : null}
       {car && status ? <>
-        <DashboardHud status={status} dismissed={hudDismissed} onDismiss={() => setHudDismissed(true)} onExpand={() => setHudDismissed(false)} onOpen={() => { void Taro.switchTab({ url: activeDriving ? '/pages/drives/index' : '/pages/charges/index' }) }} />
+        <DashboardHud status={displayStatus!} dismissed={hudDismissed} onDismiss={() => setHudDismissed(true)} onExpand={() => setHudDismissed(false)} onOpen={() => { void Taro.switchTab({ url: activeDriving ? '/pages/drives/index' : '/pages/charges/index' }) }} />
         <View className="dashboard-instrument">
-          <DashboardHero car={car} status={status} imageSrc={imageSrc} imageLoading={imageLoading} imageError={imageError} onRetryImage={() => setImageRetry(value => value + 1)} onOpenBattery={openBattery} onOpenRange={() => navigate('/pages/insights/index?kind=range')} onRefresh={() => { void load() }} refreshing={loading} onManagePhoto={appearanceScope ? openAppearance : undefined} appearanceLabel={appearanceLabel} onCommand={handleHeroCommand} commandBusy={busyCommand} commandReady={heroCommandsReady} last={last} />
+          <DashboardHero car={car} status={displayStatus!} imageSrc={imageSrc} imageLoading={imageLoading} imageError={imageError} onRetryImage={() => setImageRetry(value => value + 1)} onOpenBattery={openBattery} onOpenRange={() => navigate('/pages/insights/index?kind=range')} onRefresh={() => { void load() }} refreshing={loading} onManagePhoto={appearanceScope ? openAppearance : undefined} appearanceLabel={appearanceLabel} onCommand={handleHeroCommand} commandBusy={busyCommand} commandReady={heroCommandsReady} last={last} />
         </View>
         {commandOutcome ? <View className={`command-outcome-pill outcome-${commandOutcome.status}`}>
           <Text className="outcome-text">
@@ -973,8 +1003,22 @@ export default function VehiclePage() {
           </Text>
           <Button className="outcome-dismiss" onClick={() => setCommandOutcome(null)}>✕</Button>
         </View> : null}
-        <View className="dashboard-location-row"><DashboardInfoCard label="里程" value={dashboardMetric(status.odometer ?? oldNumber(last?.odometer_km), 'km', 0)} icon="speed" onClick={() => navigate('/pages/analysis/index?kind=mileage')} /><DashboardInfoCard label="位置" value={status.location == null && last?.location && typeof last.location.value === 'object' ? `${last.location.value.latitude.toFixed(4)}, ${last.location.value.longitude.toFixed(4)}` : location} icon="location" onClick={() => { if (map) navigate('/pages/tools/index?kind=location'); else openDataSource() }} /></View>
-        {recentDrive ? <DashboardRecentDrive drive={recentDrive} onOpen={() => { void Taro.switchTab({ url: '/pages/drives/index' }) }} /> : null}
+        <View className="dashboard-location-row"><DashboardInfoCard label="里程" value={dashboardMetric(displayStatus?.odometer ?? oldNumber(last?.odometer_km), 'km', 0)} icon="speed" onClick={() => navigate('/pages/analysis/index?kind=mileage')} /><DashboardInfoCard label="位置" value={status.location == null && last?.location && typeof last.location.value === 'object' ? `${last.location.value.latitude.toFixed(4)}, ${last.location.value.longitude.toFixed(4)}` : location} icon="location" onClick={() => { if (map) navigate('/pages/tools/index?kind=location'); else openDataSource() }} /></View>
+        <View className="dashboard-battery-trend" onClick={() => { if (!socExpanded && car.remoteVerified !== false && socKey) setSocLoading(true); setSocExpanded(value => !value) }}>
+          <View className="dashboard-battery-trend-main">
+            <DashboardIcon name="bolt" tone="primary" />
+            <View>
+              <Text className="dashboard-battery-trend-title">电量趋势</Text>
+              <Text className="dashboard-battery-trend-note">近7天或30天的已记录电量</Text>
+            </View>
+          </View>
+          <Text className="dashboard-battery-trend-arrow">{socExpanded ? '⌃' : '⌄'}</Text>
+        </View>
+        {socExpanded ? <View className="dashboard-soc-content">
+          {currentSocHistory?.error ? <View className="dashboard-soc-failure"><Text>电量历史读取失败</Text><Button className="dashboard-text-button" ariaLabel="重试电量历史" disabled={socLoading} onClick={() => { setSocLoading(true); setSocRetry(value => value + 1) }}>重试</Button></View> : null}
+          <DailySocTrend trend={socTrend} windowDays={socWindow} notice={socNotice} timeWindow={observedSocTrend?.points.length && currentSocHistory?.history ? { start: currentSocHistory.history.meta.window_start, end: currentSocHistory.history.meta.window_end } : undefined} loading={socLoading} onWindowChange={days => { if (days !== socWindow && car.remoteVerified !== false && socKey) setSocLoading(true); setSocWindow(days) }} />
+        </View> : null}
+        {recentDrive ? <DashboardRecentDrive drive={recentDrive} onOpen={openRecentDrive} /> : null}
         {newTrip ? <View className="dashboard-new-trip">
           <View className="dashboard-new-trip-main">
             <DashboardIcon name="car" tone="primary" />
@@ -990,23 +1034,9 @@ export default function VehiclePage() {
             <Button className="button button-secondary" onClick={() => setNewTrip(null)}>关闭</Button>
           </View>
         </View> : null}
-        <View className="dashboard-temperature-row"><DashboardInfoCard label="车内" value={dashboardTemperature(status.insideTemp ?? oldNumber(last?.inside_temp_c))} icon="thermostat" onClick={() => navigate('/pages/tools/index?kind=temperature')} /><DashboardInfoCard label="车外" value={dashboardTemperature(status.outsideTemp ?? oldNumber(last?.outside_temp_c))} icon="thermostat" onClick={() => navigate('/pages/tools/index?kind=temperature')} /></View>
+        <View className="dashboard-temperature-row"><DashboardInfoCard label="车内" value={dashboardTemperature(displayStatus?.insideTemp ?? oldNumber(last?.inside_temp_c))} icon="thermostat" onClick={() => navigate('/pages/tools/index?kind=temperature')} /><DashboardInfoCard label="车外" value={dashboardTemperature(displayStatus?.outsideTemp ?? oldNumber(last?.outside_temp_c))} icon="thermostat" onClick={() => navigate('/pages/tools/index?kind=temperature')} /></View>
         <DashboardTpms last={last} snapshot={status.tpms} report={status.tpmsReport} warnings={tpmsAlerts} readiness={tpmsReadiness} onOpen={() => navigate('/pages/tools/index?kind=tpms')} />
-        <View className="dashboard-battery-trend" onClick={() => { if (!socExpanded && car.remoteVerified !== false && socKey) setSocLoading(true); setSocExpanded(value => !value) }}>
-          <View className="dashboard-battery-trend-main">
-            <DashboardIcon name="bolt" tone="primary" />
-            <View>
-              <Text className="dashboard-battery-trend-title">电量趋势</Text>
-              <Text className="dashboard-battery-trend-note">近7天或30天的已记录电量</Text>
-            </View>
-          </View>
-          <Text className="dashboard-battery-trend-arrow">{socExpanded ? '⌃' : '⌄'}</Text>
-        </View>
-        {socExpanded ? <View className="dashboard-soc-content">
-          {currentSocHistory?.error ? <View className="dashboard-soc-failure"><Text>电量历史读取失败</Text><Button className="dashboard-text-button" ariaLabel="重试电量历史" disabled={socLoading} onClick={() => { setSocLoading(true); setSocRetry(value => value + 1) }}>重试</Button></View> : null}
-          <DailySocTrend trend={socTrend} windowDays={socWindow} notice={socNotice} timeWindow={currentSocHistory?.history ? { start: currentSocHistory.history.meta.window_start, end: currentSocHistory.history.meta.window_end } : undefined} loading={socLoading} onWindowChange={days => { if (days !== socWindow && car.remoteVerified !== false && socKey) setSocLoading(true); setSocWindow(days) }} />
-        </View> : null}
-        {activeCharging ? <DashboardCurrentCharge status={status} onOpen={() => navigate('/pages/insights/index?kind=currentCharge')} /> : null}
+        {activeCharging ? <DashboardCurrentCharge status={displayStatus!} onOpen={() => navigate('/pages/insights/index?kind=currentCharge')} /> : null}
         <VehicleRemoteSections
           carId={car.id}
           status={status}
@@ -1062,6 +1092,7 @@ export default function VehiclePage() {
         <View className="dashboard-evidence"><Text>{dashboardSource(status?.source)}</Text><Text>{status?.observedAt ? `状态报告时间：${status.observedAt}（未提供逐字段更新时间）` : '状态报告时间未提供，不能确认字段是否最新。'}</Text>{tpmsCacheReason ? <Text>{tpmsCacheReason}</Text> : null}</View>
         <View className="dashboard-source-details">
           <Text className="dashboard-section-title">字段来源与观测</Text>
+          {previousReadingsNotice ? <Text className="metric-source">{previousReadingsNotice}</Text> : null}
           <Text>优先显示本次状态报告；缺失时仅使用同账户、车辆与服务地址的上次观测。上次观测不代表实时状态，也不参与车辆控制或胎压告警。</Text>
           {cached ? <Text>当前状态来自本机缓存，不能确认字段是否最新。</Text> : null}
           {lastKey && lastState?.key === lastKey && lastState.cached ? <Text>上次观测来自同范围本机缓存，尚未取得本次观测响应。</Text> : null}

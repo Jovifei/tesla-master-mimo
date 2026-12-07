@@ -34,6 +34,37 @@ async function mount(kind: string, extra: Record<string, string> = {}) {
   await act(async () => { platform.show(); await new Promise(resolve => setTimeout(resolve, 0)) })
 }
 const text = () => JSON.stringify(renderer?.toJSON())
+it('restores the scoped temperature report before refresh and keeps it on a cars failure', async () => {
+  const { matelinkApi } = await import('../../services/api')
+  const { writeVehicleCache } = await import('../../services/vehicle_cache')
+  const [car] = await matelinkApi.getCars()
+  writeVehicleCache({ getStorageSync: key => platform.values.get(key), setStorageSync: (key, value) => platform.values.set(key, value) }, 'a', 'https://api.example.test', car.stableId,
+    { insideTemp: 0, outsideTemp: -2, observedAt: start, source: 'telemetry_mqtt' } as import('../../services/types').CarStatus)
+  platform.request.mockRejectedValue(Error('offline'))
+  await mount('temperature')
+  expect(text()).toContain('上次状态报告')
+  expect(text()).toContain(start)
+  const current = renderer!.root.findAllByType('text').map(node => node.children.join('')).join(' ')
+  expect(current).toContain('-2')
+  platform.values.set('matelink.wechat.session.v1', { apiOrigin: 'https://api.example.test', accessToken: 'synthetic-b', userId: 'b', refreshToken: null, expiresAt: null, linkRequired: false })
+  await act(async () => { platform.show(); await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(text()).not.toContain(start)
+})
+
+it.each([false, true])('uses a validated last position only when current coordinates were omitted, cleared=%s', async cleared => {
+  const previous = platform.request.getMockImplementation()!
+  const at = new Date(Date.now() - 3600000).toISOString()
+  platform.request.mockImplementation(async (request: { url: string }) => {
+    if (request.url.endsWith('/snapshot')) return response({ status: cleared ? { car_geodata: null } : {} })
+    if (request.url.endsWith('/last-observations')) return response({ car_id: 7, fields: { location: { value: { latitude: 25.03, longitude: 121.56 }, unit: 'WGS84', source: 'telemetry_mqtt', time_basis: 'collector_received_at', quality: 'last_observed', observed_at: at } } })
+    return previous(request)
+  })
+  await mount('location')
+  expect(renderer!.root.findAllByType('map')).toHaveLength(cleared ? 0 : 1)
+  if (!cleared) { expect(text()).toContain('上次位置观测'); expect(text()).toContain(at) }
+  expect(JSON.stringify([...platform.values.entries()].filter(([key]) => key.startsWith('matelink.status.')))).not.toMatch(/latitude|longitude/)
+})
+
 async function click(label: string) { const button = renderer!.root.findAllByType('button').find(node => node.children.join('') === label)!; expect(button).toBeDefined(); await act(async () => { await button.props.onClick(); await new Promise(resolve => setTimeout(resolve, 0)) }) }
 it('keeps version history collapsed until requested and retains all version entries', async () => {
   vi.stubEnv('TARO_APP_MINIPROGRAM_VERSION', '0.7.30')
@@ -84,7 +115,7 @@ it('applies TPMS rules only to the current account and stable vehicle', async ()
   let stableId = 'tools-car'
   platform.request.mockImplementation(async ({ url }: { url: string }) => {
     if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: stableId }] })
-    if (url.endsWith('/status')) return response({ status: { tpms_details: { pressure_unit: 'bar', source: 'telemetry_mqtt', time_basis: 'collector_received_at', tpms_pressure_fl: 2.1, tpms_pressure_fl_observed_at: new Date(Date.now() - 1000).toISOString() } } })
+    if (url.endsWith('/snapshot')) return response({ status: { tpms_details: { pressure_unit: 'bar', source: 'telemetry_mqtt', time_basis: 'collector_received_at', tpms_pressure_fl: 2.1, tpms_pressure_fl_observed_at: new Date(Date.now() - 1000).toISOString() } } })
     if (url.includes('/drives')) return response({ drives: [], meta: { page: 1, show: 20, total_pages: 1 } })
     throw new Error('unexpected route')
   })
@@ -101,6 +132,7 @@ it('applies TPMS rules only to the current account and stable vehicle', async ()
 it('uses update pagination metadata even if a raw page includes an invalid item', async () => {
   platform.request.mockImplementation(async ({ url }: { url: string }) => {
     if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] })
+    if (url.endsWith('/status')) return response({ status: { car_versions: { version: 'installed-version', update_available: false, software_update: { status: 'installing', install_percent: 0 } } } })
     if (url.includes('/updates?page=1')) return response({ updates: [...Array.from({ length: 19 }, (_, i) => ({ update_id: i + 1, version: `v${i + 1}` })), {}], meta: { page: 1, show: 20, total_pages: 2 } })
     if (url.includes('/updates?page=2')) return response({ updates: [{ update_id: 21, version: 'v21' }], meta: { page: 2, show: 20, total_pages: 2 } })
     throw new Error('unexpected route')
@@ -110,6 +142,193 @@ it('uses update pagination metadata even if a raw page includes an invalid item'
   expect(text()).toContain('v21')
   expect(renderer!.root.findAllByType('button').some(node => node.children.join('') === '上一页')).toBe(true)
   expect(renderer!.root.findAllByType('button').some(node => node.children.join('') === '下一页')).toBe(false)
+  expect(text()).toContain('installed-version')
+  expect(renderer!.root.findAllByProps({ label: '安装进度' })[0]?.props.value).toBe(0)
+  expect(platform.request.mock.calls.filter(([request]) => request.url.endsWith('/status'))).toHaveLength(1)
+})
+it.each([[true, '有可用更新'], [false, '暂无可用更新'], [null, '未知']] as const)('shows installed software, update flag %s and progress independently of empty history', async (flag, label) => {
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] })
+    if (url.endsWith('/status')) return response({ status: { car_versions: { version: '2026.44.3', update_available: flag, software_update: { status: 'downloading', download_percent: 42 } } } })
+    if (url.includes('/updates')) return response({ updates: [], meta: { page: 1, show: 20, total_pages: 1 } })
+    throw new Error('unexpected route')
+  })
+  await mount('updates')
+  expect(text()).toContain('2026.44.3')
+  expect(text()).toContain(label)
+  expect(renderer!.root.findAllByProps({ label: '下载进度' })[0]?.props.value).toBe(42)
+  expect(text()).toContain('当前页暂无已记录的软件更新')
+})
+it('does not claim an empty software history while its vehicle is still loading', async () => {
+  let finishCars!: (value: unknown) => void
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return new Promise(resolve => { finishCars = resolve })
+    if (url.endsWith('/status')) return response({ status: {} })
+    return response({ updates: [], meta: { page: 1, show: 20, total_pages: 1 } })
+  })
+  await mount('updates')
+  expect(text()).not.toContain('当前页暂无已记录的软件更新')
+  await act(async () => { finishCars(response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] })); await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(text()).toContain('当前页暂无已记录的软件更新')
+})
+it.each(['status', 'history'] as const)('keeps software %s failures separate from the successful side', async failed => {
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] })
+    if (url.endsWith('/status')) return failed === 'status' ? { statusCode: 503, data: {}, header: {} } : response({ status: { car_versions: { version: '2026.44.3' } } })
+    if (url.includes('/updates')) return failed === 'history' ? { statusCode: 503, data: {}, header: {} } : response({ updates: [{ update_id: 1, version: 'history-version' }], meta: { page: 1, show: 20, total_pages: 1 } })
+    throw new Error('unexpected route')
+  })
+  await mount('updates')
+  expect(text()).toContain(failed === 'status' ? '车辆软件状态读取失败' : '软件历史读取失败')
+  expect(text()).toContain(failed === 'status' ? 'history-version' : '2026.44.3')
+  if (failed === 'history') expect(text()).not.toContain('当前页暂无已记录的软件更新')
+})
+it.each(['status', 'history'] as const)('publishes the other software side while %s is pending', async pending => {
+  let finish!: (value: unknown) => void
+  const current = response({ status: { car_versions: { version: 'installed-version' } } })
+  const history = response({ updates: [{ update_id: 1, version: 'history-version' }], meta: { page: 1, show: 20, total_pages: 1 } })
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] })
+    const lane = url.endsWith('/status') ? 'status' : 'history'
+    return lane === pending ? new Promise(resolve => { finish = resolve }) : lane === 'status' ? current : history
+  })
+  await mount('updates')
+  expect(text()).toContain(pending === 'status' ? 'history-version' : 'installed-version')
+  expect(text()).toContain(pending === 'status' ? '车辆软件状态读取中' : '软件历史读取中')
+  await act(async () => { finish(pending === 'status' ? current : history); await new Promise(resolve => setTimeout(resolve, 0)) })
+})
+it('discards old software history after the account changes', async () => {
+  let account = 'a'
+  let finishOldHistory!: (value: unknown) => void
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] })
+    if (url.endsWith('/status')) return response({ status: { car_versions: { version: account === 'a' ? 'old-installed' : 'new-installed' } } })
+    if (url.includes('/updates')) return account === 'a' ? new Promise(resolve => { finishOldHistory = resolve }) : response({ updates: [], meta: { page: 1, show: 20, total_pages: 1 } })
+    throw new Error('unexpected route')
+  })
+  await mount('updates')
+  account = 'b'
+  platform.values.set('matelink.wechat.session.v1', { apiOrigin: 'https://api.example.test', accessToken: 'new', userId: 'b' })
+  await act(async () => { platform.show(); await new Promise(resolve => setTimeout(resolve, 0)) })
+  await act(async () => { finishOldHistory(response({ updates: [{ update_id: 1, version: 'old-history' }], meta: { page: 1, show: 20, total_pages: 1 } })); await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(text()).toContain('new-installed')
+  expect(text()).not.toContain('old-installed')
+  expect(text()).not.toContain('old-history')
+})
+it('resets software state to page one when an account changes before pagination', async () => {
+  let account = 'a'
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] })
+    if (url.endsWith('/status')) return response({ status: { car_versions: { version: `${account}-installed` } } })
+    return response({ updates: [{ update_id: 1, version: `${account}-history` }], meta: { page: 1, show: 20, total_pages: account === 'a' ? 2 : 1 } })
+  })
+  await mount('updates')
+  account = 'b'
+  platform.values.set('matelink.wechat.session.v1', { apiOrigin: 'https://api.example.test', accessToken: 'new', userId: 'b' })
+  await click('下一页')
+  expect(text()).toContain('b-installed')
+  expect(text()).toContain('b-history')
+  expect(text()).not.toContain('a-installed')
+  expect(text()).not.toContain('a-history')
+  expect(platform.request.mock.calls.some(([request]) => request.url.includes('/updates?page=2'))).toBe(false)
+})
+it('keeps a pending software status readable after history pagination', async () => {
+  const finishStatus: Array<(value: unknown) => void> = []
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] })
+    if (url.endsWith('/status')) return new Promise(resolve => { finishStatus.push(resolve) })
+    return response({ updates: [{ update_id: 1, version: 'history-version' }], meta: { page: url.includes('page=2') ? 2 : 1, show: 20, total_pages: 2 } })
+  })
+  await mount('updates')
+  await click('下一页')
+  await act(async () => {
+    finishStatus.forEach((finish, index) => finish(response({ status: { car_versions: { version: index === finishStatus.length - 1 ? 'latest-installed' : 'old-installed' } } })))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  expect(text()).toContain('latest-installed')
+  expect(text()).not.toContain('old-installed')
+})
+it('clears the previous vehicle software when pagination follows a vehicle switch', async () => {
+  const { carSelectionStorageKey } = await import('../../services/types')
+  platform.values.set(carSelectionStorageKey('a'), 'car-a')
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'car-a' }, { car_id: 8, vehicle_uid: 'car-b' }] })
+    const vehicle = url.includes('/cars/7/') ? 'car-a' : 'car-b'
+    if (url.endsWith('/status')) return response({ status: { car_versions: { version: `${vehicle}-installed` } } })
+    return response({ updates: [{ update_id: 1, version: `${vehicle}-history` }], meta: { page: 1, show: 20, total_pages: vehicle === 'car-a' ? 2 : 1 } })
+  })
+  await mount('updates')
+  platform.values.set(carSelectionStorageKey('a'), 'car-b')
+  await click('下一页')
+  expect(text()).toContain('car-b-installed')
+  expect(text()).not.toContain('car-a-installed')
+  expect(platform.request.mock.calls.some(([request]) => request.url.includes('/cars/8/updates?page=1'))).toBe(true)
+})
+it.each(['countries', 'regions'])('requests only drives for %s even when charging history is unavailable', async kind => {
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] })
+    if (url.includes('/drives')) return response({ drives: [{ drive_id: 1, start_date: start, end_date: end, start_address: '历史地点甲', end_address: '历史地点乙' }], meta: { page: 1, show: 20, total_pages: 1 } })
+    throw new Error('charging history must not be requested')
+  })
+  await mount(kind)
+  expect(platform.request.mock.calls.some(([request]) => request.url.includes('/charges'))).toBe(false)
+  expect(text()).toContain('历史地点甲')
+})
+const reportHistory = (url: string) => url.includes('/drives')
+  ? response({ drives: [{ drive_id: 1, start_date: start, end_date: end, odometer_details: { odometer_distance: 10 } }], meta: { page: 1, show: 20, total_pages: 1 } })
+  : response({ charges: [{ charge_id: 2, start_date: start, end_date: end, energy_added: 5 }], meta: { page: 1, show: 20, total_pages: 1 } })
+it.each(['drives', 'charges'] as const)('keeps the successful annual-report side when %s fails and leaves the missing count unknown', async failed => {
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] })
+    return url.includes(`/${failed}`) ? { statusCode: 503, data: {}, header: {} } : reportHistory(url)
+  })
+  await mount('report')
+  const failedLabel = failed === 'drives' ? '行程' : '充电'
+  expect(text()).toContain(`${failedLabel}历史读取失败`)
+  expect(renderer!.root.findAllByProps({ label: `${failedLabel}次数` })[0]?.props.value).toBeNull()
+  expect(renderer!.root.findAllByProps({ label: `${failed === 'drives' ? '充电' : '行程'}次数` })[0]?.props.value).toBe(1)
+  expect(text()).not.toContain('当前历史响应翻页完成')
+  await click('导出年度 PDF')
+  const pdf = Buffer.from(new Uint8Array(platform.write.mock.calls[0][1])).toString('ascii')
+  const content = [...pdf.matchAll(/<([0-9a-f]+)> Tj/g)].map(match => Buffer.from(match[1], 'hex').swap16().toString('utf16le')).join('')
+  expect(content).toContain(`${failedLabel}历史读取失败`)
+  expect(content).toContain(`${failedLabel} 未取得`)
+  expect(content).not.toContain(`${failedLabel} 0 次`)
+})
+it('publishes report drives while charges are still pending', async () => {
+  let finishCharges!: (value: unknown) => void
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] })
+    if (url.includes('/charges')) return new Promise(resolve => { finishCharges = resolve })
+    return reportHistory(url)
+  })
+  await mount('report')
+  expect(renderer!.root.findAllByProps({ label: '行程次数' })[0]?.props.value).toBe(1)
+  expect(renderer!.root.findAllByProps({ label: '充电次数' })[0]?.props.value).toBeNull()
+  expect(text()).toContain('充电历史读取中')
+  await act(async () => { finishCharges(reportHistory('/charges')); await new Promise(resolve => setTimeout(resolve, 0)) })
+})
+it('blocks exports that include a failed lane but allows the successfully loaded lane with honest coverage', async () => {
+  platform.request.mockImplementation(async ({ url }: { url: string }) => {
+    if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] })
+    return url.includes('/charges') ? { statusCode: 503, data: {}, header: {} } : reportHistory(url)
+  })
+  await mount('export')
+  expect(text()).toContain('充电历史读取失败')
+  expect(renderer!.root.findAllByType('button').find(node => node.children.join('') === '导出文件并分享')?.props.disabled).toBe(true)
+  await act(async () => {
+    renderer!.root.findAllByType('picker' as React.ElementType).find(node => node.props.range?.includes('仅行程'))!.props.onChange({ detail: { value: 1 } })
+    renderer!.root.findAllByType('picker' as React.ElementType).find(node => node.props.range?.includes('JSON'))!.props.onChange({ detail: { value: 1 } })
+  })
+  await click('导出文件并分享')
+  expect(JSON.parse(platform.write.mock.calls[0][1])).toMatchObject({ coverage: { complete: true }, drives: [{ type: 'drive' }], charges: [] })
+})
+it('does not render a zero-valued annual report when both history lanes fail', async () => {
+  platform.request.mockImplementation(async ({ url }: { url: string }) => url.endsWith('/cars') ? response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] }) : { statusCode: 503, data: {}, header: {} })
+  await mount('report')
+  expect(text()).toContain('行程历史读取失败')
+  expect(text()).toContain('充电历史读取失败')
+  expect(renderer!.root.findAllByProps({ label: '行程次数' })).toHaveLength(0)
 })
 it('annual report uses actual parsed history and exports a local valid PDF, not a fake complete history', async () => {
   await mount('report')
@@ -187,7 +406,7 @@ it('temperature histories load independently while status is pending or fails, w
   let statusCalls = 0
   platform.request.mockImplementation(({ url }: { url: string }) => {
     if (url.endsWith('/cars')) return Promise.resolve(response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] }))
-    if (url.endsWith('/status')) { statusCalls++; return new Promise(resolve => { finishStatus = resolve }) }
+    if (url.endsWith('/snapshot')) { statusCalls++; return new Promise(resolve => { finishStatus = resolve }) }
     if (url.includes('/climate-history')) return Promise.resolve(response({ samples: [{ observed_at: new Date().toISOString(), inside_temp_c: 0, outside_temp_c: -2 }], meta: { source: 'telemetry_mqtt' } }))
     if (url.includes('/drives')) return Promise.resolve(response({ drives: [], meta: { page: 1, show: 20, total_pages: 1 } }))
     return Promise.resolve(response({}))
@@ -208,7 +427,7 @@ it('temperature histories load independently while status is pending or fails, w
 it('temperature climate histories remain available when drive history fails', async () => {
   platform.request.mockImplementation(async ({ url }: { url: string }) => {
     if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] })
-    if (url.endsWith('/status')) return response({ status: { inside_temp: 21 } })
+    if (url.endsWith('/snapshot')) return response({ status: { inside_temp: 21 } })
     if (url.includes('/climate-history')) return response({ samples: [{ observed_at: new Date().toISOString(), inside_temp_c: 12, outside_temp_c: 8 }] })
     if (url.includes('/drives')) return { statusCode: 503, data: { error: 'unavailable' }, header: {} }
     return response({})
@@ -224,7 +443,7 @@ it('temperature late responses do not cross account', async () => {
   let finishClimate!: (value: unknown) => void
   platform.request.mockImplementation(({ url }: { url: string }) => {
     if (url.endsWith('/cars')) return Promise.resolve(response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] }))
-    if (url.endsWith('/status')) return Promise.resolve(response({ status: {} }))
+    if (url.endsWith('/snapshot')) return Promise.resolve(response({ status: {} }))
     if (url.includes('/climate-history')) return new Promise(resolve => { finishClimate = resolve })
     if (url.includes('/drives')) return Promise.resolve(response({ drives: [], meta: { page: 1, show: 20, total_pages: 1 } }))
     return Promise.resolve(response({}))
@@ -238,7 +457,7 @@ it('temperature late responses do not cross account', async () => {
 it('temperature window-specific climate failures are reported independently', async () => {
   platform.request.mockImplementation(async ({ url }: { url: string }) => {
     if (url.endsWith('/cars')) return response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] })
-    if (url.endsWith('/status')) return response({ status: {} })
+    if (url.endsWith('/snapshot')) return response({ status: {} })
     if (url.includes('climate-history?days=7')) return { statusCode: 503, data: { error: 'unavailable' }, header: {} }
     if (url.includes('climate-history?days=30')) return response({ samples: [{ observed_at: new Date().toISOString(), inside_temp_c: 12, outside_temp_c: 8 }] })
     if (url.includes('/drives')) return response({ drives: [], meta: { page: 1, show: 20, total_pages: 1 } })
@@ -258,7 +477,7 @@ it('temperature late climate responses do not cross selected vehicles', async ()
   platform.values.set('matelink.selected.car.v1.a', 'tools-car')
   platform.request.mockImplementation(({ url }: { url: string }) => {
     if (url.endsWith('/cars')) return Promise.resolve(response({ cars: [{ car_id: 7, vehicle_uid: 'tools-car' }] }))
-    if (url.endsWith('/status')) return Promise.resolve(response({ status: {} }))
+    if (url.endsWith('/snapshot')) return Promise.resolve(response({ status: {} }))
     if (url.includes('/climate-history')) return new Promise(resolve => { pending.push(resolve) })
     if (url.includes('/drives')) return Promise.resolve(response({ drives: [], meta: { page: 1, show: 20, total_pages: 1 } }))
     return Promise.resolve(response({}))

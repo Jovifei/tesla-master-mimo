@@ -116,6 +116,7 @@ Append every non-trivial compile, lint, test, build, or deployment error. Never 
 | 2026-11-07 | Documentation link repair | Automated rewrite produced nested Markdown in `APP-ISSUE-VERSIONS.md` | String was mutated while saved match indexes remained valid | Restore file from HEAD and rewrite one match at a time with an advancing offset | Never mutate a string while iterating saved match indexes |
 | 2026-11-07 | Session cost | MateLink sessions accumulated ~41.8B tokens since 2026-10-24; `function_call_output` ~160M chars, largest single outputs were 1.4-3.4MB screenshots | Very long multi-thousand-turn sessions plus multi-megabyte image outputs kept the cached context huge every turn | Added mandatory token-consumption control section to this playbook | New stages must open fresh sessions; screenshot budget <=3; filter all large outputs |
 | 2026-11-07 | Analytics correction | Earlier report read 4545/5044 as human turns | Cumulative `token_count` snapshots and duplicated rollout files inflated counts | Corrected to event counts; deduplicate by session id when comparing projects | Treat event counts as diagnostics, never as conversation-turn claims |
+| 2026-12-06 | 小程序导航类型检查 | 新夹具的 `DriveEnergy.source` 类型错误 | 将服务端原始来源字符串用于解析后的 UI 枚举 | 使用 `api` 与 `power_samples`，定向和类型检查通过 | 在夹具构建时声明实际对象类型 |
 
 ## Documentation organization rule
 

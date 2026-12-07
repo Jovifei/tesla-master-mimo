@@ -950,6 +950,14 @@ button {
   background: var(--apple-bg);
   padding: 0 24rpx calc(48rpx + env(safe-area-inset-bottom));
   box-sizing: border-box;
+  .compact-page-header {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    width: auto;
+    margin: 0 -24rpx;
+    background: var(--apple-bg);
+  }
   .app-toolbar {
     margin: 8rpx 0 24rpx;
     .title {

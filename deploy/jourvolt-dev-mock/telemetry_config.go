@@ -24,13 +24,19 @@ type telemetryConfig struct {
 	// GrayVehicleIDs is the optional TELEMETRY_GRAY_VEHICLE_IDS
 	// allowlist for gray-release telemetry fields (design §7). It is
 	// deliberately not part of the required configuration names.
-	GrayVehicleIDs map[int]bool
-	CommandTimeout time.Duration
-	StopDebounce   time.Duration
-	EventTTL       time.Duration
+	GrayVehicleIDs      map[int]bool
+	HistoricalPackScope *telemetryHistoricalPackScope
+	CommandTimeout      time.Duration
+	StopDebounce        time.Duration
+	EventTTL            time.Duration
 }
 
 func loadTelemetryConfig(getenv func(string) string) (*telemetryConfig, error) {
+	historicalPackScope, err := parseHistoricalPackScope(
+		getenv("TELEMETRY_PACK_HISTORY_USER_ID"), getenv("TELEMETRY_PACK_HISTORY_VEHICLE_ID"))
+	if err != nil {
+		return nil, err
+	}
 	names := []string{
 		"TELEMETRY_MQTT_URL", "TELEMETRY_MQTT_USERNAME", "TELEMETRY_MQTT_PASSWORD", "TELEMETRY_MQTT_TOPIC_BASE",
 		"TELEMETRY_PUBLIC_HOST", "TELEMETRY_PUBLIC_PORT", "TELEMETRY_COMMAND_PROXY_URL",
@@ -95,8 +101,28 @@ func loadTelemetryConfig(getenv func(string) string) (*telemetryConfig, error) {
 		PartnerDomain: publicHost,
 		StatusPort:    8080, CommandProxyURL: commandProxyURL, CACertPath: values["TELEMETRY_CA_CERT_PATH"],
 		VINHashKey: key, CommandTimeout: 30 * time.Second, StopDebounce: defaultDriveStopDebounce, EventTTL: telemetryEventTTL,
-		GrayVehicleIDs: grayVehicleIDs,
+		GrayVehicleIDs: grayVehicleIDs, HistoricalPackScope: historicalPackScope,
 	}, nil
+}
+
+type telemetryHistoricalPackScope struct {
+	UserID    string
+	VehicleID int
+}
+
+func parseHistoricalPackScope(userID, vehicleText string) (*telemetryHistoricalPackScope, error) {
+	if userID == "" && vehicleText == "" {
+		return nil, nil
+	}
+	if userID == "" || strings.TrimSpace(userID) != userID || vehicleText == "" ||
+		strings.TrimSpace(vehicleText) != vehicleText {
+		return nil, fmt.Errorf("historical Pack scope must include a valid user and vehicle")
+	}
+	vehicleID, err := strconv.Atoi(vehicleText)
+	if err != nil || vehicleID <= 0 || strconv.Itoa(vehicleID) != vehicleText {
+		return nil, fmt.Errorf("historical Pack scope must include a valid user and vehicle")
+	}
+	return &telemetryHistoricalPackScope{UserID: userID, VehicleID: vehicleID}, nil
 }
 
 func parseTelemetryMQTTURL(raw string) (string, error) {

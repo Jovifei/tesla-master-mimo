@@ -19,7 +19,7 @@ export type ChargeEvidencePoint = { date: string; batteryLevel: number | null; p
 export type ChargeEvidenceSummary = { chargerPowerKw: number | null; chargerVoltageV: number | null; currentA: number | null; phases: number | null;
   currentRequestA: number | null; currentRequestMaxA: number | null; timeToFullHours: number | null; currentBatteryLevel: number | null;
   outsideTempC: number | null; startRatedRangeKm: number | null; endRatedRangeKm: number | null; odometerKm: number | null; isCharging: boolean | null }
-export type ChargeEvidence = { charge: Charge | null; points: ChargeEvidencePoint[]; summary: ChargeEvidenceSummary; source: string | null; qualityState: string | null; pointsComplete: boolean; hasUnplaceableSamples: boolean; reason: string | null }
+export type ChargeEvidence = { charge: Charge | null; points: ChargeEvidencePoint[]; summary: ChargeEvidenceSummary; source: string | null; qualityState: string | null; pointsComplete: boolean; hasUnplaceableSamples: boolean; reason: string | null; locationOmitted?: true }
 export type ParkedDetail = { olderDriveId: string | null; newerDriveId: string | null; startDate: string | null; endDate: string | null; address: string | null;
   startBatteryLevel: number | null; endBatteryLevel: number | null; batteryDelta: number | null;
   energyKwh: number | null; averagePowerW: number | null; peakPowerW: number | null;

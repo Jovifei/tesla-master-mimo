@@ -600,9 +600,15 @@ export default function ChargesPage() {
           setDetailReadState('failed'); setError('充电详情时间与列表不一致，请刷新后重试。')
           return
         }
-        const state = acceptHistoryDetail({ pages: pagesRef.current, items: itemsRef.current, page: pageRef.current }, displayed, detail)
+        // Coordinates from the already verified online row stay in memory only.
+        const retainedLocation = sameWindow && !isHistoryQuarantined(detail) && evidence.locationOmitted &&
+          displayed.source && displayed.sourceInstanceId && displayed.sourceVehicleId && !isHistoryIdentityAmbiguous(displayed) &&
+          mapCoordinate(displayed.latitude, displayed.longitude)
+        const resolvedDetail = retainedLocation ? { ...detail, latitude: displayed.latitude, longitude: displayed.longitude,
+          locationInferred: displayed.locationInferred } : detail
+        const state = acceptHistoryDetail({ pages: pagesRef.current, items: itemsRef.current, page: pageRef.current }, displayed, resolvedDetail)
         if (state.items === itemsRef.current) return
-        const finalEvidence = sameWindow && !isHistoryQuarantined(detail) ? evidence : null
+        const finalEvidence = sameWindow && !isHistoryQuarantined(detail) ? { ...evidence, charge: resolvedDetail } : null
         setSelectedEvidence(finalEvidence)
         if (finalEvidence && selectionVersion === curveSelectionVersion.current) setCurveSampleIndex(initialChargeCurveIndex(finalEvidence.points))
         if (!sameWindow || isHistoryQuarantined(detail)) setDetailReadState('unavailable')
@@ -744,7 +750,7 @@ export default function ChargesPage() {
     }
     return cells
   })()
-  // List coordinates stay online only. A returned detail, including an empty location, ends this fallback.
+  // List coordinates stay online only. Detail can carry over a verified omitted location.
   const mapSource = selectedEvidence?.charge ?? (!detailReturned ? selected : null)
   const mapContext = detailContext.current
   const detailCoordinate = mapSource ? mapCoordinate(mapSource.latitude, mapSource.longitude) : null
@@ -991,6 +997,7 @@ export default function ChargesPage() {
             </View> : null}
           </View>
           {detailCoordinate ? <View className="card charge-detail-map-card"><Text className="section-title">充电地点</Text>
+            {selectedEvidence?.locationOmitted ? <Text className="muted">上次已知位置</Text> : null}
             {mapFailed ? <Text className="muted">地图暂时无法载入</Text> : <TaroMap key={detailReturned ? 'detail-location' : 'list-location'} className="charge-detail-map" latitude={detailCoordinate.latitude} longitude={detailCoordinate.longitude} scale={15} showLocation={false} markers={[{ id: 1, ...detailCoordinate, iconPath: '/assets/tabs/energy-selected.png', width: 24, height: 24 }]} onError={failCurrentMap} />}
             </View> : null}
           <View className="card detail-panel">

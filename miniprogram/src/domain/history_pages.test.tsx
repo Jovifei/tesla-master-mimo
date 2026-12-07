@@ -659,7 +659,7 @@ describe('history pages consume canonical data across layers', () => {
     if (kind === 'drives') {
       expect(sections.slice(0, 2)).toEqual(['history-drive-top', 'history-record-metrics'])
       expect(record.findByProps({ className: 'history-record-metrics' }).findAllByProps({ className: 'metric-label' }).map(node => node.children.join('')))
-        .toEqual(['平均能耗', '里程', '时长', '最高速度'])
+        .toEqual(['平均能耗', '最高速度', '里程', '时长'])
     } else {
       expect(sections.slice(0, 4)).toEqual(['charge-row-icon', 'history-charge-location', 'charge-row-right', 'history-chevron'])
       const text = record.findAllByType('text' as React.ElementType).map(node => node.children.join('')).join(' ')
@@ -838,7 +838,7 @@ describe('history pages consume canonical data across layers', () => {
     const card = () => page.root.findAllByProps({ className: 'history-record' })[0]
     const assertCard = (speed: string) => {
       const labels = card().findAllByProps({ className: 'metric-label' }).map(node => node.children.join(''))
-      expect(labels).toEqual(['平均能耗', '里程', '时长', '最高速度'])
+      expect(labels).toEqual(['平均能耗', '最高速度', '里程', '时长'])
       const semantics = card().findAllByProps({ className: 'metric' }).map(node => node.props.ariaLabel)
       expect(semantics).toContain('时长 1 分钟')
        expect(semantics).toContain(`最高速度 ${speed === '暂无数据' ? speed : `${speed} km/h`}`)
@@ -1113,7 +1113,8 @@ describe('history pages consume canonical data across layers', () => {
     const page = await mount('drives')
     await act(async () => { page.root.findByProps({ className: 'history-record' }).props.onClick() }); await flush()
     expect(JSON.stringify(page.toJSON())).toContain('-12.5 kWh/100km')
-    expect(JSON.stringify(page.toJSON())).toContain('估算能耗')
+    expect(page.root.findAllByProps({ ariaLabel: '平均能耗 ≈-12.5 kWh/100km' })).toHaveLength(2)
+    expect(page.root.findAllByProps({ ariaLabel: '行程总电耗 ≈-0.25 kWh' })).toHaveLength(1)
     expect(JSON.stringify(page.toJSON())).not.toContain(label)
     const { historyCacheKey, readHistoryCache } = await import('../services/history_cache')
     const storage = { getStorageSync: (key: string) => platform.values.get(key), setStorageSync: (key: string, value: unknown) => { platform.values.set(key, value) } }

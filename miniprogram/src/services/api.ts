@@ -4,7 +4,7 @@ import { parseTpmsDetails, parseTpmsReport } from '../domain/tpms'
 import { statusFieldSources, type RawStatusPayload } from './types'
 import { clearHistoryCachesForAccount } from './history_cache'
 import { clearCarsCacheForAccount, writeCarsCache } from './cars_cache'
-import { clearVehicleCachesForAccount } from './vehicle_cache'
+import { clearVehicleCachesForAccount, missingVehicleStatusFields } from './vehicle_cache'
 import { clearLastObservationCachesForAccount, clearNearbyCachesForAccount, clearNewAccountCaches, clearSocHistoryCachesForAccount } from './account_cache_cleanup'
 import { decodeNearbySites, historicalSites, nearbyRefreshError, qualifyNearbyReference, readNearbyCache, writeNearbyCache } from './nearby_cache'
 import { mapCoordinate } from '../domain/map_coordinate'
@@ -522,10 +522,13 @@ function normalizeCarStatus(raw: RawCarStatus, observedAt: string | null, source
   const shift = stringValue(raw.driving_details?.shift_state)?.toUpperCase()
   const phases = finite(raw.charging_details?.charger_phases, 0, 3)
   const limitSoc = finite(raw.charging_details?.charge_limit_soc, 0, 100)
+  const missingFields = missingVehicleStatusFields(raw)
   const originalText = (value: unknown) => typeof value === 'string' && value.trim() && value.length <= 128 && !/[\u0000-\u001f\u007f]/.test(value) ? value : null
   return {
     ...(raw.tpms_details !== undefined ? { tpms: parseTpmsDetails(raw.tpms_details),
       tpmsReport: parseTpmsReport(raw.tpms_details, isRecord(units) ? stringValue(units.unit_of_pressure) : null) } : {}),
+    missingFields,
+    ...(!missingFields.includes('location') && location === null ? { locationCleared: true } : {}),
     state: raw.state ?? null,
     model: stringValue(raw.model),
     trim: stringValue(raw.trim_badging),
@@ -582,6 +585,10 @@ function normalizeCarStatus(raw: RawCarStatus, observedAt: string | null, source
         artist: stringValue(raw.car_status.media_info.artist),
         album: stringValue(raw.car_status.media_info.album),
       }
+    } : {}),
+    ...(raw.car_versions !== undefined ? {
+      softwareVersion: stringValue(raw.car_versions?.version),
+      updateAvailable: bool(raw.car_versions?.update_available),
     } : {}),
     ...(raw.car_versions?.software_update ? {
       softwareUpdate: {

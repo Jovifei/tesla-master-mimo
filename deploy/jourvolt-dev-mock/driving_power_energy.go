@@ -39,10 +39,87 @@ type drivePowerSample struct {
 }
 
 type drivePowerIntegral struct {
-	EnergyKwh       float64
-	CoverageSeconds float64
-	WindowSeconds   float64
-	Complete        bool
+	EnergyKwh        float64
+	CoverageSeconds  float64
+	WindowSeconds    float64
+	Complete         bool
+	CoveredEnergyKwh float64
+	GapFillSeconds   float64
+	ObservedStartAt  time.Time
+}
+
+// Preserve measured intervals and fill gaps from the most recent valid sample.
+// Samples are already scoped to one trip and conflicting duplicate values break the carry.
+func integrateDrivePowerWithGapFill(start, end time.Time, samples []drivePowerSample, maxGapSeconds float64) (drivePowerIntegral, bool) {
+	start, end = start.UTC(), end.UTC()
+	if start.IsZero() || !end.After(start) || maxGapSeconds <= 0 {
+		return drivePowerIntegral{}, false
+	}
+	type grouped struct {
+		at    time.Time
+		power *float64
+	}
+	groups := make(map[int64]grouped, len(samples))
+	for _, sample := range samples {
+		if sample.At.IsZero() {
+			return drivePowerIntegral{}, false
+		}
+		at := sample.At.UTC()
+		if at.Before(start) || at.After(end) {
+			continue
+		}
+		value := sample.PowerKW
+		if value != nil && (math.IsNaN(*value) || math.IsInf(*value, 0)) {
+			value = nil
+		}
+		key := at.UnixNano()
+		old, exists := groups[key]
+		if exists && (old.power == nil || value == nil || *old.power != *value) {
+			return drivePowerIntegral{}, false
+		} else {
+			groups[key] = grouped{at: at, power: value}
+		}
+	}
+	points := make([]grouped, 0, len(groups))
+	for _, point := range groups {
+		points = append(points, point)
+	}
+	sort.Slice(points, func(i, j int) bool { return points[i].at.Before(points[j].at) })
+	result := drivePowerIntegral{WindowSeconds: end.Sub(start).Seconds()}
+	var held *float64
+	for i, point := range points {
+		if point.power != nil {
+			held = point.power
+			if result.ObservedStartAt.IsZero() {
+				result.ObservedStartAt = point.at
+			}
+		}
+		if held == nil {
+			continue
+		}
+		until := end
+		if i+1 < len(points) {
+			until = points[i+1].at
+		}
+		seconds := until.Sub(point.at).Seconds()
+		if seconds <= 0 {
+			continue
+		}
+		if i+1 < len(points) && point.power != nil && points[i+1].power != nil && seconds <= maxGapSeconds {
+			energy := (*point.power/2 + *points[i+1].power/2) * seconds / 3600
+			result.CoveredEnergyKwh += energy
+			result.CoverageSeconds += seconds
+		} else {
+			result.EnergyKwh += *held * seconds / 3600
+			result.GapFillSeconds += seconds
+		}
+	}
+	result.EnergyKwh += result.CoveredEnergyKwh
+	result.Complete = result.CoverageSeconds >= result.WindowSeconds-1e-6
+	if result.CoverageSeconds+result.GapFillSeconds <= 0 || math.IsNaN(result.EnergyKwh) || math.IsInf(result.EnergyKwh, 0) || math.Abs(result.EnergyKwh) > drivePowerMaxEnergyKwh {
+		return drivePowerIntegral{}, false
+	}
+	return result, true
 }
 
 type drivePowerPointJSON struct {
@@ -270,7 +347,11 @@ func drivePowerEnergyContract(item map[string]any, session telemetrySession, int
 	if integral.Complete {
 		reason = "complete_power_window"
 	}
-	return map[string]any{
+	coveredEnergy := integral.EnergyKwh
+	if integral.GapFillSeconds > 0 {
+		coveredEnergy = integral.CoveredEnergyKwh
+	}
+	metric := map[string]any{
 		"version": drivePowerContractVersionNum,
 		"net_energy": map[string]any{
 			"value_kwh":         batteryHealthRound(integral.EnergyKwh, 4),
@@ -285,12 +366,21 @@ func drivePowerEnergyContract(item map[string]any, session telemetrySession, int
 			"coverage_seconds":  batteryHealthRound(integral.CoverageSeconds, 2),
 			"coverage_ratio":    batteryHealthRound(integral.CoverageSeconds/integral.WindowSeconds, 6),
 			"covered_energy_kwh": batteryHealthRound(
-				integral.EnergyKwh, 4),
+				coveredEnergy, 4),
 			"start_date": startDate,
 			"end_date":   endDate,
 			"reason":     reason,
 		},
 	}
+	if integral.GapFillSeconds > 0 {
+		net := metric["net_energy"].(map[string]any)
+		net["gap_fill_method"] = "last_valid_sample"
+		net["gap_fill_seconds"] = integral.GapFillSeconds
+		net["coverage_seconds"] = integral.CoverageSeconds
+		net["coverage_ratio"] = integral.CoverageSeconds / integral.WindowSeconds
+		net["observed_start_at"] = integral.ObservedStartAt.UTC().Format(time.RFC3339Nano)
+	}
+	return metric
 }
 
 // A covered sum is never a full-trip net value or an efficiency denominator.
@@ -319,6 +409,16 @@ func driveArchiveCoveredCandidate(item map[string]any, session telemetrySession)
 	return item["energy_contract"] == nil
 }
 
+func driveGapFillCandidate(item map[string]any, session telemetrySession) bool {
+	start, startErr := time.Parse(time.RFC3339Nano, historyItemText(item, "start_date"))
+	end, endErr := time.Parse(time.RFC3339Nano, historyItemText(item, "end_date"))
+	_, hasReportedEnergy := historyItemFloat(item, "energy_consumed_net")
+	return session.Kind == "drive" && session.EndAt != nil && session.QualityState != "quarantined" &&
+		(session.Source == "teslamate_archive" || session.Source == "telemetry_mqtt") &&
+		startErr == nil && endErr == nil && start.Equal(session.StartAt) && end.Equal(*session.EndAt) &&
+		!hasReportedEnergy && !historyHasNumericEnergy(item) && item["energy_contract"] == nil
+}
+
 // attachDrivePowerEnergyContractFromSession is the detail/memory counterpart:
 // the full route is already in memory, so no extra query is needed.
 func attachDrivePowerEnergyContractFromSession(item map[string]any, session telemetrySession) {
@@ -331,11 +431,14 @@ func attachDrivePowerEnergyContractFromSession(item map[string]any, session tele
 	} else {
 		samples = drivePowerSamplesFromRoutePoints(session.Route)
 	}
-	integral, ok := integrateDrivePowerCovered(session.StartAt, *session.EndAt, samples, drivePowerMaxGapSeconds)
+	integral, ok := integrateDrivePowerWithGapFill(session.StartAt, *session.EndAt, samples, drivePowerMaxGapSeconds)
 	if !ok {
 		return
 	}
-	if integral.CoverageSeconds/integral.WindowSeconds < drivePowerMinCoverageRatio {
+	if integral.GapFillSeconds > 0 && !driveGapFillCandidate(item, session) {
+		return
+	}
+	if integral.GapFillSeconds == 0 && integral.CoverageSeconds/integral.WindowSeconds < drivePowerMinCoverageRatio {
 		if driveArchiveCoveredCandidate(item, session) {
 			if covered := driveCoveredEnergy(item, session, integral, drivePowerContractMethod, drivePowerMeasurementPoint); covered != nil {
 				item["covered_net_energy"] = covered
@@ -421,11 +524,14 @@ WHERE user_id=$1 AND vehicle_id=$2 AND id = ANY($3::text[])
 	}
 	for _, entry := range candidates {
 		item := items[entry.index]
-		integral, ok := integrateDrivePowerCovered(entry.session.StartAt, *entry.session.EndAt, drivePowerSamplesFromRoute(routes[entry.session.ID]), drivePowerMaxGapSeconds)
+		integral, ok := integrateDrivePowerWithGapFill(entry.session.StartAt, *entry.session.EndAt, drivePowerSamplesFromRoute(routes[entry.session.ID]), drivePowerMaxGapSeconds)
 		if !ok {
 			continue
 		}
-		if integral.CoverageSeconds/integral.WindowSeconds < drivePowerMinCoverageRatio {
+		if integral.GapFillSeconds > 0 && !driveGapFillCandidate(item, entry.session) {
+			continue
+		}
+		if integral.GapFillSeconds == 0 && integral.CoverageSeconds/integral.WindowSeconds < drivePowerMinCoverageRatio {
 			if driveArchiveCoveredCandidate(item, entry.session) {
 				if covered := driveCoveredEnergy(item, entry.session, integral, drivePowerContractMethod, drivePowerMeasurementPoint); covered != nil {
 					item["covered_net_energy"] = covered

@@ -1,5 +1,6 @@
 import type { Drive } from '../services/types'
 import { formatRouteAddresses, toChineseDisplayAddress } from './address_display'
+import { driveEnergyReading } from './drive_consumption'
 
 /**
  * Dashboard "最近行程" card model + location-card text, aligned with the
@@ -18,6 +19,7 @@ export type RecentDriveCardModel = {
   distanceText: string
   socRangeText: string | null
   capsules: { label: string; value: string }[]
+  energyNote: string
 }
 
 const UNKNOWN = '未知'
@@ -47,18 +49,13 @@ export function recentDriveCardModel(drive: Drive): RecentDriveCardModel {
     drive.durationMinutes != null && drive.durationMinutes >= 0
       ? `${Math.round(drive.durationMinutes)} min`
       : '--'
-  const energyPrefix = drive.energy?.quality === 'estimated' ? '≈' : ''
-  const efficiencyText =
-    drive.efficiencyWhKm != null
-      ? `${energyPrefix}${Math.round(drive.efficiencyWhKm)} Wh/km`
-      : drive.energyConsumedKwh != null
-        ? `${energyPrefix}${drive.energyConsumedKwh.toFixed(1)} kWh`
-        : '--'
+  const energy = driveEnergyReading(drive)
   const speedText =
     drive.speedMaxKmh != null && drive.speedMaxKmh >= 0 ? `${Math.round(drive.speedMaxKmh)} km/h` : '--'
 
-  const startSoc = drive.startBatteryLevel != null && drive.startBatteryLevel > 0 ? drive.startBatteryLevel : null
-  const endSoc = drive.endBatteryLevel != null && drive.endBatteryLevel > 0 ? drive.endBatteryLevel : null
+  const validSoc = (value: number | null) => value != null && Number.isFinite(value) && value >= 0 && value <= 100 ? value : null
+  const startSoc = validSoc(drive.startBatteryLevel)
+  const endSoc = validSoc(drive.endBatteryLevel)
   // App UnitFormatter.formatSocRange: a missing side renders as "—", never dropped.
   const socText = (value: number | null) => value == null ? '—' : `${value}%`
   const socRangeText =
@@ -71,11 +68,12 @@ export function recentDriveCardModel(drive: Drive): RecentDriveCardModel {
     endTimeText: formatEndTime(drive.endDate),
     distanceText,
     socRangeText,
+    energyNote: energy.note,
     capsules: [
-      { label: '能耗', value: efficiencyText },
+      { label: '能耗', value: energy.averageText },
+      { label: '极速', value: speedText },
       { label: '里程', value: distanceText },
       { label: '时长', value: durationText },
-      { label: '极速', value: speedText },
     ],
   }
 }

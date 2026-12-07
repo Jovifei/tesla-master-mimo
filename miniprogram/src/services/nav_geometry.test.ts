@@ -46,6 +46,22 @@ describe('getAppNavGeometry', () => {
     expect(geo.capsuleRightPadding).toBe(100)
   })
 
+  it('aligns a valid compact-screen capsule without a 44 px offset', () => {
+    vi.mocked(Taro.getMenuButtonBoundingClientRect).mockReturnValue({
+      top: 28, bottom: 60, left: 229, right: 311, width: 82, height: 32,
+    })
+    vi.mocked(Taro.getSystemInfoSync).mockReturnValue({ statusBarHeight: 20, windowWidth: 320 } as any)
+    expect(getAppNavGeometry()).toMatchObject({ navBarTop: 28, navBarHeight: 32, headerTotalHeight: 68, capsuleRightPadding: 103 })
+  })
+
+  it('rejects a capsule overlapping the safe status bar', () => {
+    vi.mocked(Taro.getMenuButtonBoundingClientRect).mockReturnValue({
+      top: 12, bottom: 44, left: 280, right: 360, width: 80, height: 32,
+    })
+    vi.mocked(Taro.getSystemInfoSync).mockReturnValue({ statusBarHeight: 24, windowWidth: 375 } as any)
+    expect(getAppNavGeometry()).toMatchObject({ navBarTop: 44, headerTotalHeight: 88 })
+  })
+
   it('safely handles complete exception / empty host gracefully', () => {
     vi.mocked(Taro.getMenuButtonBoundingClientRect).mockImplementation(() => { throw new Error('not supported') })
     vi.mocked(Taro.getSystemInfoSync).mockImplementation(() => { throw new Error('not supported') })

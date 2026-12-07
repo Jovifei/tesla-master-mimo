@@ -635,7 +635,8 @@
     color: var(--dashboard-muted)
   }
   .recent-drive-capsules {
-    display:flex;
+    display:grid;
+    grid-template-columns:repeat(2, minmax(0, 1fr));
     gap:12rpx
   }
   .recent-drive-capsule {
