@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -41,6 +42,20 @@ type fleetProvider struct {
 	baseURL   string
 	registrar *teslaPartnerRegistrar
 	telemetry *telemetryService
+
+	dataGuardMu sync.Mutex
+	dataGuard   *vehicleDataGuard
+}
+
+// vehicleDataGate lazily builds the shared failure gate for live
+// vehicle_data calls so every construction path gets the same guard.
+func (p *fleetProvider) vehicleDataGate() *vehicleDataGuard {
+	p.dataGuardMu.Lock()
+	defer p.dataGuardMu.Unlock()
+	if p.dataGuard == nil {
+		p.dataGuard = newVehicleDataGuard()
+	}
+	return p.dataGuard
 }
 
 type teslaVehicleListEnvelope struct {
@@ -282,10 +297,22 @@ func fleetVehicleCoreDataPath(vin string) string {
 // Core and location are independent capabilities. A successful location-only
 // response is not a complete snapshot and must never replace charge/config data.
 func (p *fleetProvider) vehicleData(ctx context.Context, userID, vin string) (teslaVehicleDataEnvelope, bool, error) {
+	// Gate live calls after failures (vehicle asleep -> Fleet 408, rate
+	// limits): inside a backoff/circuit window the caller gets the same
+	// unavailable error without touching the Fleet API, no matter how
+	// often clients poll. See vehicle_data_guard.go.
+	guard := p.vehicleDataGate()
+	if !guard.allow(userID, vin) {
+		return teslaVehicleDataEnvelope{}, false, errTeslaUnavailable
+	}
 	var core teslaVehicleDataEnvelope
 	if err := p.get(ctx, userID, fleetVehicleCoreDataPath(vin), &core); err != nil {
+		if errors.Is(err, errTeslaUnavailable) || errors.Is(err, errTeslaRateLimited) {
+			guard.recordFailure(userID, vin)
+		}
 		return teslaVehicleDataEnvelope{}, false, err
 	}
+	guard.recordSuccess(userID, vin)
 	var location teslaVehicleDataEnvelope
 	if err := p.get(ctx, userID, fleetVehicleDataPath(vin), &location); err != nil {
 		if ctx.Err() != nil {
