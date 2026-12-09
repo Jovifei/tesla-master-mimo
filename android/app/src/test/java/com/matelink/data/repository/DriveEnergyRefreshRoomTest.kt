@@ -34,6 +34,30 @@ class DriveEnergyRefreshRoomTest {
     private fun open() = Room.databaseBuilder(RuntimeEnvironment.getApplication(), StatsDatabase::class.java,
         File(temp.root, "energy.db").absolutePath).allowMainThreadQueries().build()
 
+    @Test fun gapFillContractSurvivesSparseRefreshAndRoomReopen() = runBlocking {
+        val metric = EnergyMetric(valueKwh = 0.523240, method = "pack_power_integral",
+            measurementPoint = "battery_terminal", source = "telemetry_mqtt",
+            sourceField = "PackVoltage*PackCurrent", quality = "estimated",
+            reason = "calibrated_pack_power_estimate", startDate = raw.startDate, endDate = raw.endDate,
+            observedStartAt = raw.startDate, timeBasis = "collector_received_at", coverageKind = "time",
+            coverageSeconds = 48.0, coverageRatio = 0.8, gapFillMethod = "last_valid_sample",
+            gapFillSeconds = 12.0, calibrationBasis = "same_vehicle_charge_counter_soc",
+            calibrationSampleCount = 232, currentPolarity = "positive_current_charging")
+        val drive = raw.copy(energyContract = EnergyContract(netEnergy = metric))
+        var db = open()
+        try {
+            db.driveSummaryDao().upsert(drive.toSyncSummary(-7)!!)
+            val sparse = drive.asCachedDetail().copy(batteryDetails = null, energyContract = placeholder)
+            db.driveSummaryDao().mergeResolvedDetail(-7, sparse, sparse.resolveDriveEnergy()) {}
+            db.close()
+            db = open()
+            val saved = db.driveSummaryDao().get(-7, raw.driveId)!!.toAnalysisDriveData()
+            assertEquals(0.523240, saved.netEnergyKwh!!, 1e-9)
+            assertEquals(metric, saved.energyContract!!.netEnergy)
+            assertEquals(0.523240, saved.asCachedDetail().resolveDriveEnergy().estimate.energyKwh!!, 1e-9)
+        } finally { if (db.isOpen) db.close() }
+    }
+
     @Test fun neutralSummaryCanBeAutomaticallyCalculatedWithoutDetailNetwork() = runBlocking {
         val f = HistoryResourceFixture(File(temp.root, "automatic-energy.db"))
         try {
