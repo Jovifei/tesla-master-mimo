@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -43,6 +44,20 @@ type fleetProvider struct {
 	registrar  *teslaPartnerRegistrar
 	telemetry  *telemetryService
 	statusGate fleetStatusGate
+
+	dataGuardMu sync.Mutex
+	dataGuard   *vehicleDataGuard
+}
+
+// vehicleDataGate lazily builds the shared failure gate for live
+// vehicle_data calls so every construction path gets the same guard.
+func (p *fleetProvider) vehicleDataGate() *vehicleDataGuard {
+	p.dataGuardMu.Lock()
+	defer p.dataGuardMu.Unlock()
+	if p.dataGuard == nil {
+		p.dataGuard = newVehicleDataGuard()
+	}
+	return p.dataGuard
 }
 
 type teslaVehicleListEnvelope struct {
@@ -326,10 +341,27 @@ func (p *fleetProvider) authorizationScope(ctx context.Context, userID string) (
 }
 
 func (p *fleetProvider) fetchVehicleData(ctx context.Context, userID, vin string) (teslaVehicleDataEnvelope, bool, error) {
+	// Gate polling calls after failures (vehicle asleep -> Fleet 408,
+	// rate limits): inside a backoff/circuit window the caller gets the
+	// same unavailable error without touching the Fleet API, no matter
+	// how often clients poll. statusGate's flat 30s failure cache alone
+	// still allowed ~665 failed calls overnight (2026-12-10
+	// 00:39-08:28 CST); the guard adds escalating backoff and a circuit
+	// breaker on top. Fresh reads (vehicle-command pre/post status)
+	// keep their existing contract and always attempt the live call;
+	// their outcomes still feed the guard. See vehicle_data_guard.go.
+	guard := p.vehicleDataGate()
+	if ctx.Value(freshFleetStatusKey{}) != true && !guard.allow(userID, vin) {
+		return teslaVehicleDataEnvelope{}, false, errTeslaUnavailable
+	}
 	var core teslaVehicleDataEnvelope
 	if err := p.get(ctx, userID, fleetVehicleCoreDataPath(vin), &core); err != nil {
+		if errors.Is(err, errTeslaUnavailable) || errors.Is(err, errTeslaRateLimited) {
+			guard.recordFailure(userID, vin)
+		}
 		return teslaVehicleDataEnvelope{}, false, err
 	}
+	guard.recordSuccess(userID, vin)
 	var location teslaVehicleDataEnvelope
 	if err := p.get(ctx, userID, fleetVehicleDataPath(vin), &location); err != nil {
 		if ctx.Err() != nil {

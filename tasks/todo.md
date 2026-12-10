@@ -4996,3 +4996,13 @@ Review：6 个已授权计划/交接文档已删除，引用已改写，docs 链
 - [x] 运行定向回归 7 文件 200/200、最终类型检查退出码 0；记录证据并准备独立中文提交，不推送或上传。
 
 Review：14 项新增页面用例，先复现 3 项原始失败及 1 项地图来源切换失败再修复；7 文件 200/200、最终类型检查通过。证据在 `E:/project/tesla_master/app_mimo/evidence/mini-030-original-scope-20261203/trips/`。项目管理台 revision 读取被 WinError 10061 拒绝，未自动重试。原生模拟器、真机、同视口路线放大 50% 和同记录 App 曲线对照由父阶段继续验收，本阶段不宣称通过。
+
+## 2026-12-10 线上基线落盘与 vehicle_data 轮询熔断移植（Muse 深夜修复轮）
+
+- [x] 在 Jovi 工作副本 `E:\project\tesla_master\app_mimo\tmp\app-odometer-cadence-20261206\backend` 找到线上 build 9c8b46c5 冻结构建源码；165 文件与随附 `artifact\sources.sha256` 原始 sha256 全对。
+- [x] 新分支 `修复/线上基线-9c8b46c5-轮询熔断移植` 落盘基线（CRLF 归一化 LF；移除线上清单未含的 drive_gap_fill_test.go）；基线 go build/vet 干净、全量 go test 通过。
+- [x] 将 fix/vehicle-data-polling 的退避+熔断 guard 移植到基线 fetchVehicleData；fresh 读（车辆指令前/后状态）保持既有绕过契约，成败仍记录进 guard；指令路径未动。
+- [x] gofmt 干净、go vet 干净、全量 go test 通过（含既有 TestFleetVehicleDataFreshReadBypassesBackoff 与新增 5 个 guard 用例）。
+- [ ] 部署：未构建镜像、未部署，等业主/主会话确认后按既有发布方式只替换 jourvolt-dev-api 容器，保留现行镜像回滚；部署后观察 24h 日志转换行与 408 计数（目标 ≤12 次/小时）。
+
+Review：线上源码首次成为可复现仓库状态，源码对齐闸门解除。证据为本地源码级测试，未做生产验收宣称。
