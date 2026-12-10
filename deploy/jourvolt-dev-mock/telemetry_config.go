@@ -26,6 +26,7 @@ type telemetryConfig struct {
 	// deliberately not part of the required configuration names.
 	GrayVehicleIDs      map[int]bool
 	HistoricalPackScope *telemetryHistoricalPackScope
+	ShortTripOdometer   bool
 	CommandTimeout      time.Duration
 	StopDebounce        time.Duration
 	EventTTL            time.Duration
@@ -36,6 +37,13 @@ func loadTelemetryConfig(getenv func(string) string) (*telemetryConfig, error) {
 		getenv("TELEMETRY_PACK_HISTORY_USER_ID"), getenv("TELEMETRY_PACK_HISTORY_VEHICLE_ID"))
 	if err != nil {
 		return nil, err
+	}
+	shortTripOdometer, err := loadBool(getenv, "TELEMETRY_SHORT_TRIP_ODOMETER", false)
+	if err != nil {
+		return nil, err
+	}
+	if shortTripOdometer && historicalPackScope == nil {
+		return nil, fmt.Errorf("short trip odometer requires the exact owner and vehicle scope")
 	}
 	names := []string{
 		"TELEMETRY_MQTT_URL", "TELEMETRY_MQTT_USERNAME", "TELEMETRY_MQTT_PASSWORD", "TELEMETRY_MQTT_TOPIC_BASE",
@@ -54,6 +62,9 @@ func loadTelemetryConfig(getenv func(string) string) (*telemetryConfig, error) {
 		}
 	}
 	if !configured {
+		if shortTripOdometer {
+			return nil, fmt.Errorf("short trip odometer requires an active telemetry configuration")
+		}
 		return nil, nil
 	}
 	missing := make([]string, 0)
@@ -101,7 +112,7 @@ func loadTelemetryConfig(getenv func(string) string) (*telemetryConfig, error) {
 		PartnerDomain: publicHost,
 		StatusPort:    8080, CommandProxyURL: commandProxyURL, CACertPath: values["TELEMETRY_CA_CERT_PATH"],
 		VINHashKey: key, CommandTimeout: 30 * time.Second, StopDebounce: defaultDriveStopDebounce, EventTTL: telemetryEventTTL,
-		GrayVehicleIDs: grayVehicleIDs, HistoricalPackScope: historicalPackScope,
+		GrayVehicleIDs: grayVehicleIDs, HistoricalPackScope: historicalPackScope, ShortTripOdometer: shortTripOdometer,
 	}, nil
 }
 

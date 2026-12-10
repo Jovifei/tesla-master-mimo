@@ -735,7 +735,7 @@ func (s *telemetryService) refreshPairingConfigTruth(ctx context.Context, userID
 	if err != nil || configResponse.Response.Synced == nil {
 		return current, false
 	}
-	if *configResponse.Response.Synced && s.matchesDesiredTelemetryConfig(configResponse.Response.Config) {
+	if *configResponse.Response.Synced && s.matchesDesiredTelemetryConfig(configResponse.Response.Config, s.telemetryConfigurationForVehicle(userID, vehicleID).Fields["Odometer"]) {
 		if err := s.setPairingConfigTruth(ctx, userID, vehicleID, "available", true); err != nil {
 			return current, false
 		}
@@ -771,14 +771,25 @@ type telemetryDesiredConfiguration struct {
 }
 
 type telemetryFieldConfiguration struct {
-	IntervalSeconds int      `json:"interval_seconds"`
-	MinimumDelta    *float64 `json:"minimum_delta,omitempty"`
+	IntervalSeconds       int      `json:"interval_seconds"`
+	MinimumDelta          *float64 `json:"minimum_delta,omitempty"`
+	ResendIntervalSeconds int      `json:"resend_interval_seconds,omitempty"`
 }
 
 // desiredTelemetryConfiguration is the production desired set. Gray
 // candidate fields are never part of it (design 2026-11-05 §7).
 func desiredTelemetryConfiguration() telemetryDesiredConfiguration {
 	return desiredTelemetryConfigurationFor(false)
+}
+
+func (s *telemetryService) telemetryConfigurationForVehicle(userID string, vehicleID int) telemetryDesiredConfiguration {
+	desired := desiredTelemetryConfigurationFor(s.grayVehicle(vehicleID))
+	if s.historicalPackEnabled(userID, vehicleID) && s.config.ShortTripOdometer {
+		minimumDelta := 0.01 // The Fleet provider's odometer uses miles.
+		desired.Fields["Odometer"] = telemetryFieldConfiguration{IntervalSeconds: 5, MinimumDelta: &minimumDelta, ResendIntervalSeconds: 10}
+		desired.OdometerIntervalSeconds = desired.Fields["Odometer"].IntervalSeconds
+	}
+	return desired
 }
 
 // desiredTelemetryConfigurationFor builds the desired set, optionally
@@ -823,7 +834,7 @@ type officialFleetTelemetryConfiguration struct {
 	AlertTypes []string                               `json:"alert_types,omitempty"`
 }
 
-func (s *telemetryService) matchesDesiredTelemetryConfig(value any) bool {
+func (s *telemetryService) matchesDesiredTelemetryConfig(value any, expectedOdometer telemetryFieldConfiguration) bool {
 	if s.config == nil || value == nil {
 		return false
 	}
@@ -835,11 +846,18 @@ func (s *telemetryService) matchesDesiredTelemetryConfig(value any) bool {
 	if json.Unmarshal(data, &config) != nil || config.Hostname != s.config.PublicHost || config.Port != s.config.PublicPort {
 		return false
 	}
-	for name, desired := range desiredTelemetryConfiguration().Fields {
+	fields := desiredTelemetryConfiguration().Fields
+	fields["Odometer"] = expectedOdometer
+	for name, desired := range fields {
 		field, ok := config.Fields[name]
 		if !ok || field.IntervalSeconds != desired.IntervalSeconds {
 			return false
 		}
+	}
+	if expectedOdometer.ResendIntervalSeconds > 0 {
+		actual := config.Fields["Odometer"]
+		return actual.ResendIntervalSeconds == expectedOdometer.ResendIntervalSeconds &&
+			actual.MinimumDelta != nil && expectedOdometer.MinimumDelta != nil && *actual.MinimumDelta == *expectedOdometer.MinimumDelta
 	}
 	return true
 }
@@ -888,7 +906,7 @@ func (s *telemetryService) configure(ctx context.Context, userID string, vehicle
 		_ = s.setPairingDiagnostic(ctx, userID, vehicleID, "telemetry_error", "ca_unavailable", "telemetry_ca", 0, correlationID)
 		return errTelemetryCommand
 	}
-	desired := desiredTelemetryConfigurationFor(s.grayVehicle(vehicleID))
+	desired := s.telemetryConfigurationForVehicle(userID, vehicleID)
 	official := officialFleetTelemetryConfiguration{
 		Hostname: s.config.PublicHost, Port: s.config.PublicPort, CA: string(ca),
 		Fields: desired.Fields, AlertTypes: []string{"service"},
@@ -975,7 +993,7 @@ func (s *telemetryService) configure(ctx context.Context, userID string, vehicle
 		if configResponse.Response.Synced == nil {
 			continue
 		}
-		if *configResponse.Response.Synced && s.matchesDesiredTelemetryConfig(configResponse.Response.Config) {
+		if *configResponse.Response.Synced && s.matchesDesiredTelemetryConfig(configResponse.Response.Config, desired.Fields["Odometer"]) {
 			if err := s.setPairingConfigTruth(ctx, userID, vehicleID, "available", true); err != nil {
 				return errTelemetryCommand
 			}

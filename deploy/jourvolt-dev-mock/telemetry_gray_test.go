@@ -179,7 +179,7 @@ func TestMatchesDesiredIgnoresGrayExtras(t *testing.T) {
 		Hostname: "fleet.example.com", Port: 4443,
 		Fields: desiredTelemetryConfigurationFor(true).Fields,
 	}
-	if !service.matchesDesiredTelemetryConfig(value) {
+	if !service.matchesDesiredTelemetryConfig(value, desiredTelemetryConfiguration().Fields["Odometer"]) {
 		t.Fatal("a configuration with gray extras must match the production desired set")
 	}
 }

@@ -32,40 +32,7 @@ type drivePackCalibration struct {
 	SampleCount                                                int
 	AgreementRatio, CounterKwh, IntegralRatio, CoverageSeconds float64
 	interpolatedVoltage                                        bool
-	extended                                                   bool
-}
-
-// Keep conflicting raw V/I observations from being mistaken for missing samples.
-func drivePackObservationsHaveConflict(samples []driveSensorSample) bool {
-	values := make(map[string]*float64, len(samples))
-	for _, sample := range samples {
-		if sample.Field != "PackCurrent" && sample.Field != "PackVoltage" {
-			continue
-		}
-		if sample.Quality == "conflict" {
-			return true
-		}
-		at, err := time.Parse(time.RFC3339Nano, sample.ObservedAt)
-		if err != nil || at.IsZero() {
-			return true
-		}
-		value := sample.Value
-		if sample.Source != "telemetry_mqtt" || sample.TimeBasis != "collector_received_at" || sample.Unit != driveSensorUnit(sample.Field) || sample.Quality != "observed" || value == nil {
-			value = nil
-		} else if _, valid := validDriveSensorValue(sample.Field, *value); !valid {
-			value = nil
-		} else if sample.Field == "PackVoltage" && *value <= 0 {
-			value = nil
-		}
-		key := sample.Field + "/" + at.UTC().Format(time.RFC3339Nano)
-		if old, exists := values[key]; exists {
-			if (old == nil) != (value == nil) || (old != nil && value != nil && *old != *value) {
-				return true
-			}
-		}
-		values[key] = value
-	}
-	return false
+	historicalPrevious                                         bool
 }
 
 func drivePackPowerSamples(samples []driveSensorSample) []drivePackPoint {
@@ -167,19 +134,6 @@ func drivePackIntegralCovered(start, end time.Time, points []drivePackPoint, cha
 		samples = append(samples, drivePowerSample{At: p.At, PowerKW: power})
 	}
 	return integrateDrivePowerCovered(start, end, samples, drivePackMaxGapSeconds)
-}
-
-func drivePackIntegralWithGapFill(start, end time.Time, points []drivePackPoint, chargeSign float64) (drivePowerIntegral, bool) {
-	samples := make([]drivePowerSample, 0, len(points))
-	for _, point := range points {
-		var power *float64
-		if point.PowerKW != nil {
-			value := -*point.PowerKW * chargeSign
-			power = &value
-		}
-		samples = append(samples, drivePowerSample{At: point.At, PowerKW: power})
-	}
-	return integrateDrivePowerWithGapFill(start, end, samples, drivePackMaxGapSeconds)
 }
 
 func drivePackCalibrationFromCharge(session telemetrySession) (drivePackCalibration, bool) {
@@ -337,17 +291,7 @@ func drivePackCandidate(item map[string]any, session telemetrySession) bool {
 }
 
 func drivePackContract(item map[string]any, session telemetrySession, integral drivePowerIntegral, cal drivePackCalibration) map[string]any {
-	if session.EndAt == nil {
-		return nil
-	}
-	age := drivePackCalibrationAge
-	if cal.extended {
-		age = 72 * time.Hour
-		if integral.GapFillSeconds <= 0 || cal.End.After(session.StartAt) {
-			return nil
-		}
-	}
-	if cal.End.Before(session.StartAt.Add(-age)) || cal.Start.After(session.EndAt.Add(age)) {
+	if session.EndAt == nil || !cal.matchesDriveWindow(session.StartAt, *session.EndAt) {
 		return nil
 	}
 	polarity := "positive_current_charging"
@@ -367,13 +311,16 @@ func drivePackContract(item map[string]any, session telemetrySession, integral d
 		metric["gap_fill_method"] = "last_valid_sample"
 		metric["gap_fill_seconds"] = integral.GapFillSeconds
 		metric["observed_start_at"] = integral.ObservedStartAt.UTC().Format(time.RFC3339Nano)
+		if cal.historicalPrevious {
+			metric["activity_evidence"] = "same_vehicle_historical_calibration"
+		}
 	}
 	if cal.interpolatedVoltage {
 		metric["calibration_voltage_basis"] = "interpolated_bracketing_observations"
 		metric["calibration_max_voltage_offset_seconds"] = drivePackChargeVoltageOffset.Seconds()
 	}
-	if cal.extended {
-		metric["activity_evidence"] = "same_vehicle_historical_calibration"
+	if cal.historicalPrevious {
+		metric["calibration_max_age_hours"] = drivePackHistoricalPreviousAge.Hours()
 	}
 	return map[string]any{"version": 1, "net_energy": metric}
 }
@@ -539,15 +486,15 @@ func (s *telemetryService) attachDrivePackEnergyContracts(ctx context.Context, u
 			continue
 		}
 		samples, valid := s.readDrivePackObservations(ctx, userID, vehicleID, session)
-		if !valid || drivePackObservationsHaveConflict(samples) {
-			continue
-		}
-		points := drivePackPowerSamples(samples)
-		integral, valid := drivePackIntegralWithGapFill(session.StartAt, *session.EndAt, points, cal.ChargeSign)
 		if !valid {
 			continue
 		}
-		if integral.GapFillSeconds == 0 && integral.CoverageSeconds/integral.WindowSeconds < drivePowerMinCoverageRatio {
+		points := drivePackPowerSamples(samples)
+		integral, valid := drivePackIntegralCovered(session.StartAt, *session.EndAt, points, cal.ChargeSign)
+		if !valid {
+			continue
+		}
+		if integral.CoverageSeconds/integral.WindowSeconds < drivePowerMinCoverageRatio {
 			if _, present := historyItemFloat(item, "energy_consumed_net"); present {
 				continue
 			}
