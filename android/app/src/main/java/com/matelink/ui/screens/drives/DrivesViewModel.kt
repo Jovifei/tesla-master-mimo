@@ -229,7 +229,7 @@ internal fun DriveData.historyEnergy(
     if (energy != null) {
         return presentDriveDetailEnergy(energy, if (matching != null) matching.efficiencyWhKm else efficiencyWhKm,
             evidence.driveEnergySource(), evidence?.coverageSeconds?.toLong(),
-            evidence?.coverageRatio, evidence)
+            evidence?.coverageRatio, evidence, startDate, endDate)
     }
     val fallbackContract = if (matching != null) matching.energyContract else energyContract
     val isUnmeasuredServerDrive = fallbackContract != null &&

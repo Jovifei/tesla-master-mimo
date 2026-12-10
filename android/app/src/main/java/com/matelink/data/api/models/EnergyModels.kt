@@ -52,7 +52,9 @@ data class EnergyMetric(
     @Json(name = "end_soc") val endSoc: Int? = null,
     @Json(name = "current_polarity") val currentPolarity: String? = null,
     @Json(name = "calibration_basis") val calibrationBasis: String? = null,
-    @Json(name = "calibration_sample_count") val calibrationSampleCount: Int? = null
+    @Json(name = "calibration_sample_count") val calibrationSampleCount: Int? = null,
+    @Json(name = "gap_fill_method") val gapFillMethod: String? = null,
+    @Json(name = "gap_fill_seconds") val gapFillSeconds: Double? = null
 ) {
     val isEstimated: Boolean get() = quality == "estimated"
 
@@ -86,18 +88,24 @@ data class EnergyMetric(
         if (!isEstimated || measurementPoint != "battery_terminal" || source != "telemetry_mqtt" ||
             sourceField != "PackVoltage*PackCurrent" || coverageKind != "time" || timeBasis != "collector_received_at" ||
             reason != "calibrated_pack_power_estimate" || calibrationBasis != "same_vehicle_charge_counter_soc" ||
-            (calibrationSampleCount ?: 0) <= 0 || currentPolarity !in setOf("positive_current_charging", "negative_current_charging") ||
-            !validPowerCoverage()) return false
-        val ratio = checkNotNull(coverageRatio)
-        if (ratio > 1.0) return false
+            (calibrationSampleCount ?: 0) <= 0 || currentPolarity !in setOf("positive_current_charging", "negative_current_charging")) return false
+        val ratio = coverageRatio?.takeIf { it.isFinite() && it > 0.0 && it <= 1.0 } ?: return false
 
         val from = energyInstant(start) ?: return false
         val to = energyInstant(end) ?: return false
         val duration = Duration.between(from, to)
         val windowSeconds = duration.seconds + duration.nano / 1e9
         val covered = coverageSeconds?.takeIf { it.isFinite() && it > 0.0 } ?: return false
-        return covered <= windowSeconds + 1e-3 &&
-            abs(covered / windowSeconds - ratio) <= 1e-5
+        if (covered > windowSeconds + 1e-3 || abs(covered / windowSeconds - ratio) > 1e-5) return false
+        if (gapFillMethod == null && gapFillSeconds == null) return validPowerCoverage()
+        if (gapFillMethod != "last_valid_sample") return false
+        val filled = gapFillSeconds?.takeIf { it.isFinite() && it > 0.0 } ?: return false
+        val first = energyInstant(observedStartAt) ?: return false
+        if (first.isBefore(from) || !first.isBefore(to)) return false
+        val remaining = Duration.between(first, to).let { it.seconds + it.nano / 1e9 }
+        val estimatedSeconds = covered + filled
+        return estimatedSeconds.isFinite() && estimatedSeconds <= windowSeconds + 1e-3 &&
+            abs(estimatedSeconds - remaining) <= 1e-3 && estimatedSeconds / windowSeconds >= 0.85
     }
 
     /** Returns observed battery input only for its proven subwindow, never as a full-session reading. */
