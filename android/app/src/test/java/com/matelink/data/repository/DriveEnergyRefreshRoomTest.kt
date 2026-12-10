@@ -51,7 +51,12 @@ class DriveEnergyRefreshRoomTest {
             db.driveSummaryDao().mergeResolvedDetail(-7, sparse, sparse.resolveDriveEnergy()) {}
             db.close()
             db = open()
-            val saved = db.driveSummaryDao().get(-7, raw.driveId)!!.toAnalysisDriveData()
+            val row = db.driveSummaryDao().get(-7, raw.driveId)!!
+            val saved = row.toAnalysisDriveData()
+            val card = saved.historyEnergy(row.toQualifiedHistoryMetrics())
+            assertEquals(0.523240, card.energyKwh!!, 1e-9)
+            assertEquals(0.8, card.coverageRatio!!, 0.0)
+            assertTrue(card.isEstimated)
             assertEquals(0.523240, saved.netEnergyKwh!!, 1e-9)
             assertEquals(metric, saved.energyContract!!.netEnergy)
             assertEquals(0.523240, saved.asCachedDetail().resolveDriveEnergy().estimate.energyKwh!!, 1e-9)

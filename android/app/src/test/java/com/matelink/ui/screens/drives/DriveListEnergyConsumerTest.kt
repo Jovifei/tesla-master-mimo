@@ -2,6 +2,8 @@ package com.matelink.ui.screens.drives
 
 import com.matelink.data.api.models.DriveData
 import com.matelink.data.api.models.DriveOdometerDetails
+import com.matelink.data.api.models.EnergyContract
+import com.matelink.data.api.models.EnergyMetric
 import com.matelink.data.sync.toSyncSummary
 import com.matelink.domain.analytics.DriveEnergySource
 import com.matelink.domain.analytics.asCachedDetail
@@ -12,6 +14,44 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DriveListEnergyConsumerTest {
+    private fun gapFillDrive(start: String, end: String, observedStart: String, energy: Double,
+        distance: Double, coverage: Double, ratio: Double, fill: Double): DriveData {
+        val raw = """{"value_kwh":$energy,"method":"pack_power_integral","measurement_point":"battery_terminal","source":"telemetry_mqtt","source_field":"PackVoltage*PackCurrent","quality":"estimated","reason":"calibrated_pack_power_estimate","start_date":"$start","end_date":"$end","observed_start_at":"$observedStart","time_basis":"collector_received_at","coverage_kind":"time","coverage_seconds":$coverage,"coverage_ratio":$ratio,"calibration_basis":"same_vehicle_charge_counter_soc","calibration_sample_count":232,"current_polarity":"positive_current_charging","gap_fill_method":"last_valid_sample","gap_fill_seconds":$fill}"""
+        val moshi = com.squareup.moshi.Moshi.Builder().add(com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory()).build()
+        val metric = moshi.adapter(EnergyMetric::class.java).fromJson(raw)!!
+        return DriveData(7, startDate = start, endDate = end, source = "telemetry_mqtt",
+            odometerDetails = DriveOdometerDetails(distance = distance), energyContract = EnergyContract(netEnergy = metric))
+    }
+
+    @Test fun realGapFillContractsReachListAndDashboardCards() {
+        val drives = listOf(
+            gapFillDrive("2026-12-08T00:21:56.438053Z", "2026-12-08T00:38:27.442233Z",
+                "2026-12-08T00:22:03.457984348Z", 0.899263, 5.49,
+                770.9697607070001, 0.7779682228050744, 213.01448794500004) to "16.4",
+            gapFillDrive("2026-12-08T12:06:02.960409Z", "2026-12-08T12:15:45.699190Z",
+                "2026-12-08T12:06:03.001002045Z", 0.523240, 3.0300001439172775,
+                481.67863811400053, 0.8265772826847447, 101.019549841) to "17.3"
+        )
+        drives.forEach { (drive, expected) ->
+            val summary = drive.toSyncSummary(-7)!!
+            listOf(drive.historyEnergy(), drive.historyEnergy(summary.toQualifiedHistoryMetrics()),
+                summary.toAnalysisDriveData().historyEnergy()).forEach { card ->
+                assertEquals(drive.netEnergyKwh!!, card.energyKwh!!, 1e-9)
+                assertEquals(drive.energyContract!!.netEnergy!!.coverageRatio!!, card.coverageRatio!!, 0.0)
+                assertTrue(card.isEstimated)
+                assertEquals("≈$expected", driveHistoryEfficiencyText(card))
+            }
+        }
+    }
+
+    @Test fun gapFillHistoryMetricsRejectDifferentWindow() {
+        val drive = gapFillDrive("2026-12-08T12:06:02.960409Z", "2026-12-08T12:15:45.699190Z",
+            "2026-12-08T12:06:03.001002045Z", 0.523240, 3.0300001439172775,
+            481.67863811400053, 0.8265772826847447, 101.019549841)
+        val metrics = drive.toSyncSummary(-7)!!.toQualifiedHistoryMetrics()
+        assertNull(drive.copy(startDate = "2026-12-08T12:06:03Z").historyEnergy(metrics).energyKwh)
+    }
+
     private fun drive(energy: Double?) = DriveData(4,
         startDate = "2026-10-12T00:00:00Z", endDate = "2026-10-12T00:01:00Z",
         source = "teslamate_archive", odometerDetails = DriveOdometerDetails(distance = 2.0),

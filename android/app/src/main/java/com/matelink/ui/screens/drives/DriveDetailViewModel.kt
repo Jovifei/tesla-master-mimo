@@ -255,7 +255,7 @@ class DriveDetailViewModel @Inject constructor(
                 val energy = resolvedEnergy.estimate
                 val stats = calculateDriveDetailStats(displayDetail, presentDriveDetailEnergy(
                     energy.energyKwh, energy.efficiencyWhKm, energy.source.name.lowercase(),
-                    energy.coverageSeconds, energy.coverageRatio, resolvedEnergy.evidence))
+                    energy.coverageSeconds, energy.coverageRatio, resolvedEnergy.evidence, displayDetail.startDate, displayDetail.endDate))
                 checkContext()
                 val showsSavedMeasurements = remote is ApiResult.Success &&
                     ((detail.distance == null && displayDetail.distance != null) ||
@@ -355,7 +355,7 @@ class DriveDetailViewModel @Inject constructor(
         val resolved = detail.resolveDriveEnergy()
         val energy = resolved.estimate
         val stats = calculateDriveDetailStats(detail, presentDriveDetailEnergy(energy.energyKwh,
-            energy.efficiencyWhKm, energy.source.name.lowercase(), energy.coverageSeconds, energy.coverageRatio, resolved.evidence))
+            energy.efficiencyWhKm, energy.source.name.lowercase(), energy.coverageSeconds, energy.coverageRatio, resolved.evidence, detail.startDate, detail.endDate))
         _uiState.update { it.copy(isLoading = false, isRefreshing = true, driveDetail = detail,
             stats = stats, historySyncWarning = warning, showsSavedMeasurements = false, error = null) }
     }
@@ -404,7 +404,7 @@ class DriveDetailViewModel @Inject constructor(
                             energyConsumedNet = latestDetail.energyConsumedNet, consumptionNet = latestDetail.consumptionNet)
                         val refinedStats = calculateDriveDetailStats(currentDetail, presentDriveDetailEnergy(
                             e.energyKwh, e.efficiencyWhKm, e.source.name.lowercase(),
-                            e.coverageSeconds, e.coverageRatio, published.evidence))
+                            e.coverageSeconds, e.coverageRatio, published.evidence, currentDetail.startDate, currentDetail.endDate))
                         _uiState.update { state -> state.copy(stats = refinedStats,
                             // Address labels are resolved independently; a later metadata
                             // refinement must not put A点/B点 back over them.
