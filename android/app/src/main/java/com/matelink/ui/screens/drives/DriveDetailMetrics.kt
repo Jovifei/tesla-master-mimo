@@ -32,9 +32,7 @@ internal fun presentDriveDetailEnergy(
     energySource: String?,
     coverageSeconds: Long?,
     coverageRatio: Double?,
-    evidence: EnergyMetric? = null,
-    startDate: String? = null,
-    endDate: String? = null
+    evidence: EnergyMetric? = null
 ): DriveDetailEnergyPresentation {
     val source = when (energySource?.lowercase()) {
         "api" -> DriveDetailEnergySource.API
@@ -45,9 +43,7 @@ internal fun presentDriveDetailEnergy(
     }
     val ratio = coverageRatio?.takeIf { it.isFinite() && it in 0.0..1.0 }
     val value = energyKwh?.takeIf(Double::isFinite)?.takeIf {
-        source != DriveDetailEnergySource.POWER_SAMPLES || ratio?.let { it >= 0.85 } == true ||
-            (evidence?.method == "pack_power_integral" && evidence.gapFillMethod == "last_valid_sample" &&
-                evidence.coverageRatio == ratio && evidence.valueForWindow(startDate, endDate) == it)
+        source != DriveDetailEnergySource.POWER_SAMPLES || ratio?.let { it >= 0.85 } == true
     }
     if (source == null) {
         return DriveDetailEnergyPresentation(null, null, null, coverageSeconds?.takeIf { it >= 0L }, null, evidence)
